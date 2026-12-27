@@ -191,7 +191,8 @@ function OutputSection({item, panel, sessionId}: ItemProps & {sessionId?: string
   const text = terminal?.text ?? output;
   if (!text && (terminal || !preview)) return <FullOutputAction sessionId={sessionId} output={fullOutput} />;
   const collapsed = expanded ? null : terminal && text !== output ? jobOutputPreview(terminal) : preview;
-  const tail = expanded ? tailLines(text, showAll ? Infinity : AGENT_TAIL_LINES) : undefined;
+  const tail = expanded && !showAll ? tailLines(text) : undefined;
+  const shown = tail?.shown ?? text;
 
   return (
     <VStack gap={1} className="activity-list">
@@ -207,19 +208,19 @@ function OutputSection({item, panel, sessionId}: ItemProps & {sessionId?: string
           label={expanded ? 'Collapse output' : 'Expand output'}
           onClick={() => panel.expanded.toggle(nodeId)}
         />
-        {tail && (tail.truncated || showAll) && (
+        {expanded && (!tail || tail.truncated) && (
           <Button
             size="sm"
             variant="ghost"
-            label={showAll ? `Show last ${AGENT_TAIL_LINES} lines`
+            label={!tail ? `Show last ${AGENT_TAIL_LINES} lines`
               : fullOutput ? `Show all ${tail.totalLines} preview lines` : `Show all (${tail.totalLines} lines)`}
             onClick={() => panel.showAll.toggle(nodeId)}
           />
         )}
       </HStack>
-      {tail && (
+      {expanded && (
         <pre className="activity-output-pre">
-          {tail.shown ? terminal?.spans ? paintAnsiRange(terminal, text.length - tail.shown.length) : tail.shown : '(no output)'}
+          {shown ? terminal?.spans ? paintAnsiRange(terminal, text.length - shown.length) : shown : '(no output)'}
         </pre>
       )}
       {expanded && <FullOutputAction sessionId={sessionId} output={fullOutput} />}

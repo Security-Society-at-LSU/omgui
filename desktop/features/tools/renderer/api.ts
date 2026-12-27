@@ -1,7 +1,7 @@
-import type {ActivityPreview} from '../../../app/shared/api';
+import type {ActivityPreview, MessageActivity} from '../../../app/shared/api';
 
 export type ToolPreviewProps = (ActivityPreview | {kind: 'text'; output: string}) & {
-  live: boolean; animateInitially: boolean;
+  live: boolean; animateInitially: boolean; status?: MessageActivity['status'];
 };
 
 export type ToolsPanelProps = {
