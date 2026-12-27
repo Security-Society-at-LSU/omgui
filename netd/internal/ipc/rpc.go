@@ -1,6 +1,8 @@
 package ipc
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -79,19 +81,18 @@ func (f *frame) kind() frameKind {
 }
 
 func writeFrame(w io.Writer, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
+	var buf bytes.Buffer
+	buf.Write(make([]byte, 4))
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
 		return fmt.Errorf("ipc: encode frame: %w", err)
 	}
-	if len(b) > MaxFrameSize {
-		return fmt.Errorf("ipc: frame payload %d bytes exceeds maximum %d", len(b), MaxFrameSize)
+	b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	n := len(b) - 4
+	if n > MaxFrameSize {
+		return fmt.Errorf("ipc: frame payload %d bytes exceeds maximum %d", n, MaxFrameSize)
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(b)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(b)
+	binary.BigEndian.PutUint32(b, uint32(n))
+	_, err := w.Write(b)
 	return err
 }
 
@@ -255,10 +256,14 @@ func (p *Peer) removePending(id uint64) {
 }
 
 func (p *Peer) readLoop() {
+	br := bufio.NewReader(p.conn)
 	for {
-		f, err := readFrame(p.conn)
+		f, err := readFrame(br)
 		if err != nil {
 			p.terminate(err)
+			return
+		}
+		if p.base.Err() != nil {
 			return
 		}
 		switch f.kind() {
