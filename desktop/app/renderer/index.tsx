@@ -879,11 +879,13 @@ function WorkspaceContent() {
     agents: useCallback(({shown}) => <LiveAgentsPanel sessionId={id} shown={shown} onSelectSession={select} />, [id, select]),
     session: ({instance, shown, visible, detached}) => {
       const sessionTab = sessionTabs.get(instance) ?? 'decisions';
+      const activitySession = active && showSession(active, pins, showDelegated) ? active : undefined;
       const selectTab = (tab: SessionTab) => setSessionTab(instance, tab);
       return (
         <SessionTile tab={sessionTab} onSelect={selectTab}
           decisions={<ConversationTile instance={instance} tile="session" visible={visible} detached={detached} />}
           activity={<SessionActivityPanel branchesOpen={sessionTab === 'branches'}
+            title={activitySession && conversationOptions.title} sessionHarness={activitySession?.harness}
             onBranchesChange={open => selectTab(open ? 'branches' : 'activity')} sessionId={id} shown={shown} getSessions={getActivitySessions}
             onOpenTimeline={activateSession} onJumpToChat={jumpToActivitySource}
             onForked={sessionForked}
