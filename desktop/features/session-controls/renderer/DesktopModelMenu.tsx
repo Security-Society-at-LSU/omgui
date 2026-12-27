@@ -2,7 +2,7 @@ import {Button, HStack, Icon, Text, Token} from '@astryxdesign/core';
 import {
   DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
 } from '@astryxdesign/core/DropdownMenu';
-import {useLayoutEffect, useRef} from 'react';
+import {memo, useLayoutEffect, useRef} from 'react';
 import {InputIcon} from '../../../ui/InputIcons';
 import {useModelPicker, type ModelPickerProps} from './MobileModelSheet';
 import {modelMark} from './ModelMarks';
@@ -28,7 +28,7 @@ function presetTitle(role: string, model: string) {
   </HStack>;
 }
 
-export function DesktopModelMenu(props: DesktopModelMenuProps) {
+export const DesktopModelMenu = memo(function DesktopModelMenu(props: DesktopModelMenuProps) {
   const {isDefaultOpen, modelLabel, models, model, onModel, effort, isDisabled, provider, presets, onRole, hasModel} = props;
   const {open, setOpen, onOpenChange, resetSearch, search, filteredModels, noMatches, effortLabel} = useModelPicker(props);
   useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen, setOpen]);
@@ -92,4 +92,4 @@ export function DesktopModelMenu(props: DesktopModelMenuProps) {
       {undo && <DropdownMenuItem label={undo.displayLabel} onClick={() => onModel(undo.value)} />}
     </DropdownMenu>
   );
-}
+});

@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {memo, useState} from 'react';
 import {
   Button, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuSubMenu, Heading, Icon, useClipboard,
 } from '@astryxdesign/core';
@@ -18,7 +18,7 @@ interface Props {
   onOpen: (tile: 'session' | 'files' | 'terminal' | 'diff' | 'session-activity') => void;
 }
 
-export function SessionTitleMenu({row, cwd, branch, pinned, onPin, onChanged, onOpen}: Props) {
+export const SessionTitleMenu = memo(function SessionTitleMenu({row, cwd, branch, pinned, onPin, onChanged, onOpen}: Props) {
   const [action, setAction] = useState<SessionAction>();
   const {copy} = useClipboard({announce: 'Copied'});
   const title = sessionTitle(row);
@@ -50,4 +50,4 @@ export function SessionTitleMenu({row, cwd, branch, pinned, onPin, onChanged, on
     </DropdownMenu>
     {action && <SessionActionDialog action={action} onChanged={onChanged} onClose={() => setAction(undefined)} />}
   </>;
-}
+});
