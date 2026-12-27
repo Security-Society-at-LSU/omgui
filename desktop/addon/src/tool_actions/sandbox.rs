@@ -94,14 +94,17 @@ fn provider(kind: SandboxKind) -> (&'static str, Option<&'static str>) {
 async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
     let journal: OpenJournal = Arc::new(|_: &str| Err(omgui_util_api::error::err(Errc::Unsupported, "sandbox runs aren't available here")));
     let service = SandboxService::new(config, journal);
-    desktop_statuses(async |kind| service.probe_kind(kind).await).await
+    desktop_statuses(|kind| service.probe_kind(kind)).await
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
     ConfigStore::in_dir(lease.data_dir()).into_config().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
-async fn desktop_statuses(mut discover: impl AsyncFnMut(SandboxKind) -> Option<ProviderStatus>) -> Arc<[ProviderRow]> {
+async fn desktop_statuses<F>(mut discover: impl FnMut(SandboxKind) -> F) -> Arc<[ProviderRow]>
+where
+    F: Future<Output = Option<ProviderStatus>> + Send,
+{
     let mut rows = Vec::with_capacity(SandboxKind::ALL.len());
     for &kind in SandboxKind::ALL {
         let (label, blocked) = provider(kind);
@@ -572,9 +575,9 @@ mod tests {
         use SandboxKind::*;
         for availability in [Availability::NotConfigured, Availability::Ready] {
             let mut discovered = Vec::new();
-            let rows = desktop_statuses(async |kind| {
+            let rows = desktop_statuses(|kind| {
                 discovered.push(kind);
-                Some(ProviderStatus { kind, availability, detail: format!("{kind} checked") })
+                std::future::ready(Some(ProviderStatus { kind, availability, detail: format!("{kind} checked") }))
             }).await;
             assert_eq!(discovered, [Local, Docker, Firecracker, Vm]);
             assert_eq!(rows.iter().map(|row| row.kind).collect::<Vec<_>>(), [Local, Docker, Firecracker, Vm, Ssh, Peer]);
