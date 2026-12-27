@@ -29,23 +29,21 @@ export interface ModelPickerProps {
   };
 }
 
-export function useModelPicker({models, hasSearch, effort}: ModelPickerProps, initialOpen = false) {
-  const [open, setOpen] = useState(initialOpen);
-  const [query, setQuery] = useState('');
-  const effortLabel = effort.options.length ? effort.options.find(item => item.value === effort.value)?.label ?? 'Default' : null;
+export function effortTitle(effort: ModelPickerProps['effort']) {
+  return effort.options.length ? effort.options.find(item => item.value === effort.value)?.label ?? 'Default' : null;
+}
 
-  function resetSearch(next: boolean) {
-    if (!next) setQuery('');
-  }
-  function onOpenChange(next: boolean) {
-    setOpen(next);
-    resetSearch(next);
+export function useModelSearch({models, hasSearch}: Pick<ModelPickerProps, 'models' | 'hasSearch'>) {
+  const [query, setQuery] = useState('');
+
+  function resetSearch() {
+    setQuery('');
   }
   function search(size: 'sm' | 'md', onKeyDown?: KeyboardEventHandler<HTMLInputElement>) {
     return hasSearch && <TextInput label="Search models" isLabelHidden placeholder="Search models"
       value={query} onChange={setQuery} size={size} onKeyDown={onKeyDown} autoComplete="off" hasSpellCheck={false} />;
   }
-  return {open, setOpen, onOpenChange, search, resetSearch, effortLabel, ...filterModels(models, hasSearch ? query : '')};
+  return {search, resetSearch, ...filterModels(models, hasSearch ? query : '')};
 }
 
 function ChoiceSection({title, children}: {title: string; children: ReactNode}) {
@@ -73,15 +71,21 @@ function choiceList(label: string, items: readonly (ModelPickerOptionPlan | Effo
 export function MobileModelSheet(props: ModelPickerProps) {
   const {modelLabel, models, hasSearch, feedback, model, onModel, isDisabled, effort} = props;
   const {SheetTitle} = useSlots();
-  const {open, onOpenChange, search, filteredModels, noMatches, effortLabel} = useModelPicker(props, props.isDefaultOpen);
+  const [open, setOpen] = useState(props.isDefaultOpen);
+  const {resetSearch, search, filteredModels, noMatches} = useModelSearch(props);
+  const effortLabel = effortTitle(effort);
   const {options, disabledMessage, ...selection} = effort;
   const longEffortList = options.length > 4 || options.some(item => item.label.length > 7);
-  const close = () => onOpenChange(false);
+
+  function close() {
+    setOpen(false);
+    resetSearch();
+  }
 
   function trigger(icon: 'model' | 'effort', label: string, value: string | null) {
     return value !== null && <Button label={`${label}: ${value}`} variant="ghost" size="sm"
       className="session-control-trigger mobile-model-trigger" aria-haspopup="dialog" aria-expanded={open}
-      icon={<InputIcon name={icon} />} endContent={<InputIcon name="down" />} onClick={() => onOpenChange(true)}>
+      icon={<InputIcon name={icon} />} endContent={<InputIcon name="down" />} onClick={() => setOpen(true)}>
       {value}
     </Button>;
   }
