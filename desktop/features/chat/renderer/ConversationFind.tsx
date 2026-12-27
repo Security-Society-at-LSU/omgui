@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject} from 'react';
 import {Button, HStack, Icon, StackItem, Text, TextInput} from '@astryxdesign/core';
 import {matchShortcut} from '../../../ui/keymap';
-import {findTranscriptMatches} from './transcriptFind';
+import {affectsTranscriptFind, findTranscriptMatches} from './transcriptFind';
 
 const matchesName = 'omgui-transcript-matches';
 const activeName = 'omgui-transcript-active-match';
@@ -138,9 +138,11 @@ export function useConversationFind(enabled: boolean, detached: boolean,
       index.current = (index.current + offset + matches.length) % matches.length;
       show(true);
     };
-    const observer = new view.MutationObserver(() => refresh(false));
+    const observer = new view.MutationObserver(records => {
+      if (records.some(record => affectsTranscriptFind(scope, record))) refresh(false);
+    });
     observer.observe(scope, {subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ['hidden', 'open', 'inert', 'aria-hidden', 'class', 'style']});
+      attributeFilter: ['hidden', 'open', 'inert', 'aria-hidden', 'class', 'style', 'role', 'data-transcript-text', 'data-transcript-message']});
     refresh(true);
     return () => {
       observer.disconnect();

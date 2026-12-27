@@ -93,19 +93,31 @@ fn provider(kind: SandboxKind) -> (&'static str, Option<&'static str>) {
 
 async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
     let journal: OpenJournal = Arc::new(|_: &str| Err(omgui_util_api::error::err(Errc::Unsupported, "sandbox runs aren't available here")));
-    SandboxService::new(config, journal).probe().await.into_iter().map(desktop_status).collect()
+    let service = SandboxService::new(config, journal);
+    desktop_statuses(|kind| service.probe_kind(kind)).await
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
     ConfigStore::in_dir(lease.data_dir()).into_config().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
-fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {
-    let (label, blocked) = provider(kind);
-    match blocked {
-        Some(reason) => ProviderRow { kind, label, availability: Availability::Unavailable, detail: reason.into() },
-        None => ProviderRow { kind, label, availability, detail },
+async fn desktop_statuses<F>(mut discover: impl FnMut(SandboxKind) -> F) -> Arc<[ProviderRow]>
+where
+    F: Future<Output = Option<ProviderStatus>> + Send,
+{
+    let mut rows = Vec::with_capacity(SandboxKind::ALL.len());
+    for &kind in SandboxKind::ALL {
+        let (label, blocked) = provider(kind);
+        let (availability, detail) = match blocked {
+            Some(reason) => (Availability::Unavailable, reason.into()),
+            None => {
+                let Some(status) = discover(kind).await else { continue };
+                (status.availability, status.detail)
+            }
+        };
+        rows.push(ProviderRow { kind, label, availability, detail });
     }
+    rows.into()
 }
 
 #[derive(Default)]
@@ -173,15 +185,16 @@ impl Board {
 
     fn parent(&self, run: u64) -> Option<String> { self.runs.locked().get(run).map(|entry| entry.run.parent.clone()) }
 
-    fn detail(&self, run: u64) -> AppResult<RunView<Detail>> {
+    fn detail(&self, run: u64, review_files: Option<u32>) -> AppResult<RunView<Detail>> {
+        let limit = review_files.map_or(MAX_FILES, |count| (count as usize).min(MAX_FILES));
         let runs = self.runs.locked();
         let entry = runs.get(run).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "That sandbox run is no longer here"))?;
         let task = clip(&entry.run.task, MAX_MESSAGE).to_owned();
         Ok(run_view(entry, task, MAX_MESSAGE, |files, message, patch| Detail {
-            final_message: message.map(|message| clip(message, MAX_MESSAGE).to_owned()),
-            files: files[..files.len().min(MAX_FILES)].to_vec(),
+            final_message: message.filter(|_| review_files.is_none()).map(|message| clip(message, MAX_MESSAGE).to_owned()),
+            files: files[..files.len().min(limit)].to_vec(),
             files_total: files.len(),
-            patch: patch.map(|patch| clip(patch, MAX_PATCH).to_owned()),
+            patch: patch.filter(|_| review_files.is_none()).map(|patch| clip(patch, MAX_PATCH).to_owned()),
             patch_truncated: patch.is_some_and(|patch| patch.len() > MAX_PATCH),
         }))
     }
@@ -357,10 +370,12 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     let Ok(sandbox) = app.config().load_shared().map(|config| config.sandbox.clone()) else { return };
     let board = board(app.data_dir());
     let service = service(app, Arc::clone(&board), sandbox.clone());
-    let ready: Vec<_> = service.probe().await.into_iter()
-        .filter(|status| provider(status.kind).1.is_none() && status.availability == Availability::Ready)
-        .map(|status| status.kind)
-        .collect();
+    let mut ready = Vec::new();
+    for &kind in SandboxKind::ALL {
+        if provider(kind).1.is_none() && service.probe_kind(kind).await.is_some_and(|status| status.availability == Availability::Ready) {
+            ready.push(kind);
+        }
+    }
     if ready.is_empty() { return }
     let (cancel, trigger) = Cancel::pair();
     let guard = Guard {
@@ -475,11 +490,11 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
 }
 
 #[napi]
-pub(crate) async fn sandbox_run_detail(data_dir: String, run: u32) -> Result<String> {
+pub(crate) async fn sandbox_run_detail(data_dir: String, run: u32, review_files: Option<u32>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let runs = board(lease.data_dir());
     drop(lease);
-    let detail = runs.detail(u64::from(run)).operation("Read sandbox run")?;
+    let detail = runs.detail(u64::from(run), review_files).operation("Read sandbox run")?;
     serde_json::to_string(&detail).operation("Serialize sandbox run")
 }
 
@@ -555,19 +570,26 @@ mod tests {
         assert!(!full_access("omp", None));
     }
 
-    #[test]
-    fn providers_the_desktop_cannot_enforce_say_why() {
-        let ready = |kind| ProviderStatus { kind, availability: Availability::Ready, detail: "ready".into() };
-        for kind in [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm] {
-            assert_eq!(desktop_status(ready(kind)).availability, Availability::Ready, "{kind}");
-        }
-        for (kind, needle) in [
-            (SandboxKind::Ssh, "SSH"), (SandboxKind::Peer, "peer grant"),
-        ] {
-            let status = desktop_status(ready(kind));
-            assert_eq!(status.availability, Availability::Unavailable, "{kind}");
-            assert!(status.detail.contains(needle), "{kind}: {}", status.detail);
-            assert!(provider(kind).1.is_some());
+    #[tokio::test]
+    async fn desktop_reports_refusals_without_discovering_blocked_providers() {
+        use SandboxKind::*;
+        for availability in [Availability::NotConfigured, Availability::Ready] {
+            let mut discovered = Vec::new();
+            let rows = desktop_statuses(|kind| {
+                discovered.push(kind);
+                std::future::ready(Some(ProviderStatus { kind, availability, detail: format!("{kind} checked") }))
+            }).await;
+            assert_eq!(discovered, [Local, Docker, Firecracker, Vm]);
+            assert_eq!(rows.iter().map(|row| row.kind).collect::<Vec<_>>(), [Local, Docker, Firecracker, Vm, Ssh, Peer]);
+            for row in &rows[..4] {
+                assert_eq!(row.availability, availability);
+                assert_eq!(row.detail, format!("{} checked", row.kind));
+            }
+            for (row, label, needle) in [(&rows[4], "SSH host", "audited"), (&rows[5], "Peer", "peer grant")] {
+                assert_eq!(row.label, label);
+                assert_eq!(row.availability, Availability::Unavailable);
+                assert!(row.detail.contains(needle), "{}", row.detail);
+            }
         }
     }
 
@@ -596,6 +618,8 @@ mod tests {
         assert!(rows.len() <= MAX_RUNS, "{}", rows.len());
         assert!(rows.iter().any(|row| row.run == 1 && row.state == "running"));
         assert_eq!(rows.first().map(|row| row.run), Some(MAX_RUNS as u64 + 10));
+        assert!(matches!(board.detail(2, Some(12)), Err(error) if error.code == Errc::NotFound));
+        assert!(!board.detail(1, Some(12)).unwrap().pending);
     }
 
     #[test]
@@ -607,16 +631,59 @@ mod tests {
         let row = &board.rows()[0];
         assert_eq!(row.error.as_ref().unwrap().len(), 2047);
         assert_eq!(row.result.files, 0);
-        let detail = board.detail(1).unwrap();
+        assert!(!board.detail(1, Some(12)).unwrap().pending);
+        let detail = board.detail(1, None).unwrap();
         assert_eq!(detail.error.unwrap().len(), MAX_MESSAGE - 1);
         assert!(detail.result.patch.is_none() && !detail.pending && !detail.applied);
+    }
+
+    #[test]
+    fn apply_review_keeps_the_total_and_the_first_paths_without_consuming_the_patch() {
+        for count in [1, 12, 13, MAX_FILES, MAX_FILES + 1] {
+            let board = Board::default();
+            board.record(started(1, PathBuf::from("/work")));
+            let patch: String = (0..count).map(|i| format!("diff --git a/{i} b/{i}\n")).collect();
+            board.record(finished(1, Some(&patch)));
+
+            let review = board.detail(1, Some(12)).unwrap();
+            assert!(review.pending && !review.applied);
+            assert_eq!(review.result.files_total, count);
+            assert!(review.result.patch.is_none() && review.result.final_message.is_none());
+            let full = board.detail(1, None).unwrap();
+            assert_eq!(full.result.files_total, count);
+            assert_eq!(full.result.files.len(), count.min(MAX_FILES));
+            assert_eq!(review.result.files, full.result.files[..count.min(12)]);
+            assert_eq!(full.result.patch.as_deref(), Some(patch.as_str()));
+            assert_eq!(full.result.final_message.as_deref(), Some("done"));
+            assert_eq!(board.detail(1, Some(u32::MAX)).unwrap().result.files, full.result.files);
+        }
+    }
+
+    #[test]
+    fn review_omits_large_bodies_and_full_detail_clips_at_utf8_boundaries() {
+        let board = Board::default();
+        let SandboxEvent::Started(mut run) = started(1, PathBuf::from("/work")) else { unreachable!() };
+        let message = format!("{}é", "a".repeat(MAX_MESSAGE - 1));
+        run.task = message.clone();
+        board.record(SandboxEvent::Started(run));
+        let patch = format!("{}é", "b".repeat(MAX_PATCH - 1));
+        board.record(SandboxEvent::Finished { run: 1, final_message: Some(message), patch: Some(patch) });
+
+        let review = board.detail(1, Some(12)).unwrap();
+        assert!(review.pending && review.result.patch.is_none() && review.result.final_message.is_none());
+        assert_eq!(review.task.len(), MAX_MESSAGE - 1);
+        let full = board.detail(1, None).unwrap();
+        assert_eq!(full.task, review.task);
+        assert_eq!(full.result.final_message.unwrap(), full.task);
+        assert_eq!(full.result.patch.unwrap().len(), MAX_PATCH - 1);
+        assert!(full.result.patch_truncated);
     }
 
     #[tokio::test]
     async fn the_tile_reviews_a_patch_on_demand_and_keeps_it_after_a_refused_apply() {
         with_local(async |dir, _| {
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            let local = desktop_status(ProviderStatus { kind: SandboxKind::Local, availability: Availability::Ready, detail: "ready".into() });
+            let local = ProviderRow { kind: SandboxKind::Local, label: "Local", availability: Availability::Ready, detail: "ready".into() };
             lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([local]));
             let runs = board(lease.data_dir());
             runs.record(started(7, lease.data_dir().join("removed-checkout")));
@@ -637,8 +704,13 @@ mod tests {
             assert_eq!(row["removed"], 1);
             assert!(row.get("patch").is_none() && row.get("finalMessage").is_none());
 
+            let review = response(sandbox_run_detail(dir.into(), 7, Some(12)).await);
+            assert_eq!(review["pending"], true);
+            assert_eq!(review["filesTotal"], 1);
+            assert_eq!(review["files"][0]["path"], "a.txt");
+            assert!(review["patch"].is_null() && review["finalMessage"].is_null());
             expect_message(sandbox_run_apply(dir.into(), 7).await, "workspace is gone");
-            let detail = response(sandbox_run_detail(dir.into(), 7).await);
+            let detail = response(sandbox_run_detail(dir.into(), 7, None).await);
             assert_eq!(detail["pending"], true);
             assert_eq!(detail["applied"], false);
             assert!(detail["patch"].as_str().unwrap().contains("+new"));
@@ -700,7 +772,7 @@ mod tests {
         board.record(started(9, std::env::temp_dir().join("omgui-missing-sandbox-workspace")));
         board.record(finished(9, Some("diff --git a/a b/a\n")));
         assert!(apply_run(&board, 9, None).is_err());
-        assert!(board.detail(9).unwrap().pending, "a refused apply leaves the patch pending");
+        assert!(board.detail(9, Some(12)).unwrap().pending, "a refused apply leaves the patch pending");
     }
 
     #[test]
@@ -869,9 +941,15 @@ mod tests {
     fn a_patch_applies_to_the_checkout_that_produced_it() {
         let outer = tempfile::tempdir().unwrap();
         let (board, repo) = pending_patch(outer.path(), 10);
+        assert!(board.detail(10, Some(12)).unwrap().pending);
+        let moved = apply_run(&board, 10, Some(outer.path())).unwrap_err();
+        assert_eq!(moved.code, Errc::PermissionDenied);
         apply_run(&board, 10, None).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap().replace("\r\n", "\n"), "changed\n");
-        assert!(!board.detail(10).unwrap().pending, "an applied patch is no longer pending");
+        assert!(!board.detail(10, Some(12)).unwrap().pending, "an applied patch is no longer pending");
+        let detail = board.detail(10, None).unwrap();
+        assert!(detail.applied && !detail.pending);
+        assert_eq!(detail.result.patch.as_deref(), Some(PATCH));
     }
 
     #[test]
@@ -885,7 +963,7 @@ mod tests {
         assert_eq!(error.code, Errc::Conflict, "{}", error.message);
         assert!(error.message.contains("replaced"), "{}", error.message);
         assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap().replace("\r\n", "\n"), "replacement\n");
-        assert!(board.detail(11).unwrap().pending, "a refused apply leaves the patch pending");
+        assert!(board.detail(11, Some(12)).unwrap().pending, "a refused apply leaves the patch pending");
     }
 
     #[test]
