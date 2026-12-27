@@ -89,3 +89,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
+      - name: Profile the long chat
+        if: github.event_name != 'workflow_dispatch'
+        timeout-minutes: 10
+        env:
+          OMGUI_SMOKE_NO_SANDBOX: '1'
+          OMGUI_FLAME: ${{ runner.temp }}/flame-graph-long-chat
+          RUNTIME_FILES: desktop/features/chat/verify/long-chat.runtime.mjs
+        run: |
+          npx --no-install tsx --tsconfig ../tooling/tsconfig.json ../tooling/verification/shards.ts
+          cat "$OMGUI_FLAME/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          name: flame-graph-long-chat
+          path: ${{ runner.temp }}/flame-graph-long-chat
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

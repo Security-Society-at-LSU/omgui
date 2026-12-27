@@ -286,10 +286,8 @@ function StreamingMarkdown({text}: {text: string}) {
     }
     return {parts, start};
   }, [completeLines, parser]);
-  return <VStack gap={3} data-transcript-message="">
-    {sections.parts}
-    <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
-  </VStack>;
+  const tail = <MarkdownSection key={sections.start} text={text.slice(sections.start)} />;
+  return <VStack gap={3} data-transcript-message="">{sections.parts.concat(tail)}</VStack>;
 }
 
 const outputStyle = {...plainStyle, maxHeight: '18rem', overflow: 'auto'} as const;
