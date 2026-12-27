@@ -173,7 +173,11 @@ test('a standalone tool file is checked by content, never executed or accepted a
   const contents = 'standalone jar';
   const tla = createHash('sha256').update(contents).digest('hex');
   const versions = {...pins, linuxX64Sha256: {...pins.linuxX64Sha256, tla}};
-  install('tla', versions, target, () => false, {...linux, fetcher: (_, path) => writeFileSync(path, contents)});
+  install('tla', versions, target, () => false, {
+    ...linux,
+    acquire: process.platform === 'linux' ? undefined : fd => assert.equal(fstatSync(fd).ino, statSync(`${target}.lock`).ino),
+    fetcher: (_, path) => writeFileSync(path, contents),
+  });
   const {XDG_CACHE_HOME} = process.env;
   try {
     process.env.XDG_CACHE_HOME = root;

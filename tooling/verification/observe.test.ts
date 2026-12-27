@@ -8,7 +8,10 @@ import type {TestContext} from 'node:test';
 import type {Catalog, Check} from './catalog.ts';
 import {applyObservations, auditObservations, createObserver, tracingAvailable} from './observe.ts';
 
+const mustTrace = process.platform === 'linux';
+
 function fixture(t: TestContext) {
+  assert.equal(tracingAvailable(), mustTrace, 'Linux requires strace with ptrace permissions. Other platforms have no tracer.');
   const temporary = mkdtempSync(join(tmpdir(), 'omgui-observation-test-'));
   const root = join(temporary, 'repo with spaces');
   const previous = process.env.TMPDIR;
@@ -45,16 +48,19 @@ function fixture(t: TestContext) {
 }
 
 test('audits successful descendant reads of tracked files without assigning them to another check', t => {
-  assert.ok(tracingAvailable(), 'Linux strace with ptrace permissions required');
   const {root, git, check, sibling, catalog, write, run} = fixture(t);
-  const input = 'fixtures/data > café.txt';
+  const input = process.platform === 'win32' ? 'fixtures/data + café.txt' : 'fixtures/data > café.txt';
   write(input);
   write('fixtures/declared/payload');
   write('fixtures/output');
   write('desktop/dist/generated.txt');
   write('desktop/node_modules/package/input.txt');
   write('tooling/verification/result-tests.ts');
-  symlinkSync(write('../outside.txt'), join(root, 'fixtures/escape'));
+  const escape = process.platform === 'win32' ? 'escape/outside.txt' : 'escape';
+  if (process.platform === 'win32') {
+    const outside = write('../other/outside.txt');
+    symlinkSync(dirname(outside), join(root, 'fixtures/escape'), 'junction');
+  } else symlinkSync(write('../outside.txt'), join(root, 'fixtures/escape'));
   write(sibling.file, 'export {};');
   write(check.file, `
     import {execFileSync} from 'node:child_process';
@@ -63,7 +69,7 @@ test('audits successful descendant reads of tracked files without assigning them
       const program = ${JSON.stringify(`
         const fs = require('node:fs');
         process.chdir('fixtures');
-        for (const file of [${JSON.stringify(input.slice('fixtures/'.length))}, 'declared/payload', 'untracked', 'escape', '../desktop/dist/generated.txt', '../desktop/node_modules/package/input.txt', '../tooling/verification/result-tests.ts']) fs.readFileSync(file);
+        for (const file of [${JSON.stringify(input.slice('fixtures/'.length))}, 'declared/payload', 'untracked', ${JSON.stringify(escape)}, '../desktop/dist/generated.txt', '../desktop/node_modules/package/input.txt', '../tooling/verification/result-tests.ts']) fs.readFileSync(file);
         fs.writeFileSync('output', 'changed');
       `)};
       execFileSync(process.execPath, ['-e', program]);
@@ -75,18 +81,18 @@ test('audits successful descendant reads of tracked files without assigning them
 
   const result = run([check]);
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.equal(result.traced, true);
+  assert.equal(result.traced, mustTrace);
   const report = auditObservations(root, catalog);
-  assert.deepEqual(report.observed, [check.id]);
-  assert.deepEqual(report.unobserved, [sibling.id]);
-  assert.deepEqual(report.violations, [`${check.id}: undeclared tracked input ${JSON.stringify(input)}`]);
-  assert.deepEqual(applyObservations(root, catalog, [input]), [check]);
-  assert.deepEqual(applyObservations(root, catalog, ['fixtures/output', 'fixtures/untracked', 'fixtures/escape']), []);
+  assert.equal(report.available, mustTrace);
+  assert.deepEqual(report.observed, mustTrace ? [check.id] : []);
+  assert.deepEqual(report.unobserved, mustTrace ? [sibling.id] : [check.id, sibling.id]);
+  assert.deepEqual(report.violations, mustTrace ? [`${check.id}: undeclared tracked input ${JSON.stringify(input)}`] : []);
+  assert.deepEqual(applyObservations(root, catalog, [input]), mustTrace ? [check] : []);
+  assert.deepEqual(applyObservations(root, catalog, ['fixtures/output', 'fixtures/untracked', `fixtures/${escape}`]), []);
   assert.equal(catalog.graph.reverse.has(input), false);
 });
 
 test('keeps previous inputs for affected selection without treating an ambiguous or failed run as evidence', t => {
-  assert.ok(tracingAvailable(), 'Linux strace with ptrace permissions required');
   const {root, git, check, sibling, catalog, write, run} = fixture(t);
   const source = `
     import {readFileSync} from 'node:fs';
@@ -124,6 +130,7 @@ test('keeps previous inputs for affected selection without treating an ambiguous
   rmSync(join(root, 'data'));
   git('add', '-u');
   const report = auditObservations(root, catalog);
-  assert.deepEqual(report.violations, [`${check.id}: undeclared tracked input "alternate"`]);
-  assert.deepEqual(applyObservations(root, catalog, ['data']), [check]);
+  assert.deepEqual(report.observed, mustTrace ? [check.id] : []);
+  assert.deepEqual(report.violations, mustTrace ? [`${check.id}: undeclared tracked input "alternate"`] : []);
+  assert.deepEqual(applyObservations(root, catalog, ['data']), mustTrace ? [check] : []);
 });
