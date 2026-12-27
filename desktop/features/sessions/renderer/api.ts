@@ -22,7 +22,7 @@ export type NavigationCommand = Shortcut<
 
 type Shortcut<Id extends WorkspaceShortcutId> = Id;
 
-export type SessionAction = {kind: 'rename' | 'move' | 'delete'; row: SessionRow};
+export type SessionAction = {kind: 'rename' | 'move' | 'delete'; row: Pick<SessionRow, 'id' | 'title' | 'project'>};
 
 export interface SessionActionDialogProps {
   action: SessionAction;
