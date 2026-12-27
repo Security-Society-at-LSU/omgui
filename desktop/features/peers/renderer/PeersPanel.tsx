@@ -157,8 +157,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
     handled.current = viewRequest;
   }, [viewRequest]);
   const {snapshot, error, busy, notice, command} = usePeers(managing);
-  const [filter, setFilter] = useState('');
-  const [sort, setSort] = useState<PeerSort>('name');
   const [selectedPeer, setSelectedPeer] = useState<string>();
   const [renaming, setRenaming, clearRename] = useDraft<{key: string; name: string} | undefined>(undefined);
   const [confirm, setConfirm, clearConfirm] = useDraft<Confirmation | undefined>(undefined);
@@ -373,6 +371,40 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 }
 
 type Controls = {busy: boolean; command: Command};
+
+function PeerContacts({snapshot, busy, command, peerCard, copyKey}: Controls & {
+  snapshot: PeersSnapshot; peerCard: (peer: PeerRow) => ReactNode; copyKey: (key: string) => () => void;
+}) {
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<PeerSort>('name');
+  const peers = useMemo(() => arrangeContacts(snapshot.peers, filter, sort), [snapshot.peers, filter, sort]);
+  const nearby = useMemo(() => filterContacts(snapshot.nearby, filter), [snapshot.nearby, filter]);
+
+  return <>
+    <Section title="Saved peers">
+      <HStack {...wrapRow} vAlign="center">
+        <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
+          <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
+        </VStack>
+        <Selector label="Sort" isLabelHidden size="sm" value={sort}
+          options={[...PEER_SORTS]}
+          onChange={value => setSort((value ?? 'name') as PeerSort)} />
+      </HStack>
+      {peers.length === 0
+        ? <Text color="secondary">{filter.trim() ? 'No peers match this filter.' : 'No peers yet. Add one by its public key.'}</Text>
+        : peers.map(peerCard)}
+    </Section>
+
+    <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
+      {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
+        detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
+        {actionButton('Copy key', 'ghost', copyKey(row.key))}
+        {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
+      </ItemCard>)}
+    </Section>
+  </>;
+}
+
 function AddPeerForm({own, busy, command}: Controls & {own: string | undefined}) {
   const [addKey, setAddKey, clearAddKey] = useDraft('');
   const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
