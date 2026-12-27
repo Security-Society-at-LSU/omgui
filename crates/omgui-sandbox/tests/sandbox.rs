@@ -9,7 +9,7 @@ use omgui_core_api::{Dom, Draft, ElementKind, Patch, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_sandbox::isolation::{apply_patch, patch_files};
 use omgui_sandbox::proto::{self, ExecRequest};
-use omgui_sandbox::{Admission, Approvals, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
+use omgui_sandbox::{Admission, Approvals, Availability, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
 use omgui_util_api::error::{Errc, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -211,6 +211,63 @@ fn parent(workspace: &tempfile::TempDir) -> SessionConfig {
 
 fn admission() -> Admission {
     Admission { kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: None }
+}
+
+#[tokio::test]
+async fn selective_probes_and_offers_only_consult_admitted_providers() {
+    use SandboxKind::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let link = Arc::new(PeerLink {
+        peers: Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some(vec![("peer-key".into(), Some("test peer".into()))])
+        }),
+        open: Box::new(|_| panic!("discovery must not start a worker")),
+    });
+    let mut config = omgui_settings::app::default_sandbox();
+    config.ssh_hosts = vec!["build-box".into()];
+    config.docker_image.clear();
+    let service = SandboxService::new(config, Arc::new(|_| panic!("no run expected")))
+        .with_stub(Some(STUB.clone())).with_peers(link);
+    assert_eq!(service.probe_kind(Local).await.unwrap().availability, Availability::Ready);
+    for kind in [Firecracker, Vm] {
+        assert_eq!(service.probe_kind(kind).await.is_some(), cfg!(feature = "vm"));
+    }
+
+    let offer = |kinds| service.host_tool_admitted(Arc::new(Scripted::default()), &SessionConfig::default(), Admission { kinds, ..admission() });
+    assert!(offer(Some(vec![])).is_none());
+    let local = offer(Some(vec![Local])).unwrap();
+    assert_eq!(local.input_schema["properties"]["kind"]["enum"], json!(["local"]));
+    assert!(!local.description.contains("test peer"));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let both = offer(Some(vec![Peer, Local])).unwrap();
+    assert_eq!(both.input_schema["properties"]["kind"]["enum"], json!(["local", "peer"]));
+    assert!(both.description.contains("test peer"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let all = offer(None).unwrap();
+    assert!(all.description.contains("test peer"));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let ssh = service.probe_kind(Ssh).await.unwrap();
+    if !cfg!(windows) && omgui_exec::program::which("ssh").is_some() {
+        assert_eq!(ssh.availability, Availability::Ready);
+        assert!(ssh.detail.contains("build-box"));
+        assert!(offer(Some(vec![Ssh])).unwrap().description.contains("build-box"));
+        assert!(all.description.contains("build-box"));
+    }
+    let peer = service.probe_kind(Peer).await.unwrap();
+    assert_eq!(peer.availability, Availability::Ready);
+    assert_eq!(peer.detail, "test peer");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    let statuses = tokio::spawn(service.probe()).await.unwrap();
+    assert!(statuses.ends_with(&[ssh, peer]));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    let missing = service.with_stub(None);
+    assert_eq!(missing.probe_kind(Local).await.unwrap().availability, Availability::Unavailable);
 }
 
 fn scripted_tool(service: &SandboxService, workspace: &tempfile::TempDir, calls: Vec<ToolCall>) -> (ToolSpec, Arc<Scripted>) {

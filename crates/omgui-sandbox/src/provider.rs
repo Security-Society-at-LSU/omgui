@@ -182,9 +182,10 @@ fn missing_stub() -> String {
     if packaged_stub().is_some() { NO_BUNDLED_STUB } else { NO_STUB }.into()
 }
 
-pub(crate) fn offered(m: &Machine) -> impl Iterator<Item = (SandboxKind, String)> {
+pub(crate) fn offered(m: &Machine, allowed: Option<&[SandboxKind]>) -> impl Iterator<Item = (SandboxKind, String)> {
     use SandboxKind::*;
-    SandboxKind::ALL.iter().copied().filter_map(move |kind| {
+    let kinds = SandboxKind::ALL.iter().copied().filter(move |kind| allowed.is_none_or(|list| list.contains(kind)));
+    kinds.filter_map(move |kind| {
         let description = match kind {
             Local if m.stub.is_some() && platform::shell_available() =>
                 "this machine; no OS-level containment; changes use an isolated Git checkout unless isolation is false".into(),
@@ -216,7 +217,7 @@ pub(crate) fn offered(m: &Machine) -> impl Iterator<Item = (SandboxKind, String)
     })
 }
 
-async fn status(m: &Machine, kind: SandboxKind) -> Option<ProviderStatus> {
+pub(crate) async fn status(m: &Machine, kind: SandboxKind) -> Option<ProviderStatus> {
     use SandboxKind::*;
     let (availability, detail) = match kind {
         Local => match &m.stub {

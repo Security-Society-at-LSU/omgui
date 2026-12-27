@@ -93,19 +93,28 @@ fn provider(kind: SandboxKind) -> (&'static str, Option<&'static str>) {
 
 async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
     let journal: OpenJournal = Arc::new(|_: &str| Err(omgui_util_api::error::err(Errc::Unsupported, "sandbox runs aren't available here")));
-    SandboxService::new(config, journal).probe().await.into_iter().map(desktop_status).collect()
+    let service = SandboxService::new(config, journal);
+    desktop_statuses(async |kind| service.probe_kind(kind).await).await
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
     ConfigStore::in_dir(lease.data_dir()).into_config().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
-fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {
-    let (label, blocked) = provider(kind);
-    match blocked {
-        Some(reason) => ProviderRow { kind, label, availability: Availability::Unavailable, detail: reason.into() },
-        None => ProviderRow { kind, label, availability, detail },
+async fn desktop_statuses(mut discover: impl AsyncFnMut(SandboxKind) -> Option<ProviderStatus>) -> Arc<[ProviderRow]> {
+    let mut rows = Vec::with_capacity(SandboxKind::ALL.len());
+    for &kind in SandboxKind::ALL {
+        let (label, blocked) = provider(kind);
+        let (availability, detail) = match blocked {
+            Some(reason) => (Availability::Unavailable, reason.into()),
+            None => {
+                let Some(status) = discover(kind).await else { continue };
+                (status.availability, status.detail)
+            }
+        };
+        rows.push(ProviderRow { kind, label, availability, detail });
     }
+    rows.into()
 }
 
 #[derive(Default)]
@@ -358,10 +367,12 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     let Ok(sandbox) = app.config().load_shared().map(|config| config.sandbox.clone()) else { return };
     let board = board(app.data_dir());
     let service = service(app, Arc::clone(&board), sandbox.clone());
-    let ready: Vec<_> = service.probe().await.into_iter()
-        .filter(|status| provider(status.kind).1.is_none() && status.availability == Availability::Ready)
-        .map(|status| status.kind)
-        .collect();
+    let mut ready = Vec::new();
+    for &kind in SandboxKind::ALL {
+        if provider(kind).1.is_none() && service.probe_kind(kind).await.is_some_and(|status| status.availability == Availability::Ready) {
+            ready.push(kind);
+        }
+    }
     if ready.is_empty() { return }
     let (cancel, trigger) = Cancel::pair();
     let guard = Guard {
@@ -556,19 +567,26 @@ mod tests {
         assert!(!full_access("omp", None));
     }
 
-    #[test]
-    fn providers_the_desktop_cannot_enforce_say_why() {
-        let ready = |kind| ProviderStatus { kind, availability: Availability::Ready, detail: "ready".into() };
-        for kind in [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm] {
-            assert_eq!(desktop_status(ready(kind)).availability, Availability::Ready, "{kind}");
-        }
-        for (kind, needle) in [
-            (SandboxKind::Ssh, "SSH"), (SandboxKind::Peer, "peer grant"),
-        ] {
-            let status = desktop_status(ready(kind));
-            assert_eq!(status.availability, Availability::Unavailable, "{kind}");
-            assert!(status.detail.contains(needle), "{kind}: {}", status.detail);
-            assert!(provider(kind).1.is_some());
+    #[tokio::test]
+    async fn desktop_reports_refusals_without_discovering_blocked_providers() {
+        use SandboxKind::*;
+        for availability in [Availability::NotConfigured, Availability::Ready] {
+            let mut discovered = Vec::new();
+            let rows = desktop_statuses(async |kind| {
+                discovered.push(kind);
+                Some(ProviderStatus { kind, availability, detail: format!("{kind} checked") })
+            }).await;
+            assert_eq!(discovered, [Local, Docker, Firecracker, Vm]);
+            assert_eq!(rows.iter().map(|row| row.kind).collect::<Vec<_>>(), [Local, Docker, Firecracker, Vm, Ssh, Peer]);
+            for row in &rows[..4] {
+                assert_eq!(row.availability, availability);
+                assert_eq!(row.detail, format!("{} checked", row.kind));
+            }
+            for (row, label, needle) in [(&rows[4], "SSH host", "audited"), (&rows[5], "Peer", "peer grant")] {
+                assert_eq!(row.label, label);
+                assert_eq!(row.availability, Availability::Unavailable);
+                assert!(row.detail.contains(needle), "{}", row.detail);
+            }
         }
     }
 
@@ -662,7 +680,7 @@ mod tests {
     async fn the_tile_reviews_a_patch_on_demand_and_keeps_it_after_a_refused_apply() {
         with_local(async |dir, _| {
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            let local = desktop_status(ProviderStatus { kind: SandboxKind::Local, availability: Availability::Ready, detail: "ready".into() });
+            let local = ProviderRow { kind: SandboxKind::Local, label: "Local", availability: Availability::Ready, detail: "ready".into() };
             lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([local]));
             let runs = board(lease.data_dir());
             runs.record(started(7, lease.data_dir().join("removed-checkout")));

@@ -216,6 +216,10 @@ impl SandboxService {
         provider::probe(self.machine.clone())
     }
 
+    pub async fn probe_kind(&self, kind: SandboxKind) -> Option<ProviderStatus> {
+        provider::status(&self.machine, kind).await
+    }
+
     pub fn host_tool(&self, adapter: Arc<dyn Adapter>, template: &SessionConfig) -> Option<ToolSpec> {
         self.host_tool_with(adapter, template, None)
     }
@@ -229,9 +233,8 @@ impl SandboxService {
         if !capabilities.host_tools || !capabilities.sandbox_only {
             return None;
         }
-        let allowed = admission.as_ref().and_then(|policy| policy.kinds.as_ref());
-        let (kinds, available): (Vec<_>, Vec<_>) = provider::offered(&self.machine)
-            .filter(|(kind, _)| allowed.is_none_or(|kinds| kinds.contains(kind)))
+        let allowed = admission.as_ref().and_then(|policy| policy.kinds.as_deref());
+        let (kinds, available): (Vec<_>, Vec<_>) = provider::offered(&self.machine, allowed)
             .map(|(kind, describe)| (kind, format!("- {kind}: {describe}")))
             .unzip();
         if kinds.is_empty() { return None; }
