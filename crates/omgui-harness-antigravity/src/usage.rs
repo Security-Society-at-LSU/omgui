@@ -16,7 +16,9 @@ const CURSOR_FILE: &str = "usage-cursor.json";
 const SWEEP_MAX_AGE: Duration = Duration::from_secs(13 * 12 * 60 * 60);
 static REPORT_LOCK: Mutex<()> = Mutex::new(());
 
-const TERMINAL_STATUS: i64 = 3;
+const DONE: i64 = 3;
+const CANCELLED: i64 = 6;
+const FAILED: i64 = 7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tokens {
@@ -203,6 +205,7 @@ fn start_worker(mut state: State, delays: [Duration; 3]) -> Option<Sender<Job>> 
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    state.closed = true;
                     for turn in latest.values() { state.report(turn); }
                     break;
                 }
@@ -297,13 +300,14 @@ struct State {
     agent_dir: PathBuf,
     parent: Option<UsageParent>,
     earliest: Option<i64>,
+    closed: bool,
     next: HashMap<String, i64>,
     warned: HashSet<String>,
 }
 
 impl State {
     fn new(cursor_path: PathBuf, agent_dir: PathBuf, parent: Option<UsageParent>, earliest: Option<i64>) -> Self {
-        Self { cursor_path, agent_dir, parent, earliest, next: HashMap::new(), warned: HashSet::new() }
+        Self { cursor_path, agent_dir, parent, earliest, closed: earliest.is_some(), next: HashMap::new(), warned: HashSet::new() }
     }
 
     fn load(&mut self) {
@@ -329,7 +333,7 @@ impl State {
         let mut cursor = after;
         let mut outcome = Outcome::Done;
         for step in steps {
-            if step.status != TERMINAL_STATUS {
+            if !matches!(step.status, DONE | CANCELLED | FAILED) && !(self.closed && step.completed.is_some()) {
                 outcome = Outcome::Waiting(cursor);
                 break;
             }

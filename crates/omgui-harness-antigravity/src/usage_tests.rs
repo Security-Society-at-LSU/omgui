@@ -4,6 +4,7 @@ use serde_json::json;
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.5.25-cache.db");
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-cache.db");
 const FIXTURE_164: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4-cache.db");
+const FAILED_STEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4-failed-step.db");
 const CONVERSATION: &str = "54f831b2-c638-4fd8-9257-fcbd71252257";
 
 #[test]
@@ -179,6 +180,29 @@ fn an_unfinished_row_is_reported_once_it_finishes() {
     drop(connection);
     let written = report(&mut recorder, None);
     assert_eq!(written.iter().map(|line| line["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), [format!("{CONVERSATION}:1"), format!("{CONVERSATION}:2")]);
+}
+
+#[test]
+fn calls_after_a_failed_step_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut recorder = recorder(dir.path(), None, "1.5.25");
+    let db = recorder.conversations.join(format!("{CONVERSATION}.db"));
+    std::fs::copy(FAILED_STEP, &db).unwrap();
+    assert_eq!(steps(&db, -1).unwrap().iter().map(|step| step.status).collect::<Vec<_>>(), [3, 3, 7, 7, 3, 3, 3, 3]);
+    let calls = [(1, 9572, 1417, 0), (4, 3569, 288, 7515), (7, 2111, 445, 9304)];
+    assert_calls(&report(&mut recorder, None), &calls);
+    assert_calls(&report(&mut recorder, None), &calls);
+}
+
+#[test]
+fn failed_and_cancelled_calls_report_their_tokens_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut recorder = recorder(dir.path(), None, "1.5.25");
+    create_steps(dir.path(), CONVERSATION,
+        "(1, 7, x'4a080805100718034801'), (2, 6, x'4a080805100718034801'), (3, 8, x'4a080805100718034801'), (4, 3, x'4a080805100718034801')");
+    let calls = [(1, 7, 3, 0), (2, 7, 3, 0)];
+    assert_calls(&report(&mut recorder, None), &calls);
+    assert_calls(&report(&mut recorder, None), &calls);
 }
 
 #[test]
@@ -590,6 +614,50 @@ fn startup_recovers_a_legacy_conversation_with_a_verified_cursor() {
     let written = lines(&dir.path().join("agent"));
     assert_eq!(written.len(), 1);
     assert_eq!(written[0]["id"], format!("{CONVERSATION}:3"));
+}
+
+fn swept_ids(steps: &str, cursor: i64) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
+    let private = delegated_run(dir.path(), "omgui-child");
+    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
+    let db = rusqlite::Connection::open(conversations.join(format!("{CONVERSATION}.db"))).unwrap();
+    db.execute_batch(&format!("DELETE FROM steps; INSERT INTO steps VALUES {steps};")).unwrap();
+    drop(db);
+    std::fs::write(private.join(PENDING_FILE), r#"{"version":"1.5.25"}"#).unwrap();
+    std::fs::write(private.join(CURSOR_FILE), format!(r#"{{"{CONVERSATION}":{cursor}}}"#)).unwrap();
+    let root = dir.path().join("delegated-harness");
+    sweep_delegated_into(&root, &agent);
+    sweep_delegated_into(&root, &agent);
+    lines(&agent).iter().map(|line| line["id"].as_str().unwrap().rsplit_once(':').unwrap().1.to_owned()).collect()
+}
+
+#[test]
+fn startup_recovers_a_run_that_stopped_at_a_failed_step_without_repeating_calls() {
+    let call = "x'4a080805100718034801'";
+    assert_eq!(swept_ids(&format!("(1, 3, {call}), (2, 7, NULL), (3, 3, {call}), (4, 6, {call}), (5, 3, {call})"), 1), ["3", "4", "5"]);
+}
+
+#[test]
+fn an_unknown_status_blocks_a_closed_run_only_without_a_completion_time() {
+    let call = "x'4a080805100718034801'";
+    let now = u64::try_from(omgui_util_api::time::now_ms() / 1000).unwrap();
+    let ended: String = timestamp_metadata(now).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(swept_ids(&format!("(1, 42, x'{ended}'), (2, 3, {call})"), 0), ["1", "2"]);
+    assert_eq!(swept_ids(&format!("(1, 42, {call}), (2, 3, {call})"), 0), [""; 0]);
+}
+
+#[test]
+fn an_unknown_status_waits_for_the_session_to_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut recorder = reported(dir.path(), None);
+    let db = unfinished(dir.path());
+    rusqlite::Connection::open(&db).unwrap()
+        .execute("UPDATE steps SET status = 42, metadata = ?1 WHERE idx = 2", [timestamp_metadata(1_797_866_492)]).unwrap();
+    assert_eq!(report(&mut recorder, None).len(), 1, "a live run may still be writing the step");
+    drop(recorder);
+    assert_eq!(wait_for_lines(dir.path(), 2).len(), 2);
 }
 
 #[test]
