@@ -190,7 +190,7 @@ mod tests {
 
     fn agy_limits() -> Vec<QuotaLimit> {
         vec![QuotaLimit {
-            label: "Gemini Models · 5h".into(),
+            label: "Gemini Models: 5h".into(),
             window: "5h",
             fraction: 0.4,
             resets_at: Some(1_800_000_000_000),
@@ -272,10 +272,12 @@ mod tests {
             {"label":"Gemini Models · 7d","window":{"id":"7d"}}
         ]}]}"#).unwrap();
         let mut limits = agy_limits();
-        limits.push(QuotaLimit { label: "Gemini Models · 7d".into(), window: "7d", fraction: 0.3, resets_at: None });
+        limits.push(QuotaLimit { label: "Gemini Models: 7d".into(), window: "7d", fraction: 0.3, resets_at: None });
         let snapshot = AgySnapshot { limits: limits.into(), reported_at: REPORTED_AT, stale: true };
         merge_antigravity(&mut usage, Some(&snapshot));
         let limits = &usage.providers[0].accounts[0].limits;
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].label, "Gemini Models: 5h");
         assert_eq!((limits[0].fraction, limits[0].stale), (Some(0.2), false));
         assert_eq!((limits[1].fraction, limits[1].stale), (Some(0.3), true));
     }

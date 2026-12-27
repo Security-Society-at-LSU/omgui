@@ -106,7 +106,7 @@ function EnabledModels({settings, busy, change}: SettingsProps) {
   const enabled = useMemo(() => settings.models.filter(item => item.enabled).length, [settings.models]);
   const expand = groups.length === 1 || !!query.trim();
   return <details className="models-section">
-    <summary>Enabled models · {enabled} of {settings.models.length}</summary>
+    <summary>Enabled models: {enabled} of {settings.models.length}</summary>
     {settings.models.length === 0 ? <Text type="supporting">No models reported by OMP.</Text> :
       <VStack gap={1} className="models-groups">
         <VStack className="preferences-fields" gap={1}>
@@ -115,7 +115,7 @@ function EnabledModels({settings, busy, change}: SettingsProps) {
         </VStack>
         {!groups.length && <Text type="supporting" role="status">No matching models.</Text>}
         {groups.map(group => <details className="models-section" key={group.id} open={expand}>
-          <summary title={group.id}>{group.name} · {group.models.filter(item => item.enabled).length} of {group.models.length}</summary>
+          <summary title={group.id}>{group.name}: {group.models.filter(item => item.enabled).length} of {group.models.length}</summary>
           <ul className="preferences-list models-checks">{group.models.map(model => <li key={model.selector}>
             <label title={model.selector}>{toggle('model', model.selector, model.enabled, busy, change)}{model.label}</label>
           </li>)}</ul>
@@ -141,7 +141,7 @@ function ProviderList({settings, busy, change, edit}: SettingsProps & {edit: (pr
           {toggles.get(item.id)}
           <VStack gap={0}>
             <Text weight="medium">{item.id}</Text>
-            <Text type="supporting">{item.models.length === 1 ? '1 model' : `${item.models.length} models`} · {apiName(item.api)}</Text>
+            <Text type="supporting">{item.models.length === 1 ? '1 model' : `${item.models.length} models`}, {apiName(item.api)}</Text>
           </VStack>
           {ghostAction(`Edit ${item.id}`, () => edit(item), busy, 'Edit')}
         </li>)}
@@ -192,7 +192,7 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
     void change({kind: 'customProvider', value: {...provider, models: ids, auth, apiKeyEnv}}, revision, close);
   }, invalid)}>
     <VStack gap={3} className="models-fields">
-      <label>{original ? 'Provider ID · fixed' : 'Provider ID · required'}<input name="providerId" required readOnly={!!original} maxLength={128}
+      <label>{original ? 'Provider ID (fixed)' : 'Provider ID (required)'}<input name="providerId" required readOnly={!!original} maxLength={128}
         placeholder="e.g. lab" autoFocus={!original} autoComplete="off" spellCheck={false}
         pattern="(?:[a-zA-Z0-9_.]|-)+" title="Use letters, numbers, dots, underscores or hyphens."
         {...field('id')} />
@@ -345,7 +345,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
         : providers ? <ProviderList {...{settings, busy, change, edit}} /> : <>
       <EnabledModels {...{settings, busy, change}} />
       <details className="models-section">
-        <summary>Model overrides · {settings.overrides.length}</summary>
+        <summary>Model overrides: {settings.overrides.length}</summary>
         <Overrides {...{settings, busy, change}} />
       </details>
       {settings.harnesses.length > 0 && <details className="models-section">

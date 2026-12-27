@@ -11,12 +11,12 @@ export const filterProjects = historyFilter<ProjectSummary>(
 );
 
 export function projectLocation(cwd: string | null, sessions: number): string {
-  return `${cwd ?? 'No folder'} · ${sessionCountLabel(sessions)}`;
+  return `${cwd ?? 'No folder'}, ${sessionCountLabel(sessions)}`;
 }
 
 export function formatProjectSummaryMeta({cwd, sessions, lastActive}: ProjectSummary, nowMs: number): string {
   const location = projectLocation(cwd, sessions);
-  return lastActive > 0 ? `${location} · ${formatRelativeTime(lastActive, nowMs)}` : location;
+  return lastActive > 0 ? `${location}, ${formatRelativeTime(lastActive, nowMs)}` : location;
 }
 
 export function digestStatusText(session: ProjectSessionItem): {text: string; tone: 'muted' | 'warn'} {
@@ -29,8 +29,8 @@ export function digestStatusText(session: ProjectSessionItem): {text: string; to
 
 export function formatProjectSessionMeta(session: ProjectSessionItem, nowMs: number, status = digestStatusText(session)): string {
   const turns = session.turns === 1 ? '1 turn' : `${session.turns} turns`;
-  const harness = session.harness ? `${session.harness} · ` : '';
-  return `${harness}${turns} · ${formatRelativeTime(session.lastActive, nowMs)} · ${status.text}`;
+  const harness = session.harness ? `${session.harness}, ` : '';
+  return `${harness}${turns}, ${formatRelativeTime(session.lastActive, nowMs)}, ${status.text}`;
 }
 
 export function deleteProjectDescription(sessionCount: number | null): string {

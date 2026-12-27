@@ -154,10 +154,10 @@ test('bubbles urgency Needs you > Running > Done and keeps counts when showDeleg
   assert.deepEqual(hidden.children, []);
   assert.deepEqual(hidden.counts, {total: 3, waiting: 1, working: 1, done: 1});
   assert.equal(hidden.childUrgency, 'Needs you');
-  assert.equal(formatDelegatedSummary(hidden.counts), '3 delegated · 1 needs you · 1 running');
-  assert.equal(formatDelegatedSummary({total: 3, waiting: 1, working: 0, done: 2}), '3 delegated · 1 needs you');
-  assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 2, done: 0}), '2 delegated · 2 running');
-  assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 0, done: 2}), '2 delegated · 2 done');
+  assert.equal(formatDelegatedSummary(hidden.counts), '3 delegated, 1 needs you, 1 running');
+  assert.equal(formatDelegatedSummary({total: 3, waiting: 1, working: 0, done: 2}), '3 delegated, 1 needs you');
+  assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 2, done: 0}), '2 delegated, 2 running');
+  assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 0, done: 2}), '2 delegated, 2 done');
   assert.equal(formatDelegatedSummary({total: 2, waiting: 0, working: 0, done: 0}), '2 delegated');
 });
 

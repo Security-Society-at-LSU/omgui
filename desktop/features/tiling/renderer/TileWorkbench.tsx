@@ -163,7 +163,7 @@ function MinimumDialog({tile, title, host, saved, dispatch, close}: {
   }
   return <Dialog isOpen host={host} aria-label="Minimum tile size" width="22rem" onOpenChange={open => { if (!open) close(); }}>
     <VStack gap={3}>
-      <DialogHeader title={title + ' · Minimum size'} />
+      <DialogHeader title={title + ': Minimum size'} />
       <TextInput size="sm" controlClassName="tile-size-field" label="Minimum width (px)" htmlName="tileMinWidth" hasAutoFocus inputMode="numeric" placeholder="Auto" value={width} onChange={setWidth} onEnter={apply} />
       <TextInput size="sm" controlClassName="tile-size-field" label="Minimum height (px)" htmlName="tileMinHeight" inputMode="numeric" placeholder="Auto" value={height} onChange={setHeight} onEnter={apply} />
       {!valid && <Text role="alert">Use whole numbers from 0 to 65535.</Text>}

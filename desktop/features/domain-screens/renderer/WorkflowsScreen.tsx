@@ -173,7 +173,7 @@ export function WorkflowsScreen({session, harness, project = null}: {
         {ghostAction('Refresh workflows', definitions.reload, busy)}
       </VStack>
       <ul className="preferences-list" aria-label="Workflows">{data.workflows.map(workflow => <li key={workflow.role}>
-        <VStack gap={0}><Text as="p">{workflow.role}{workflow.rules.kind === 'managed' && ` · ${workflow.rules.name}`}</Text>
+        <VStack gap={0}><Text as="p">{workflow.role}{workflow.rules.kind === 'managed' && `: ${workflow.rules.name}`}</Text>
           <Text type="supporting">{workflow.models.join(', ') || 'No model selectors'}</Text></VStack>
         <VStack className="preferences-actions" gap={2}>
           <Button label={`Edit ${workflow.role}`} size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />

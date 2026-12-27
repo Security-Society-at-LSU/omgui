@@ -82,7 +82,7 @@ export const Message = memo(function Message({id, sessionId, role, text, images,
 const VoiceMessage = memo(function VoiceMessage({turn}: {turn: VoiceTurn}) {
   const label = <HStack gap={1} vAlign="center">
     <Icon icon="microphone" size="xsm" />
-    <Text type="supporting">{turn.role === 'user' ? 'You · Voice' : 'Assistant · Voice'}</Text>
+    <Text type="supporting">{turn.role === 'user' ? 'You (voice)' : 'Assistant (voice)'}</Text>
   </HStack>;
   const text = <Text as="p" display="block" className="voice-message-text" color={turn.isFinal ? 'primary' : 'secondary'}
     data-transcript-message="">{turn.text}</Text>;

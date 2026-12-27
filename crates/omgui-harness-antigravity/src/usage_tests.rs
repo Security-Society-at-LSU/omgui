@@ -274,7 +274,7 @@ fn assert_gemini(fixture: &str, expected: [(f64, i64); 2]) {
     let parsed = parse_live(fixture).unwrap();
     assert_eq!(parsed.len(), 2);
     for ((limit, window), (remaining, resets_at)) in parsed.iter().zip(["7d", "5h"]).zip(expected) {
-        assert_eq!(limit.label, format!("Gemini Models · {window}"));
+        assert_eq!(limit.label, format!("Gemini Models: {window}"));
         assert_eq!(limit.window, window);
         let fraction = (1.0 - remaining) as f32;
         if fraction == 0.0 {

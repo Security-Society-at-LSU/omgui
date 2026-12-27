@@ -47,7 +47,7 @@ async function drawImage(surface: HTMLCanvasElement, load: LoadImage, active: ()
     const context = surface.getContext('2d');
     if (!context) throw new Error('No canvas context');
     context.drawImage(bitmap, 0, 0);
-    return `${bitmap.width} × ${bitmap.height} · ${format}`;
+    return `${bitmap.width} × ${bitmap.height}, ${format}`;
   } finally {
     bitmap.close();
   }
@@ -79,7 +79,7 @@ function Thumbnail({load, alt}: {load: LoadImage; alt: string}) {
   }, [load]);
   return <>
     <canvas ref={canvas} width={0} height={0} role="img" aria-label={alt} className="sent-image-preview" />
-    <Text type="supporting" color="inherit">{failed ? `Image unavailable · Retry ${alt}` : alt}</Text>
+    <Text type="supporting" color="inherit">{failed ? `Image unavailable. Retry ${alt}` : alt}</Text>
   </>;
 }
 
@@ -116,7 +116,7 @@ export function ImageInspector({label, alt, load, preview = false}: ImageInspect
   const close = (open: boolean) => { if (!open) setRequest(null); };
   return <>
     <Button ref={trigger} size="sm" className={preview ? 'sent-image-trigger' : undefined}
-      label={unavailable ? `Image unavailable · Retry ${alt}` : label} onClick={open}>
+      label={unavailable ? `Image unavailable. Retry ${alt}` : label} onClick={open}>
       {preview ? <Thumbnail load={load} alt={alt} /> : undefined}
     </Button>
     {request && trigger.current && createPortal(<Dialog aria-label={alt} isOpen onOpenChange={close} width="fit-content" maxHeight="85dvh">

@@ -68,7 +68,7 @@ pub fn inspect(catalog: &ThemeCatalog, set: &TokenSet, appearance: &Appearance, 
         let mut source = origin((name, get)).map_or_else(String::new, |(slot, state)| {
             let path = format!("{}.{}.{}", slot.component, slot.part, state);
             let layer = deps.declared.get(&format!("style.{path}.{name}")).copied().unwrap_or(&deps.builtin);
-            format!("{layer} · {path}")
+            format!("{layer} ({path})")
         });
         let value = if name == "bg" && set.transparent_ground(key, spec.bg) {
             "Transparent (window ground)".into()

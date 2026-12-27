@@ -20,7 +20,7 @@ function Checks({legend, choices, values, onChange}: {legend: string; choices: s
   const options = [...new Set([...choices, ...values])];
   if (!options.length) return null;
   return <details className="models-section">
-    <summary>{legend} · {values.length || (legend === 'Tools' ? 'OMP defaults' : 'None')}</summary>
+    <summary>{legend}: {values.length || (legend === 'Tools' ? 'OMP defaults' : 'None')}</summary>
     <VStack className="models-checks" gap={1}>{options.map(name => <label key={name}>
       <input type="checkbox" checked={values.includes(name)} onChange={event => onChange(event.currentTarget.checked
         ? [...values, name] : values.filter(value => value !== name))} /><Text type="inherit">{name}</Text>
@@ -125,9 +125,9 @@ function Definitions({actions, session, projectToken, onDirtyChange, changedChat
         <label>Agent definition<select aria-label="Agent definition" disabled={busy || dirty} value={base?.id ?? ''}
           onChange={event => void choose(agents.find(agent => agent.id === event.currentTarget.value))}>
           <option value="">New global agent</option>
-          {base && !current && <option value={base.id}>{draft.name} · Missing</option>}
+          {base && !current && <option value={base.id}>{draft.name} (missing)</option>}
           {agents.map(agent => <option key={agent.id} value={agent.id}>
-            {agent.name} · {agent.scope === 'user' ? 'User' : 'Project'}{agent.enabled ? '' : ' · Disabled'}
+            {agent.name}: {agent.scope === 'user' ? 'User' : 'Project'}{agent.enabled ? '' : ' (disabled)'}
           </option>)}
         </select></label>
         {current && !dirty && action('New agent', () => void choose(), busy)}
@@ -149,8 +149,8 @@ function Definitions({actions, session, projectToken, onDirtyChange, changedChat
       }), conflict || !choices.value)}>
         <fieldset disabled={busy} className="preferences-fields">
           <VStack gap={2} className="models-fields">
-            <label>Name · required<input placeholder="e.g. reviewer" required maxLength={64} {...field('name')} /></label>
-            <label>Description · required<input placeholder="When to use this agent" required {...field('description')} /></label>
+            <label>Name (required)<input placeholder="e.g. reviewer" required maxLength={64} {...field('name')} /></label>
+            <label>Description (required)<input placeholder="When to use this agent" required {...field('description')} /></label>
             <ModelSelectors placeholder="OMP default, @role or provider/model" {...field('model')} />
             {defaultSelect('Thinking level', field('thinking'), choices.value?.thinking ?? [])}
           </VStack>

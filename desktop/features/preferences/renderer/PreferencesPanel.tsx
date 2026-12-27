@@ -183,7 +183,7 @@ function OpenDocument({selection, project, onChanged, onBack}: {
     {dirty && <Button variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
     <Button variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
   </>}>
-    <Text type="supporting" className="preferences-path">{scopeName[key.scope]} · {path}</Text>
+    <Text type="supporting" className="preferences-path">{scopeName[key.scope]}: {path}</Text>
     <label>Rule Markdown
       <textarea autoFocus spellCheck={false} className="preferences-code" value={text} disabled={busy}
         onChange={event => {
@@ -252,8 +252,8 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
       <Notice {...feedback} />
       {sharedOnly && !project ? null : !value || error ? <LoadState error={error} reload={reload} /> : value.length === 0 ? <p>No {names[tab].toLowerCase()} found.</p>
         : <ul className="preferences-list">{value.map(row => <li key={`${row.key.scope}:${row.key.kind}:${row.key.name}`}>
-          <div><strong>{row.key.name}</strong><p>{scopeName[row.key.scope]} · {row.path}
-            {row.key.name.endsWith('.md.disabled') ? ' · Disabled' : ''}</p></div>
+          <div><strong>{row.key.name}</strong><p>{scopeName[row.key.scope]}: {row.path}
+            {row.key.name.endsWith('.md.disabled') ? ' (disabled)' : ''}</p></div>
           <Button size="sm" label={row.exists ? `Open ${row.key.name}` : `Create ${row.key.name}`}
             isDisabled={picking} onClick={() => setSelection(row)} />
         </li>)}</ul>}
@@ -422,8 +422,8 @@ function ComposerGlowControls({glow, busy, save, feedback}: {
         <Choice label="Voice source" value={glow.source} disabled={!glow.voice} onChange={source => update({source})}
           options={[['microphone', 'Microphone'], ['speech', 'AI speech'], ['both', 'Both']]} />
         <Choice label="Glow palette" value={glow.palette} onChange={palette => update({palette})} options={[
-          ['lime', 'Lime · Blue · Lavender'],
-          ['sunset', 'Lavender · Teal · Orange'],
+          ['lime', 'Lime, Blue, Lavender'],
+          ['sunset', 'Lavender, Teal, Orange'],
           ['white', 'White'],
           ['custom', 'Custom'],
         ]} />
@@ -514,7 +514,7 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
             aria-disabled={busy} aria-describedby={`${textSizeHelpId} ${textSizeFeedback.descriptionId}`}
             options={textSizes}
             onChange={size => void save({kind: 'chatTextSize', value: Number(size)}, {saved: `Text size saved: ${size}%.`})} />
-          <Text as="p" id={textSizeHelpId} type="supporting">Chat zoom · Ctrl + / −</Text>
+          <Text as="p" id={textSizeHelpId} type="supporting">Chat zoom: Ctrl + / −</Text>
           <Actions><Button size="sm" variant="ghost" label="Reset text size"
             isDisabled={busy || value.chatTextSize === CHAT_TEXT_SIZE_DEFAULT}
             onClick={event => {

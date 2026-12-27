@@ -163,7 +163,7 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
     <List edge="flush" hasDividers>
       {offers.map(offer => (
         <ListItem key={offer.uri} label={offer.name} isDisabled={busy}
-          description={`${offer.server} · ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
+          description={`${offer.server}, ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
           onClick={() => {
             if (!busy) void run(`Opening ${offer.name}`, () => api.surfacesOpenAvailable(sessionId, offer.uri));
           }} />
@@ -372,8 +372,8 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
         onKeyUp={viewOnly ? undefined : event => onKey(event, false)}
         onBlur={() => queue.releaseHeld()} />
       <Text type="supporting" hasTabularNumbers>
-        {kindLabel(entry.server, entry.mode)}{size ? ` · ${size.width}×${size.height}` : ' · Waiting for the first frame…'}
-        {entry.shared ? ' · Shared with every session' : ''}
+        {kindLabel(entry.server, entry.mode)}{size ? `, ${size.width}×${size.height}` : ': Waiting for the first frame…'}
+        {entry.shared ? ', Shared with every session' : ''}
       </Text>
     </VStack>
   );
@@ -426,7 +426,7 @@ function DocumentSurface({api, sessionId, entry, isVisible}: SurfaceProps) {
         <Button label="Actual size" size="sm" variant="ghost" isDisabled={zoom === 1} onClick={() => setZoom(1)} />
         {width > space && <Button label="Fit width" size="sm" variant="ghost" isDisabled={manualZoom === undefined} onClick={() => setZoom(undefined)} />}
         {doc && <Text type="supporting">
-          {doc.format.toUpperCase()} · {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}
+          {doc.format.toUpperCase()}, {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}
         </Text>}
       </HStack>
       {error && <Banner status="error" container="section" role="alert" collapsible={false} title="Could not show the document" description={error} />}

@@ -93,7 +93,7 @@ test('formats bytes, CPU utilization, events, and pressure summaries', () => {
       memoryThrottles: 4,
       oomKills: 1,
     }),
-    'Task limit hits: 2 · memory.high events: 4 · Kernel OOM kills: 1',
+    'Task limit hits: 2, memory.high events: 4, Kernel OOM kills: 1',
   );
 
   assert.deepEqual(formatPressureSummary({...basePressure, available: false}, null), {
@@ -101,47 +101,47 @@ test('formats bytes, CPU utilization, events, and pressure summaries', () => {
     tone: 'warn',
   });
   assert.deepEqual(formatPressureSummary(basePressure, null), {
-    label: 'Normal · no memory-pressure delay',
+    label: 'Normal: no memory-pressure delay',
     tone: 'normal',
   });
   assert.deepEqual(formatPressureSummary({...basePressure, state: 'watch'}, null), {
-    label: 'Watch · no memory-pressure delay',
+    label: 'Watch: no memory-pressure delay',
     tone: 'warn',
   });
   assert.deepEqual(formatPressureSummary({...basePressure, state: 'hold', enforce: false}, null), {
-    label: 'Hold (shadow mode) · memory pressure would defer launches',
+    label: 'Hold (shadow mode): memory pressure would defer launches',
     tone: 'warn',
   });
   assert.deepEqual(formatPressureSummary({...basePressure, state: 'hold', enforce: true}, null), {
-    label: 'Hold · queuing new background launches',
+    label: 'Hold: queuing new background launches',
     tone: 'danger',
   });
   assert.equal(
     formatPressureDetails(basePressure),
-    'Host headroom 45.3% · Cgroup headroom 72.5% · omgui cgroup PSI avg10 · some 1.25% · full 0.00%',
+    'Host headroom 45.3%, Cgroup headroom 72.5%, omgui cgroup PSI avg10: some 1.25%, full 0.00%',
   );
 });
 
 test('distinguishes real zeroes from missing counters and unbounded or unreadable limits', () => {
   assert.deepEqual(formatCgroupPressure({...basePressure, memoryHighEvents: 0}), {
-    memory: 'memory.current 1.0 KB · Adaptive memory.high 1.0 KB',
-    swap: 'Swap current 0 B · Swap limit 0 B',
-    events: 'memory.high events: 0 · Since last pressure sample: +0 · Kernel OOM kills: 0',
+    memory: 'memory.current 1.0 KB, Adaptive memory.high 1.0 KB',
+    swap: 'Swap current 0 B, Swap limit 0 B',
+    events: 'memory.high events: 0, Since last pressure sample: +0, Kernel OOM kills: 0',
   });
   assert.deepEqual(formatCgroupPressure({
     ...basePressure, memoryCurrentBytes: 0, memoryHighBytes: null, swapCurrentBytes: null,
     swapMaxBytes: null, memoryHighEvents: null, memoryHighDelta: null, oomKillCount: null,
   }), {
-    memory: 'memory.current 0 B · Adaptive memory.high unlimited or unavailable',
-    swap: 'Swap current — · Swap limit unlimited or unavailable',
-    events: 'memory.high events: — · Since last pressure sample: — · Kernel OOM kills: —',
+    memory: 'memory.current 0 B, Adaptive memory.high unlimited or unavailable',
+    swap: 'Swap current —, Swap limit unlimited or unavailable',
+    events: 'memory.high events: —, Since last pressure sample: —, Kernel OOM kills: —',
   });
   assert.match(formatPressureDetails({...basePressure, psiScope: 'host', memorySomeAvg10Pct: null}),
-    /Host PSI avg10 · some — · full 0\.00%/);
+    /Host PSI avg10: some —, full 0\.00%/);
   assert.match(formatPressureDetails({...basePressure, psiScope: 'current_cgroup'}), /Current cgroup PSI avg10/);
   assert.match(formatPressureDetails({
     ...basePressure, psiScope: null, memorySomeAvg10Pct: null, memoryFullAvg10Pct: null,
-  }), /Memory PSI avg10 · some — · full —/);
+  }), /Memory PSI avg10: some —, full —/);
   assert.match(formatPressureDetails({...basePressure, state: 'hold', lastReason: 'sustained_workload_reclaim'}),
     /Last transition: Sustained workload reclaim$/);
 });
@@ -150,11 +150,11 @@ test('reports actual queues separately from cumulative shadow decisions, with ho
   const admission = {delegates: 2, launchReviews: 1, jamAgents: 3, jamPrograms: 4, recovering: true, shadowWouldDefer: 5};
   assert.equal(formatAdmission(null), 'Launch queue unavailable');
   assert.equal(formatAdmission(admission),
-    'Queued: 10 · Delegates 2 · Launch reviews 1 · Jam agents 3 · Jam programs 4 · Shadow would have deferred: 5');
+    'Queued: 10, Delegates 2, Launch reviews 1, Jam agents 3, Jam programs 4, Shadow would have deferred: 5');
   assert.match(formatPressureSummary({...basePressure, enforce: true, state: 'hold'}, admission).label, /^Hold/);
   assert.match(formatPressureSummary({...basePressure, enforce: true, state: 'watch'}, admission).label, /^Recovering/);
   assert.equal(formatPressureSummary({...basePressure, available: false, enforce: true}, admission).label,
-    'Memory pressure unavailable · resuming queued background launches gradually');
+    'Memory pressure unavailable: resuming queued background launches gradually');
 });
 
 test('uses the active cgroup charge leader, not RSS or an exited group, and only shows a credible share', () => {
@@ -169,10 +169,10 @@ test('uses the active cgroup charge leader, not RSS or an exited group, and only
       leader,
     ],
   };
-  assert.equal(formatLargestWorkload(sample), 'Largest cgroup charge: Build · 1.0 KB (64.0% of shared charge)');
+  assert.equal(formatLargestWorkload(sample), 'Largest cgroup charge: Build, 1.0 KB (64.0% of shared charge)');
   assert.equal(formatLargestWorkload({...sample, largestGroupId: null}), null);
   for (const memory of [0, 512]) {
-    assert.equal(formatLargestWorkload({...sample, total: {...sample.total, memory}}), 'Largest cgroup charge: Build · 1.0 KB');
+    assert.equal(formatLargestWorkload({...sample, total: {...sample.total, memory}}), 'Largest cgroup charge: Build, 1.0 KB');
   }
 });
 
@@ -293,5 +293,5 @@ test('Windows pressure and job notifications do not claim Linux stall or OOM evi
   const pressure = {...basePressure, hostHeadroomPct: 15, cgroupHeadroomPct: null, lastReason: null};
   assert.equal(formatPressureDetails(pressure, true), 'Host headroom 15.0%');
   const usage = {...makeGroup('1', 'Build').usage, taskLimitHits: 2, memoryLimitHits: 3};
-  assert.equal(formatEventsSummary(usage), 'Process limit hits: 2 · Memory limit hits: 3');
+  assert.equal(formatEventsSummary(usage), 'Process limit hits: 2, Memory limit hits: 3');
 });

@@ -66,7 +66,7 @@ export async function exercisePlugins(window, dialog, native, data, ui) {
   const install = async (source, scope) => {
     await enterSource('Install by exact source', 'Exact plugin source', source);
     await clickButton(contents, scope === 'project' ? 'Project (this workspace)' : 'User (every project)');
-    await clickButton(contents, 'Preview', undefined, shows('Preview · OpenCode'));
+    await clickButton(contents, 'Preview', undefined, shows('Preview: OpenCode'));
   };
   const openRow = (identity, scope, options) => click(contents, `${scope} row for ${identity}`, (_, identity, scope) =>
     [...document.querySelectorAll('.tools-plugin-row')]
@@ -100,7 +100,7 @@ export async function exercisePlugins(window, dialog, native, data, ui) {
     await clickButton(contents, 'Plugins');
     for (const harness of ['Codex', 'Claude Code', 'omp', 'Antigravity', 'OpenCode']) {
       await expectPage(contents, `the ${harness} card`, (_, name) =>
-        [...document.querySelectorAll('.tools-card-head')].some(head => head.innerText.split(' · ')[0] === name), harness);
+        [...document.querySelectorAll('.tools-card-head h3')].some(head => head.innerText.replace(/ \(\d+\)$/, '') === name), harness);
     }
     await select('Project', projectNames[0]);
     await select('Harness', 'opencode');
@@ -157,7 +157,7 @@ export async function exercisePlugins(window, dialog, native, data, ui) {
 
     await select('Project', projectNames[0]);
     await openRow('v2.js', 'project');
-    await clickButton(contents, 'Remove', undefined, shows('Preview · OpenCode'));
+    await clickButton(contents, 'Remove', undefined, shows('Preview: OpenCode'));
     const before = await readFile(config[0], 'utf8');
     const externalChange = before.replace('"autoupdate": false', '"autoupdate": true');
     assert.notEqual(externalChange, before);
@@ -166,7 +166,7 @@ export async function exercisePlugins(window, dialog, native, data, ui) {
     assert.equal(await readFile(config[0], 'utf8'), externalChange);
     await dismissOutcome();
     await openRow('v2.js', 'project');
-    await clickButton(contents, 'Remove', undefined, shows('Preview · OpenCode'));
+    await clickButton(contents, 'Remove', undefined, shows('Preview: OpenCode'));
     await applied();
     await probe('removed');
     const after = await readFile(config[0], 'utf8');
@@ -179,7 +179,7 @@ export async function exercisePlugins(window, dialog, native, data, ui) {
     await install('@example/orchard@1.2.3', 'user');
     await applied();
     await openRow('@example/orchard', 'user', shows('version 1.2.3'));
-    await clickButton(contents, 'Remove', undefined, shows('Preview · OpenCode'));
+    await clickButton(contents, 'Remove', undefined, shows('Preview: OpenCode'));
     await applied();
     assert.equal(await readFile(config[0], 'utf8'), after);
     assert.equal(await readFile(config[1], 'utf8'), original);

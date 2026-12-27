@@ -89,9 +89,9 @@ impl Docker {
             for row in rows {
                 let label = row.names.first().map(|name| sanitize_name(name)).filter(|name| !name.is_empty())
                     .unwrap_or_else(|| row.id.to_string());
-                offers.push(info(&format!("logs/{}", row.id), format!("Docker logs · {label}")));
+                offers.push(info(&format!("logs/{}", row.id), format!("Docker logs: {label}")));
                 if row.state == "running" {
-                    offers.push(info(&format!("exec/{}", row.id), format!("Docker exec · {label}")));
+                    offers.push(info(&format!("exec/{}", row.id), format!("Docker exec: {label}")));
                 }
             }
             offers[1..].sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.uri.as_str().cmp(b.uri.as_str())));

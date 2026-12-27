@@ -56,7 +56,7 @@ const ownerFilterOptions: {value: OwnerFilter; label: string}[] = [
 
 const sharingLabels = {
   off: 'Off',
-  ready: 'Ready · no active route',
+  ready: 'Ready: no active route',
   active: 'Active',
   unavailable: 'Unavailable',
 };
@@ -84,7 +84,7 @@ function RustSharing({result, api, refresh}: {
             className={toneClass(state === 'active' ? 'normal' : state === 'unavailable' ? 'warn' : 'muted')}>
             {sharingLabels[state]}
           </Text>
-          {status && <Text type="supporting" hasTabularNumbers>Servers: {status.servers} · Consumers: {status.consumers}</Text>}
+          {status && <Text type="supporting" hasTabularNumbers>Servers: {status.servers}, Consumers: {status.consumers}</Text>}
         </HStack>
         <Button label="Trust workspace…" size="sm" isLoading={busy && field === 'trust'}
           isDisabled={!status || status.environmentOverride || busy}
@@ -106,7 +106,7 @@ function RustSharing({result, api, refresh}: {
       {status && status.workspaces.length > 0 && (
         <>
           <Text type="supporting">
-            Saved workspaces · Revoke all before changing the executable or its hash.
+            Saved workspaces: Revoke all before changing the executable or its hash.
           </Text>
           <List density="compact" edge="flush" hasDividers>
             {status.workspaces.map((workspace, index) => (
@@ -145,14 +145,14 @@ function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
             label={
               <HStack gap={2} wrap="wrap" align="center">
                 <Text weight="semibold" hasTabularNumbers>
-                  Group #{row.groupId} · {row.exited ? 'Exited' : 'Active'} · {formatBytes(row.peakBytes)} RSS
+                  Group #{row.groupId}: {row.exited ? 'Exited' : 'Active'}, {formatBytes(row.peakBytes)} RSS
                 </Text>
                 <Text type="supporting" hasTabularNumbers>{sampleTime.format(row.sampledAtUnixMs)}</Text>
               </HStack>
             }
             description={
               <Text type="supporting" hasTabularNumbers>
-                Analyzer {formatBytes(row.analyzerBytes)} · Compiler {formatBytes(row.compilerBytes)} · Agent {formatBytes(row.agentBytes)} · Other {formatBytes(row.otherBytes)}
+                Analyzer {formatBytes(row.analyzerBytes)}, Compiler {formatBytes(row.compilerBytes)}, Agent {formatBytes(row.agentBytes)}, Other {formatBytes(row.otherBytes)}
               </Text>
             } />
         ))}
@@ -327,13 +327,13 @@ export function ProcessManagerTile({isVisible, isDetached, api = client()}: {
       {sample && limits && (
         <VStack as="section" className="process-manager-summary" aria-label="Shared local budget" padding={3} gap={2}>
           <Text type="label" weight="semibold">
-            Protection active · Shared local budget
+            Protection active for the shared local budget
           </Text>
           {largest && <Text weight="semibold" hasTabularNumbers wordBreak="break-word">{largest}</Text>}
           <Text type="supporting" hasTabularNumbers>
-            {sample.groups.length} {sample.groups.length === 1 ? 'workload' : 'workloads'} ·{' '}
-            {windows ? 'Processes' : 'Tasks'} {sample.total.tasks} / {limits.tasks} · CPU {formatCpuPercent(sample.cpu(null))} /{' '}
-            {windows && !limits.cpuPercent ? 'cap unavailable' : `${limits.cpuPercent}%`} ·{' '}
+            {sample.groups.length} {sample.groups.length === 1 ? 'workload' : 'workloads'},{' '}
+            {windows ? 'Processes' : 'Tasks'} {sample.total.tasks} / {limits.tasks}, CPU {formatCpuPercent(sample.cpu(null))} /{' '}
+            {windows && !limits.cpuPercent ? 'cap unavailable' : `${limits.cpuPercent}%`},{' '}
             {windows ? 'Private commit' : 'Charged memory'} {formatBytes(sample.total.memory)}{' '}
             {windows ? `(hard limit ${formatBytes(limits.memoryMax)})`
               : `(soft limit ${formatBytes(limits.memoryHigh)}, adaptive safety limit ${formatBytes(limits.memoryMax)})`}
@@ -425,8 +425,8 @@ export function ProcessManagerTile({isVisible, isDetached, api = client()}: {
                     description={
                       <VStack gap={0.5}>
                         <Text type="supporting" hasTabularNumbers>
-                          Group #{group.id} · {ownerKindLabel(group.owner)} · {tasks} {unit} · CPU {formatCpuPercent(cpuPercent)} ·{' '}
-                          {windows ? 'Private commit' : 'Charged memory'} {formatBytes(memory)} ·{' '}
+                          Group #{group.id}: {ownerKindLabel(group.owner)}, {tasks} {unit}, CPU {formatCpuPercent(cpuPercent)},{' '}
+                          {windows ? 'Private commit' : 'Charged memory'} {formatBytes(memory)},{' '}
                           {windows ? 'Working set' : 'Anonymous resident'} {formatBytes(resident)}
                         </Text>
                         <Text type="supporting" hasTabularNumbers

@@ -236,7 +236,7 @@ function formatAgentSummary({summary}: AgentItem) {
     contextPercent !== undefined && `${contextPercent}% ctx`,
     costLabel,
     activity,
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(', ');
 }
 
 function transcriptKey(session: string, node: number, preview: boolean) {

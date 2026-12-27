@@ -232,7 +232,7 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
       {users.length === 0 ? <Text type="supporting">No user themes yet.</Text> : <List edge="flush" hasDividers>
         {users.map(choice => <ListItem key={choice.id}
           label={choice.name + (choice.id === active ? ' (active)' : '')}
-          description={`${choice.id}${choice.extends ? ` · extends ${names.get(choice.extends) ?? choice.extends}` : ''}`}
+          description={`${choice.id}${choice.extends ? `, extends ${names.get(choice.extends) ?? choice.extends}` : ''}`}
           endContent={<Button label="Delete…" aria-label={`Delete ${choice.name}…`} variant="ghost"
             isDisabled={busy} onClick={() => {
               if (snapshot.target) setConfirmation({id: choice.id, revision: snapshot.target.revision});

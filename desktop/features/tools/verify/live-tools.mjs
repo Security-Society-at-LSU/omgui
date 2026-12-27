@@ -8,7 +8,7 @@ const commandPrompt = 'Check the orchard irrigation lines';
 const filePrompt = 'Write the orchard checklist and add a pressure check';
 const orchardPath = 'orchard.tsx';
 const zones = Array.from({length: 21}, (_, i) => String(i + 1).padStart(2, '0'));
-const readings = zones.map((zone, i) => `zone ${zone}: ${23 + i % 3}.${(i * 3) % 10} PSI`).join(' · ');
+const readings = zones.map((zone, i) => `zone ${zone}: ${23 + i % 3}.${(i * 3) % 10} PSI`).join(', ');
 
 function rowChunks(rows, perChunk) {
   const chunks = [];
@@ -23,7 +23,7 @@ const commandAppend = ' manifold pressure across all orchard zones…';
 const commandLong = `Manifold sensor trace: ${readings}`;
 const commandTail = ['East beds: 24 PSI', 'West beds: 23 PSI', 'All valves passed.'];
 const commandChunks = [commandStart, commandAppend,
-  ...rowChunks(zones.map((zone, i) => `Zone ${zone}: ${23 + i % 3} PSI · valve open`), 3),
+  ...rowChunks(zones.map((zone, i) => `Zone ${zone}: ${23 + i % 3} PSI, valve open`), 3),
   `\n${commandLong}`, ...rowChunks(commandTail, 2)];
 
 const writeStart = 'export function';
@@ -256,8 +256,8 @@ export async function exerciseLiveTools(window, mode, {expectPage, typeMessage, 
       const edge = frame.getBoundingClientRect().bottom;
       return top < edge && bottom > edge && clock.textContent !== first;
     }, initial);
-    await previewLine(kind, part, 'Zone 09: 25 PSI · valve open');
-    await previewLine(kind, part, 'Zone 18: 25 PSI · valve open');
+    await previewLine(kind, part, 'Zone 09: 25 PSI, valve open');
+    await previewLine(kind, part, 'Zone 18: 25 PSI, valve open');
     await clippedLine(kind, part, commandLong, commandTail);
   } else {
     const [[write, input, writeStart, writeEnd], [edit, , editStart, editEnd], [, output, diffStart, diffEnd]] = streams;

@@ -106,7 +106,7 @@ to = 'receipt'
   await press(contents, 'Enter', {in: ({button}) => button('Approve and run'),
     until: () => {
       const text = document.querySelector('.standalone-decisions')?.innerText;
-      return text?.includes('pass · Exit 0') && text.includes('reviewed') && !text.includes('Approve and run');
+      return text?.includes('pass: Exit 0') && text.includes('reviewed') && !text.includes('Approve and run');
     },
   });
   assert.equal(await readFile(marker, 'utf8'), 'once\n');

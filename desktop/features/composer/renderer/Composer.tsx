@@ -54,7 +54,7 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
     <details className="session-todos" open>
       <summary>
         <Text type="supporting" weight="semibold">Session todos</Text>
-        <Text type="supporting"> · {done} of {todos.length} done</Text>
+        <Text type="supporting"> ({done} of {todos.length} done)</Text>
       </summary>
       <ul className="todo-list" aria-label="Session todos" role="list">
         {todos.map(({id, text, state, phase}) => (
@@ -62,7 +62,7 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
             <Text as="p" type="supporting">{text}</Text>
             <Text as="p" type="supporting">
               <Text type="inherit" className="todo-status" data-state={state}>{todoStatus[state]}</Text>
-              {phase && <> · Phase: {phase}</>}
+              {phase && <>, Phase: {phase}</>}
             </Text>
           </li>
         ))}

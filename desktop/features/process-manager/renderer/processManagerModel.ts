@@ -80,18 +80,18 @@ export function formatPressureSummary(pressure: WorkloadPressure, admission: Wor
   const unavailable = 'Memory pressure unavailable';
   if (admission?.recovering && (!pressure.available || pressure.state !== 'hold')) {
     const state = pressure.available ? 'Recovering' : unavailable;
-    return {label: `${state} · resuming queued background launches gradually`, tone: 'warn'};
+    return {label: `${state}: resuming queued background launches gradually`, tone: 'warn'};
   }
   if (!pressure.available) return {label: unavailable, tone: 'warn'};
   switch (pressure.state) {
     case 'normal':
-      return {label: 'Normal · no memory-pressure delay', tone: 'normal'};
+      return {label: 'Normal: no memory-pressure delay', tone: 'normal'};
     case 'watch':
-      return {label: 'Watch · no memory-pressure delay', tone: 'warn'};
+      return {label: 'Watch: no memory-pressure delay', tone: 'warn'};
     case 'hold':
       return pressure.enforce
-        ? {label: 'Hold · queuing new background launches', tone: 'danger'}
-        : {label: 'Hold (shadow mode) · memory pressure would defer launches', tone: 'warn'};
+        ? {label: 'Hold: queuing new background launches', tone: 'danger'}
+        : {label: 'Hold (shadow mode): memory pressure would defer launches', tone: 'warn'};
   }
 }
 
@@ -99,7 +99,7 @@ export function formatAdmission(admission: WorkloadSnapshot['admission']): strin
   if (!admission) return 'Launch queue unavailable';
   const {delegates, launchReviews, jamAgents, jamPrograms, shadowWouldDefer} = admission;
   const queued = delegates + launchReviews + jamAgents + jamPrograms;
-  return `Queued: ${queued} · Delegates ${delegates} · Launch reviews ${launchReviews} · Jam agents ${jamAgents} · Jam programs ${jamPrograms} · Shadow would have deferred: ${shadowWouldDefer}`;
+  return `Queued: ${queued}, Delegates ${delegates}, Launch reviews ${launchReviews}, Jam agents ${jamAgents}, Jam programs ${jamPrograms}, Shadow would have deferred: ${shadowWouldDefer}`;
 }
 
 export function formatLargestWorkload(sample: WorkloadSnapshot): string | null {
@@ -110,7 +110,7 @@ export function formatLargestWorkload(sample: WorkloadSnapshot): string | null {
   const share = sample.total.memory > 0 && charge <= sample.total.memory
     ? ` (${(100 * charge / sample.total.memory).toFixed(1)}% of shared charge)`
     : '';
-  return `Largest ${sample.total.memoryLimitHits === undefined ? 'cgroup charge' : 'private commit'}: ${group.label} · ${formatBytes(charge)}${share}`;
+  return `Largest ${sample.total.memoryLimitHits === undefined ? 'cgroup charge' : 'private commit'}: ${group.label}, ${formatBytes(charge)}${share}`;
 }
 
 function reading(bytes: number | null, missing = '—'): string {
@@ -123,9 +123,9 @@ export function formatCgroupPressure(pressure: WorkloadPressure) {
   const delta = memoryHighDelta === null ? '—' : `+${memoryHighDelta}`;
   const noLimit = 'unlimited or unavailable';
   return {
-    memory: `memory.current ${reading(memoryCurrentBytes)} · Adaptive memory.high ${reading(memoryHighBytes, noLimit)}`,
-    swap: `Swap current ${reading(swapCurrentBytes)} · Swap limit ${reading(swapMaxBytes, noLimit)}`,
-    events: `memory.high events: ${memoryHighEvents ?? '—'} · Since last pressure sample: ${delta} · Kernel OOM kills: ${oomKillCount ?? '—'}`,
+    memory: `memory.current ${reading(memoryCurrentBytes)}, Adaptive memory.high ${reading(memoryHighBytes, noLimit)}`,
+    swap: `Swap current ${reading(swapCurrentBytes)}, Swap limit ${reading(swapMaxBytes, noLimit)}`,
+    events: `memory.high events: ${memoryHighEvents ?? '—'}, Since last pressure sample: ${delta}, Kernel OOM kills: ${oomKillCount ?? '—'}`,
   };
 }
 
@@ -151,17 +151,17 @@ export function formatPressureDetails(pressure: WorkloadPressure, windows = fals
   if (!windows) {
     const psi = (value: number | null) => value === null ? '—' : `${value.toFixed(2)}%`;
     const scope = pressure.psiScope === null ? 'Memory' : psiLabels[pressure.psiScope];
-    parts.push(`${scope} PSI avg10 · some ${psi(pressure.memorySomeAvg10Pct)} · full ${psi(pressure.memoryFullAvg10Pct)}`);
+    parts.push(`${scope} PSI avg10: some ${psi(pressure.memorySomeAvg10Pct)}, full ${psi(pressure.memoryFullAvg10Pct)}`);
   }
   if (pressure.lastReason !== null) parts.push(`Last transition: ${pressureReasons[pressure.lastReason]}`);
-  return parts.join(' · ');
+  return parts.join(', ');
 }
 
 export function formatEventsSummary(usage: WorkloadUsage): string {
   if (usage.memoryLimitHits !== undefined) {
-    return `Process limit hits: ${usage.taskLimitHits} · Memory limit hits: ${usage.memoryLimitHits}`;
+    return `Process limit hits: ${usage.taskLimitHits}, Memory limit hits: ${usage.memoryLimitHits}`;
   }
-  return `Task limit hits: ${usage.taskLimitHits} · memory.high events: ${usage.memoryThrottles} · Kernel OOM kills: ${usage.oomKills}`;
+  return `Task limit hits: ${usage.taskLimitHits}, memory.high events: ${usage.memoryThrottles}, Kernel OOM kills: ${usage.oomKills}`;
 }
 
 const ownerLabels = {session: 'Session', terminal: 'Terminal', job: 'Job'};

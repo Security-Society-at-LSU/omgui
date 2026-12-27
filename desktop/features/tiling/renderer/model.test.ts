@@ -391,11 +391,11 @@ test('catalog entries have unique IDs, titles and icons, and aliases target cata
 
 test('picker descriptions explain the same scope when adding, revealing or restoring a tile', () => {
   for (const action of ['Add tile', 'In layout', 'Hidden', 'Detached']) {
-    assert.equal(describeTile('btw', action), `OMP session · ${action}`);
-    assert.equal(describeTile('agents', action), `Session · ${action}`);
-    assert.equal(describeTile('screen.models', action), `Models, providers, agents and workflows · ${action}`);
-    assert.equal(describeTile('sandbox', action), `App and OMP workers · ${action}`);
-    assert.equal(describeTile('sidebar', action), `Workspace · ${action}`);
+    assert.equal(describeTile('btw', action), `OMP session: ${action}`);
+    assert.equal(describeTile('agents', action), `Session: ${action}`);
+    assert.equal(describeTile('screen.models', action), `Models, providers, agents and workflows: ${action}`);
+    assert.equal(describeTile('sandbox', action), `App and OMP workers: ${action}`);
+    assert.equal(describeTile('sidebar', action), `Workspace: ${action}`);
   }
   assert.equal(describeTile({id: 'agents', title: 'Agent Definitions'}, 'Add tile'), 'Add tile');
   assert.equal(describeTile('user:agents:12345678-1234-1234-1234-123456789abc', 'In layout'), 'In layout');

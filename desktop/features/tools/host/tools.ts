@@ -89,7 +89,7 @@ function limitsConfirmation(alias: string, limits: HostLimits): Confirmation {
   return {
     title: 'Save host limits?',
     message: `Save these limits for “${dialogText(alias)}”?`,
-    detail: `${grants.join(' · ')}\n\nAllowed paths: ${dialogText(paths)}`,
+    detail: `${grants.join(', ')}\n\nAllowed paths: ${dialogText(paths)}`,
     button: 'Save limits',
   };
 }

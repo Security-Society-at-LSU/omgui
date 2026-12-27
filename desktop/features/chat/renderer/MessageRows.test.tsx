@@ -52,7 +52,7 @@ test('paged rows keep voice markers, a grouped jump, gallery and pending message
   assert.deepEqual(rows.map(row => row.key), ['voice-0', 'history:omgui:plan', 'voice-1', 'row:answer',
     'row:prompt', 'voice-4', 'row:live', 'voice-5', 'latest:latest', 'next']);
   assert.equal(rows[1], initial[1]);
-  assert.partialDeepStrictEqual(rows[1].props, {target: jump, start: 1, end: 3, label: '1 tool call · 1 thought'});
+  assert.partialDeepStrictEqual(rows[1].props, {target: jump, start: 1, end: 3, label: '1 tool call, 1 thought'});
   assert.partialDeepStrictEqual(rows[3].props, {surfaces});
   assert.partialDeepStrictEqual(rows[6].props, {text: 'Still thinking'});
   assert.partialDeepStrictEqual(rows[8].props, {autoExpandPreview: true});

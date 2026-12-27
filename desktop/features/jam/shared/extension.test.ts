@@ -101,8 +101,8 @@ test('Jam notices fold like IRC and summarize their pings', () => {
   assert.equal(isLatestNotice(messages, 0), true);
   messages.push({id: 'reply', role: 'assistant', text: 'On it'});
   assert.equal(isLatestNotice(messages, 0), false);
-  assert.equal(jamNoticeLabel(pings), 'Jam board · 2 pings');
-  assert.equal(jamNoticeLabel('Jam board pings:\n- #main p1 @a mentioned you: One'), 'Jam board · 1 ping');
+  assert.equal(jamNoticeLabel(pings), 'Jam board: 2 pings');
+  assert.equal(jamNoticeLabel('Jam board pings:\n- #main p1 @a mentioned you: One'), 'Jam board: 1 ping');
   assert.equal(jamNoticeLabel('Jam incident run#4: chat worker exited'), 'Jam incident');
   assert.equal(jamNoticeLabel('Node review finished'), 'Jam notice');
 });

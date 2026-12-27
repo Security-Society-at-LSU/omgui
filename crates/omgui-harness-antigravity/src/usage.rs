@@ -484,7 +484,7 @@ fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
             let remaining = bucket.get("remaining_fraction")?.as_f64().filter(|v| v.is_finite())?;
             let fraction = (1.0 - remaining).clamp(0.0, 1.0) as f32;
             let resets_at = bucket.get("reset_time").and_then(serde_json::Value::as_str).and_then(|s| omgui_time::parse_iso_ms(s.trim()));
-            let label = group_name.map_or_else(|| window.to_owned(), |name| format!("{name} · {window}"));
+            let label = group_name.map_or_else(|| window.to_owned(), |name| format!("{name}: {window}"));
             limits.push(QuotaLimit { label, window, fraction, resets_at });
         }
     }

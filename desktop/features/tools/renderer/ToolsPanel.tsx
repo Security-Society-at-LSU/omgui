@@ -104,7 +104,7 @@ function CardGrid({children}: {children: ReactNode}) {
 function Card({title, count, actions, children}: {title: string; count?: number; actions?: ReactNode; children: ReactNode}) {
   return <section className="tools-card">
     <HStack as="header" className="tools-card-head" gap={2} align="center" justify="between" wrap="wrap">
-      <Heading level={3}>{title}{count === undefined ? '' : ` · ${count}`}</Heading>
+      <Heading level={3}>{title}{count === undefined ? '' : ` (${count})`}</Heading>
       {actions && <Actions>{actions}</Actions>}
     </HStack>
     {children}
@@ -115,7 +115,7 @@ function ProviderDetails({details}: {details: ProviderStatus[]}) {
   if (!details.length) return null;
   return <ul className="tools-details">{details.map(detail => <li key={`${detail.kind}:${detail.label}`}>
     <Inline className={toneClass(availabilityTone(detail.availability))}>{detail.label}</Inline>
-    <Inline>{availabilityLabel(detail.availability)} · {detail.detail}</Inline>
+    <Inline>{availabilityLabel(detail.availability)}: {detail.detail}</Inline>
   </li>)}</ul>;
 }
 
@@ -192,7 +192,7 @@ function useSandbox(detached: boolean): Load<SandboxSnapshot> {
 
 function RunDetailCard({detail, applying, onApply}: {detail: SandboxRunDetail; applying: boolean; onApply: () => void}) {
   return <>
-    <strong>{detail.label} · {detail.state}{detail.isolated ? ' · isolated checkout' : ''}</strong>
+    <strong>{detail.label}: {detail.state}{detail.isolated ? ' (isolated checkout)' : ''}</strong>
     <Inline>{detail.task}</Inline>
     <Inline className="tools-mono">{detail.workspace}</Inline>
     <Alert>{detail.error}</Alert>
@@ -514,7 +514,7 @@ function ImportPanel({project, onClose}: {project: string; onClose: () => void})
             if (checked) next.add(entry.index); else next.delete(entry.index);
             return next;
           })} />
-        <Supporting>{entry.app} · {entry.file}</Supporting>
+        <Supporting>{entry.app}: {entry.file}</Supporting>
         {outcome(entry)}
       </li>)}</ul>
       {source.errors.map(note => <Supporting key={note} tone="warn">{note}</Supporting>)}
@@ -629,7 +629,7 @@ function HostCard({host, visible, busy}: {host: RemoteHostRow; visible: boolean;
       {!audit.value && !audit.error && <Note>Reading the audit log…</Note>}
       {audit.value?.length === 0 && <Note>No entries</Note>}
       {audit.value && audit.value.length > 0 && <ul className="tools-list">{audit.value.map(row => <li key={row.id}>
-        <Supporting>{utc(row.atMs)} · {row.action} · {row.target}</Supporting>
+        <Supporting>{utc(row.atMs)}, {row.action}, {row.target}</Supporting>
         <Supporting tone={row.outcome === 'ok' ? 'ok' : 'danger'}>{row.outcome}{row.detail ? `: ${row.detail}` : ''}</Supporting>
         <Supporting>{row.sessionId}</Supporting>
       </li>)}</ul>}
@@ -741,7 +741,7 @@ function PluginDetailsView({harness, row, details, onAction, busy}: {
   const found = details?.value ?? row.details;
   return <Grid className="tools-plugin-details" gap={2}>
     <dl>
-      <dt>Plugin</dt><dd>{row.name}{harness !== 'opencode' && ` · ${row.id}`}</dd>
+      <dt>Plugin</dt><dd>{row.name}{harness !== 'opencode' && ` (${row.id})`}</dd>
       <dt>Publisher</dt><dd>{row.publisher ?? 'unknown'}</dd>
       <dt>Description</dt><dd>{row.description ?? 'no description'}</dd>
       <dt>Catalog</dt><dd>{row.catalog ?? 'none'}</dd>
@@ -796,7 +796,7 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
         description={update ? 'Enter a new version of the same npm package or an updated local plugin source.' : 'Use an npm package name, an exact version like name@1.2.3, or an absolute path to a trusted local plugin.'}
         value={action.target} autoComplete="off" hasAutoFocus onChange={source => onPending({...action, target: source.slice(0, 1024)})} />}
       {update ? <Note>Update at {action.scope === 'project' ? 'project' : 'user'} scope.</Note> : <>
-        <Supporting>{harnessLabel(action.harness)} · pick where Install goes</Supporting>
+        <Supporting>{harnessLabel(action.harness)}: pick where Install goes</Supporting>
         <Actions>
           <ToolButton variant={action.scope === 'project' ? 'primary' : 'secondary'} label="Project (this workspace)"
             isDisabled={!hasProject} onClick={() => onPending({...action, scope: 'project'})} />
@@ -811,7 +811,7 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
     </Card>;
   }
   if (preview) {
-    return <Card title={`Preview · ${harnessLabel(preview.harness)}`}>
+    return <Card title={`Preview: ${harnessLabel(preview.harness)}`}>
       <Supporting>{ACTION_LABELS[preview.kind]}</Supporting>
       <dl className="tools-preview">
         <dt>{preview.operation === 'config' ? 'Config change' : 'Command'}</dt><dd className="tools-mono">{preview.command}</dd>
@@ -965,7 +965,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
           const limit = shownCatalogs[key] ?? CATALOG_PAGE;
           const setLimit = (count?: number) => setShownCatalogs(current => ({...current, [key]: count}));
           return <Grid key={group.name} className="tools-catalog" gap={1}>
-            <ToolButton label={`${open ? '▾' : '▸'} ${group.name} · ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
+            <ToolButton label={`${open ? '▾' : '▸'} ${group.name}: ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
               onClick={() => setLimit(open ? undefined : CATALOG_PAGE)} />
             {open && <>
               {pluginList(group.rows.slice(0, limit), available?.pending)}
@@ -1083,7 +1083,7 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
           options={[['', 'No project'], ...projectChoices.map((name): [string, string] => [name, name])]} />}
       {section === 'builtin' && !embedded && <Choice label="Harness" ariaLabel="Built-in tool harness" value={override} onChange={setOverride}
         options={[
-          ['', follow ? `Follow chat · ${toolHarnessLabel(follow)}` : 'Follow chat · No harness'],
+          ['', follow ? `Follow chat: ${toolHarnessLabel(follow)}` : 'Follow chat: No harness'],
           ...(override && !target ? [[override, `${override} (unavailable)`] as const] : []),
           ...choices.map((row): [string, string] => [row.id, toolHarnessLabel(row)]),
         ]} />}

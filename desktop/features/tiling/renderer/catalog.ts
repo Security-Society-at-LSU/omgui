@@ -53,5 +53,5 @@ export function tileScope(value: unknown): string | undefined {
 
 export function describeTile(value: unknown, action: string): string {
   const scope = tileScope(value);
-  return scope ? `${scope} · ${action}` : action;
+  return scope ? `${scope}: ${action}` : action;
 }

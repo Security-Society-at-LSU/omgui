@@ -76,7 +76,7 @@ export function hostSummary(host: RemoteHostRow): string {
     host.commands ? 'commands allowed' : 'no commands',
     host.autoApprove ? 'runs without asking' : 'asks first',
   ];
-  return `${flags.join(' · ')} · ${host.allowedPaths.length ? host.allowedPaths.join(', ') : 'no paths'}`;
+  return `${flags.join(', ')}; ${host.allowedPaths.length ? host.allowedPaths.join(', ') : 'no paths'}`;
 }
 
 export function addAllowedPath(paths: readonly string[], input: string): {paths: string[]} | {error: string} {
@@ -178,7 +178,7 @@ export function pluginFacts(row: PluginRow): string {
   const metadata = ([['catalog', row.catalog], ['version', row.version], ['scope', row.scope]] as const)
     .filter(([, value]) => value).map(([key, value]) => `${key} ${value}`);
   if (row.installed !== 'no') metadata.unshift(installedLabel(row));
-  return metadata.join(' · ');
+  return metadata.join(', ');
 }
 
 export function actionFor(harness: PluginHarness, row: PluginRow, kind: PluginActionKind): PluginAction {
@@ -208,7 +208,7 @@ export function sandboxRunSummary(run: SandboxRun): string {
   if (!run.isolated) return 'Done in the workspace';
   if (run.files === 0) return 'Done, no changes';
   const counts = `${run.files} ${run.files === 1 ? 'file' : 'files'} +${run.added} −${run.removed}`;
-  return run.applied ? `${counts} · applied` : run.pending ? `${counts} · patch` : counts;
+  return run.applied ? `${counts}, applied` : run.pending ? `${counts}, patch` : counts;
 }
 
 export function parseSshHosts(text: string): string[] {

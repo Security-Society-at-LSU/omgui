@@ -150,7 +150,7 @@ function SidebarRow({
       onFocus={() => setFocused(true)}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
       data-actions-open={showActions ? '' : undefined} gap={0} vAlign="center">
-      <Button label={label} tooltip={status ? `${label} · ${status}` : undefined} aria-description={status}
+      <Button label={label} tooltip={status ? `${label}: ${status}` : undefined} aria-description={status}
         aria-current={kind === 'Session' && active ? 'true' : undefined} aria-expanded={expanded}
         draggable={false} onPointerDown={dragSession}
         className="session-row" data-sidebar-session={sessionId} variant="ghost" size="sm" isDisabled={isDisabled} onClick={onClick}>
@@ -195,7 +195,7 @@ const SessionEntry = memo(function SessionEntry({
 }) {
   const title = sessionTitle(row);
   const project = pinned ? row.project?.trim() : null;
-  const label = project ? `${title} · ${project}` : title;
+  const label = project ? `${title} (${project})` : title;
   const selfUrgency = rowUrgency(row);
   const urgency = !disclosureOpen && childUrgency ? mostUrgent(selfUrgency, childUrgency) : selfUrgency;
   const status = urgency ?? (pinned ? 'Pinned' : undefined);

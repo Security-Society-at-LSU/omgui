@@ -60,7 +60,7 @@ fn node(lease: &Lease) -> Option<Node> {
 fn offers(node: &Node) -> impl Iterator<Item = (SurfaceUri, String)> {
     node.shared_surfaces().into_iter().filter(|(_, uri)| uri.server() == docker::SERVER_NAME).filter_map(|(peer, uri)| {
         let proxy = SurfaceUri::new(SERVER, &format!("{peer}/{}", uri.name())).ok()?;
-        Some((proxy, format!("Docker {} · {} (view only)", uri.name().split('/').next()?, node.peer_name(&peer))))
+        Some((proxy, format!("Docker {} on {} (view only)", uri.name().split('/').next()?, node.peer_name(&peer))))
     })
 }
 

@@ -218,13 +218,13 @@ export function buttonEligibility(
   origin: ProfileOrigin = 'local',
 ) {
   if (button.legacy !== null) {
-    return {runnable: false, summary: 'Legacy · disabled', reasons: ['Recreate this legacy button as actions.']};
+    return {runnable: false, summary: 'Legacy (disabled)', reasons: ['Recreate this legacy button as actions.']};
   }
   const {reasons, hasShell} = checkSteps(button.actions.filter(action => !action.when), origin);
   const count = `${button.actions.length} action${button.actions.length === 1 ? '' : 's'}`;
-  const detail = reasons.length ? ' · some actions cannot run here'
-    : origin === 'imported' ? ' · asks before running'
-    : hasShell ? ' · shell actions ask before running' : '';
+  const detail = reasons.length ? ', some actions cannot run here'
+    : origin === 'imported' ? ', asks before running'
+    : hasShell ? ', shell actions ask before running' : '';
   return {runnable: !reasons.length, summary: count + detail, reasons};
 }
 

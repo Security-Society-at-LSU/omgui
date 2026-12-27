@@ -73,7 +73,7 @@ test('sessionStatusLabel and formatSessionMeta prioritize waiting, working, done
   assert.equal(sessionStatusLabel(makeRow(), false), null);
 
   const meta = formatSessionMeta(makeRow({project: null, harness: 'codex', working: true}), now, false);
-  assert.equal(meta, 'No project · codex · 2m ago · Running');
+  assert.equal(meta, 'No project, codex, 2m ago, Running');
   assert.equal(formatRelativeTime(0, now), 'unknown time');
   assert.equal(formatRelativeTime(now - 10_000, now), 'just now');
   assert.equal(formatRelativeTime(now - 3 * 3_600_000, now), '3h ago');

@@ -67,11 +67,11 @@ test('project summaries format metadata and deletion prompts', () => {
 
   assert.equal(
     formatProjectSummaryMeta(makeProject({cwd: null, sessions: 1, lastActive: 0}), now),
-    'No folder · 1 session',
+    'No folder, 1 session',
   );
   assert.equal(
     formatProjectSummaryMeta(makeProject({cwd: '/work/orchard', sessions: 3, lastActive: now - 60_000}), now),
-    '/work/orchard · 3 sessions · 1m ago',
+    '/work/orchard, 3 sessions, 1m ago',
   );
 
   assert.equal(deleteProjectDescription(0), 'Its instructions, notes and pins are removed.');
@@ -89,7 +89,7 @@ test('digestStatusText and formatProjectSessionMeta cover excluded, fresh, stale
 
   assert.equal(
     formatProjectSessionMeta(makeSession({turns: 1, lastActive: now - 60_000}), now),
-    'omp · 1 turn · 1m ago · digest by smol',
+    'omp, 1 turn, 1m ago, digest by smol',
   );
 });
 

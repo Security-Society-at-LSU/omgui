@@ -115,7 +115,7 @@ export function jamNoticeLabel(text: string) {
   if (text.startsWith('Jam board pings:')) {
     let count = 0;
     for (const line of text.split('\n')) if (line.startsWith('- ')) count++;
-    return `Jam board · ${count} ${count === 1 ? 'ping' : 'pings'}`;
+    return `Jam board: ${count} ${count === 1 ? 'ping' : 'pings'}`;
   }
   return text.startsWith('Jam incident ') ? 'Jam incident' : 'Jam notice';
 }

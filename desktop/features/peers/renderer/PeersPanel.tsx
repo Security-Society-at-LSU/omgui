@@ -238,7 +238,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
           {peer.key === own && <Badge label="this node" />}
         </HStack>
         <Text type="supporting">
-          {peer.source} · last seen {peer.lastSeen} · {peer.appVersion || 'version unknown'} ({peer.relation}) · {peer.transport}
+          {peer.source}, last seen {peer.lastSeen}, {peer.appVersion || 'version unknown'} ({peer.relation}), {peer.transport}
         </Text>
         <Text type="supporting">{peer.protocol}</Text>
         {!peer.hasAddress && <Text type="supporting">No saved address: this node can't connect to it until it connects here.</Text>}
@@ -287,12 +287,12 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
           ? <Text role="status" color="secondary">The peer node isn't running{node?.startError ? `: ${node.startError}` : ''}</Text>
           : <>
             <HStack {...splitRow} gap={1}>
-              <Text type="code">{node.name} · {node.key.slice(0, 12)}</Text>
+              <Text type="code">{node.name} ({node.key.slice(0, 12)})</Text>
               {actionButton('Copy key', 'ghost', copyKey(node.key))}
             </HStack>
             <Line line={node.endpoint} />
             <Line line={node.lan} />
-            <Text type="supporting">Key: {node.keySource} · version {node.appVersion}</Text>
+            <Text type="supporting">Key: {node.keySource}, version {node.appVersion}</Text>
           </>}
         {node?.notice && <Text type="supporting">{node.notice}</Text>}
       </VStack>
@@ -314,7 +314,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 
       <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
         {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
-          detail={`${row.source} · ${row.lastSeen} · ${row.appVersion || 'version unknown'} (${row.relation})`}>
+          detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
           {actionButton('Copy key', 'ghost', copyKey(row.key))}
           {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
         </ItemCard>)}
@@ -331,7 +331,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
       <Section title="Shared with you" empty="No peer has shared a session with this node.">
         {snapshot.remoteSessions.map(row => <ItemCard key={`${row.peer}:${row.id}`}
           title={<HStack {...wrapRow} vAlign="center"><Text weight="semibold">{row.title}</Text>{presence(row.online)}</HStack>}
-          detail={`${row.peerName} · ${row.harness} · ${row.access}`}>
+          detail={`${row.peerName}: ${row.harness}, ${row.access}`}>
           {actionButton(row.canDrive ? 'Open and drive' : 'Open', 'secondary', openShared(row), busy || !row.online)}
           {row.canFork && actionButton('Fork to this node', 'ghost', fork(row.peer, row.id), busy || !row.online)}
         </ItemCard>)}
@@ -340,7 +340,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
       <Section title="Shared folders" empty="No peer has shared a folder with this node.">
         {snapshot.sharedFolders.map(row => <ItemCard key={`${row.peer}:${row.path}`}
           title={<Text weight="semibold" wordBreak="break-all">{row.path}</Text>}
-          detail={`${row.peerName} · ${row.canWrite ? 'read, write' : 'read only'}`}>
+          detail={`${row.peerName}: ${row.canWrite ? 'read, write' : 'read only'}`}>
           {actionButton('Browse', 'secondary', openShared(row), !row.online)}
         </ItemCard>)}
       </Section>
@@ -353,7 +353,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
               ? <Text color="secondary">No grants with this peer yet.</Text>
               : selectedGrants.map(grant => <ItemCard key={grant.id}
                 title={<Text>{grant.direction === 'given' ? 'Given' : 'Received'}: {grant.summary}</Text>}
-                detail={(grant.reshare ? 're-share allowed' : 'no re-share') + (grant.ended ? ' · ended' : '')}
+                detail={(grant.reshare ? 're-share allowed' : 'no re-share') + (grant.ended ? ' (ended)' : '')}
                 confirmation={confirmation('revoke', grant.id)}>
                 {grant.direction === 'given' && actionButton('Renew', 'ghost',
                   command(() => client().peersRenewGrant(grant.id), 'Grant renewed'), busy)}
@@ -416,8 +416,8 @@ function SharedScreen({screen, error, fork, ...controls}: Controls & {
   const folder = screen.kind === 'folder';
   const title = folder ? screen.folder : screen.title;
   const label = folder ? 'Shared folder' : 'Remote session';
-  const detail = folder ? `Shared by ${screen.peerName} · ${screen.canWrite ? 'read, write' : 'read only'}`
-    : `${screen.peerName} · session ${screen.session} · ${screen.canDrive ? 'can drive' : 'view only'}`;
+  const detail = folder ? `Shared by ${screen.peerName}, ${screen.canWrite ? 'read, write' : 'read only'}`
+    : `${screen.peerName}, session ${screen.session}, ${screen.canDrive ? 'can drive' : 'view only'}`;
 
   return <VStack as="section" aria-label={`${label} ${title}`} width="100%" height="100%" minHeight={0}
     padding={3} gap={2} isScrollable style={{minWidth: 0}}>

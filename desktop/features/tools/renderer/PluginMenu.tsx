@@ -61,7 +61,7 @@ export function PluginMenu({harness, project, onAccounts, onManage}: {
         const key = detailKey(source, row);
         const action = row.capabilities.find(item => item.mode === 'native' && ['enable', 'disable'].includes(item.kind))?.kind;
         const label = <Text type="inherit" maxLines={1}>{row.name}
-          {row.scope && rows?.some(other => other !== row && other.name === row.name) && ' · ' + row.scope}
+          {row.scope && rows?.some(other => other !== row && other.name === row.name) && ` (${row.scope})`}
         </Text>;
         if (action !== 'enable' && action !== 'disable') return <DropdownMenuItem key={key} label={label} icon={Puzzle}
           isDisabled endContent={<Text type="supporting">{row.installed}</Text>} />;
