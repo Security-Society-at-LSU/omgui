@@ -557,14 +557,11 @@ function ServerCard({server, busy, onToggle, onAction}: ServerControls & {server
   </Card>;
 }
 
-function ServersSection({servers, serversError, project, query, ...controls}: ServerControls & {
-  servers: ServerRow[]; serversError: string | null; project: string; query: string;
-}) {
+function ServerSetup({project, serversError}: {project: string; serversError: string | null}) {
   type Panel = {kind: 'add' | 'import'};
   const [panel, setPanel] = useState<Panel>();
   const open = (kind: Panel['kind']) => setPanel(current => current?.kind === kind ? current : {kind});
   const close = () => setPanel(current => current === panel ? undefined : current);
-  const shown = shownServers(servers, query);
   return <>
     <Toolbar>
       <ToolButton variant="secondary" label="Add server" onClick={() => open('add')} />
@@ -573,6 +570,15 @@ function ServersSection({servers, serversError, project, query, ...controls}: Se
     <Alert>{serversError}</Alert>
     {panel?.kind === 'add' && <AddServer onClose={close} />}
     {panel?.kind === 'import' && <ImportPanel project={project} onClose={close} />}
+  </>;
+}
+
+function ServersSection({servers, serversError, project, query, ...controls}: ServerControls & {
+  servers: ServerRow[]; serversError: string | null; project: string; query: string;
+}) {
+  const shown = shownServers(servers, query);
+  return <>
+    <ServerSetup project={project} serversError={serversError} />
     {shown.length === 0 && !serversError ? <Note>{query.trim() ? 'No server matches the filter' : 'No MCP servers'}</Note>
       : <CardGrid>{shown.map(({server}) => <ServerCard key={server.name} server={server} {...controls} />)}</CardGrid>}
   </>;
