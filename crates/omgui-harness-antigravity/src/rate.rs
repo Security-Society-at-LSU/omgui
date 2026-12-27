@@ -25,14 +25,7 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 
 pub fn default_dir() -> PathBuf {
     let configured = std::env::var(DIR_VAR).ok();
-    let override_dir = configured.as_deref().filter(|dir| absolute_text(dir)).map(PathBuf::from);
-    if configured.is_some() && override_dir.is_none() {
-        tracing::warn!(
-            dir = configured.as_deref().unwrap_or_default(),
-            "AGY_RATE_DIR must be an absolute path (/..., C:/..., C:\\..., //server/...); using the default Antigravity state folder"
-        );
-    }
-    resolve_dir(override_dir, omgui_exec::paths::home())
+    resolve_dir(configured.as_deref(), omgui_exec::paths::home())
 }
 
 fn absolute_text(text: &str) -> bool {
@@ -42,15 +35,16 @@ fn absolute_text(text: &str) -> bool {
         || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\'))
 }
 
-fn absolute_dir(path: &Path) -> bool {
-    path.to_str().is_some_and(absolute_text)
-}
-
-fn resolve_dir(override_dir: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
-    override_dir
-        .filter(|dir| absolute_dir(dir))
-        .or_else(|| home.map(|home| home.join(".omp").join(STATE_FOLDER)))
-        .unwrap_or_default()
+fn resolve_dir(configured: Option<&str>, home: Option<PathBuf>) -> PathBuf {
+    match configured {
+        Some(dir) if absolute_text(dir) => return PathBuf::from(dir),
+        Some(dir) => tracing::warn!(
+            dir,
+            "AGY_RATE_DIR must be an absolute path (/..., C:/..., C:\\..., //server/...); using the default Antigravity state folder"
+        ),
+        None => {}
+    }
+    home.map(|home| home.join(".omp").join(STATE_FOLDER)).unwrap_or_default()
 }
 
 fn unique(prefix: &str) -> String {
@@ -68,7 +62,7 @@ pub struct RateGuard {
 
 impl RateGuard {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), min_gap: MIN_GAP, cooldown: COOLDOWN, started: AtomicBool::new(false), handled_startup: AtomicBool::new(false) }
+        Self::with_timing(dir, MIN_GAP, COOLDOWN)
     }
 
     pub fn with_timing(dir: impl Into<PathBuf>, min_gap: Duration, cooldown: Duration) -> Self {
@@ -225,13 +219,7 @@ fn stale(path: &Path) -> bool {
 #[async_trait]
 impl LaunchGuard for RateGuard {
     fn child(&self) -> Arc<dyn LaunchGuard> {
-        Arc::new(Self {
-            dir: self.dir.clone(),
-            min_gap: self.min_gap,
-            cooldown: self.cooldown,
-            started: AtomicBool::new(false),
-            handled_startup: AtomicBool::new(false),
-        })
+        Arc::new(Self::with_timing(self.dir.clone(), self.min_gap, self.cooldown))
     }
 
     async fn before_launch(&self) -> Result<()> {
