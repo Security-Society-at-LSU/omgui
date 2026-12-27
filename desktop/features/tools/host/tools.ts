@@ -30,7 +30,7 @@ export interface ToolsNative {
   toolsPluginRun(dataDir: string, id: number): Promise<string>;
   sandboxSnapshot(dataDir: string, recheck: boolean): Promise<string>;
   sandboxSave(dataDir: string, settings: string, revision: string): Promise<void>;
-  sandboxRunDetail(dataDir: string, run: number): Promise<string>;
+  sandboxRunDetail(dataDir: string, run: number, reviewFiles?: number): Promise<string>;
   sandboxRunApply(dataDir: string, run: number): Promise<void>;
 }
 
@@ -113,8 +113,10 @@ function sandboxConfirmation(settings: SandboxSettings): Confirmation {
   };
 }
 
+const SANDBOX_REVIEW_FILES = 12;
+
 function sandboxApplyConfirmation(detail: SandboxRunDetail): Confirmation {
-  const shown = detail.files.slice(0, 12).map(file => file.path.length > 200 ? `${file.path.slice(0, 200)}…` : file.path);
+  const shown = detail.files.map(file => file.path.length > 200 ? `${file.path.slice(0, 200)}…` : file.path);
   const more = detail.filesTotal > shown.length ? ` and ${detail.filesTotal - shown.length} more` : '';
   return {
     title: 'Apply the sandbox patch?',
@@ -250,7 +252,7 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
   });
   handle(requests.sandboxRunDetail, async (_window, run) => json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run)));
   handle(requests.sandboxRunApply, async (window, run) => {
-    const detail = json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run));
+    const detail = json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run, SANDBOX_REVIEW_FILES));
     if (!detail.pending) throw new Error('This run has no patch left to apply');
     if (!await confirm(window, sandboxApplyConfirmation(detail))) return null;
     await native.sandboxRunApply(dataDir, run);

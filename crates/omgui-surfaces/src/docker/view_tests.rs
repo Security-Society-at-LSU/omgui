@@ -1,5 +1,181 @@
 use super::*;
 
+fn test_view(pane: Pane) -> View {
+    View { shared: Arc::new(Shared {
+        engine: super::super::engine::tests::test_engine("unused.sock".into()),
+        info: super::super::info("containers", "test".into()), fonts: Fonts::default(),
+        paint: Arc::default(), cancel: CancellationToken::new(), dirty: Notify::new(), refresh: Notify::new(),
+        state: Mutex::new(State {
+            pane, rev: 0, input_seq: 0, feed: Some(FrameFeed::new(3)), rendered: None,
+            hits: Hits::None, press: [None, None],
+        }),
+    }) }
+}
+
+fn rows(n: usize) -> Vec<ContainerSummary> {
+    (0..n).map(|i| ContainerSummary {
+        id: format!("{i:064x}").parse().unwrap(), names: vec![format!("/api{i}")],
+        state: "running".into(), image: "test".into(), status: "Up".into(), ports: Vec::new(),
+    }).collect()
+}
+
+fn mouse(seq: u64, x: f32, y: f32, pressed: bool) -> InputEvent {
+    InputEvent { seq, sent_us: 0, input: Input::MouseButton { x, y, button: MouseButton::Left, pressed, modifiers: Modifiers::default() } }
+}
+
+fn wheel(dy: f32) -> Input {
+    Input::Scroll { x: 0.0, y: 0.0, dx: 0.0, dy, modifiers: Modifiers::default() }
+}
+
+#[test]
+fn inventory_repaints_status_count_and_visible_fields_but_not_idle_polls() {
+    let view = test_view(Pane::Inventory(Inventory::default()));
+    let shared = &view.shared;
+    let rev = || shared.state.locked().rev;
+    for n in [0, 2, 9, 10, 11] {
+        let before = rev();
+        update_inventory(shared, Ok(rows(n)));
+        update_inventory(shared, Ok(rows(n)));
+        assert_eq!(rev(), before + 1);
+    }
+    let before = rev();
+    let published = |port| {
+        let mut list = rows(11);
+        list[8].ports.push(Port { ip: None, private_port: 80, public_port: Some(port), protocol: "tcp".into() });
+        list
+    };
+    update_inventory(shared, Ok(published(8000)));
+    update_inventory(shared, Ok(published(8001)));
+    assert_eq!(rev(), before + 2);
+    update_inventory(shared, Err(err(Errc::Io, "offline")));
+    update_inventory(shared, Err(err(Errc::Io, "offline")));
+    assert_eq!(rev(), before + 3);
+    update_inventory(shared, Ok(published(8001)));
+    assert_eq!(rev(), before + 4);
+}
+
+#[tokio::test]
+async fn hidden_polls_preserve_the_frame_but_update_scroll_and_pending_approvals() {
+    let view = test_view(Pane::Inventory(Inventory::default()));
+    let shared = &view.shared;
+    update_inventory(shared, Ok(rows(10)));
+    let mut painter = std::pin::pin!(paint_frames(shared.clone()));
+    assert!(futures::poll!(painter.as_mut()).is_pending());
+    assert!(shared.paint.try_lock().is_ok() && shared.state.locked().rendered.is_none());
+
+    let mut frames = view.frames().unwrap();
+    view.screenshot().await.unwrap();
+    assert_eq!(frames.try_recv().unwrap().seq, 1);
+    let mut list = rows(10);
+    list[9].names[0] = "/new".into();
+    update_inventory(shared, Ok(list));
+    assert_eq!(shared.state.locked().rev, 1);
+    view.screenshot().await.unwrap();
+    let restart = |pressed| mouse(1, 943.0, ROW_Y + 20.0, pressed);
+    view.plan_input(restart(true), false).await.unwrap();
+    let pending = view.plan_input(restart(false), false).await.unwrap().unwrap();
+    for (dy, seq) in [(ROW_HEIGHT, 5), (-ROW_HEIGHT, 6), (ROW_HEIGHT, 7)] {
+        shared.scroll(&wheel(dy), seq);
+    }
+    let frame = tokio::select! {
+        _ = &mut painter => panic!("painter stopped"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing scroll frame"),
+        frame = frames.recv() => frame.unwrap(),
+    };
+    assert_eq!((frame.seq, frame.input_seq), (2, 7));
+    let last = mouse(8, 943.0, ROW_Y + 8.0 * ROW_HEIGHT + 20.0, true);
+    view.plan_input(last, false).await.unwrap();
+    let release = mouse(9, 943.0, ROW_Y + 8.0 * ROW_HEIGHT + 20.0, false);
+    assert!(view.plan_input(release, false).await.unwrap().unwrap().detail().contains("new"));
+
+    drop(frames);
+    let mut list = rows(11);
+    list[9].names[0] = "/new".into();
+    list.swap_remove(0);
+    update_inventory(shared, Ok(list));
+    assert_eq!(shared.state.locked().rev, 4);
+    assert_eq!(view.approve(pending).await.unwrap_err().code, Errc::Conflict);
+    let mut reconnected = view.frames().unwrap();
+    view.request_keyframe().await.unwrap();
+    let replay = reconnected.try_recv().unwrap();
+    assert!(replay.keyframe);
+    assert_eq!((replay.seq, replay.input_seq), (3, 7));
+    assert_eq!(replay.captured_us, frame.captured_us);
+    assert_eq!(replay.data, frame.data);
+    update_inventory(shared, Ok(rows(2)));
+    let state = shared.state.locked();
+    let Pane::Inventory(inventory) = &state.pane else { unreachable!() };
+    assert_eq!(inventory.page.offset, 0);
+    assert_eq!(inventory.page.visible().len(), 2);
+}
+
+#[tokio::test]
+async fn id_only_replacement_and_reordering_change_hits_at_publication_not_poll_time() {
+    let view = test_view(Pane::Inventory(Inventory::default()));
+    let shared = &view.shared;
+    update_inventory(shared, Ok(rows(10)));
+    view.screenshot().await.unwrap();
+    let restart = |pressed| mouse(1, 943.0, ROW_Y + 20.0, pressed);
+    let mut next = rows(10);
+    next[0].id = "f".repeat(64).parse().unwrap();
+    update_inventory(shared, Ok(next));
+    view.plan_input(restart(true), false).await.unwrap();
+    view.screenshot().await.unwrap();
+    assert!(view.plan_input(restart(false), false).await.unwrap().is_none());
+    view.plan_input(restart(true), false).await.unwrap();
+    let mut reordered = rows(10);
+    reordered.swap(0, 1);
+    update_inventory(shared, Ok(reordered));
+    view.screenshot().await.unwrap();
+    assert!(view.plan_input(restart(false), false).await.unwrap().is_none());
+}
+
+#[test]
+fn scrollback_bursts_repaint_when_the_oldest_visible_line_can_be_evicted() {
+    for (burst, repaint, first) in [(72, false, "71"), (73, true, "71"), (74, true, "72"), (103, true, "101")] {
+        let mut logs = LogView { status: LogStatus::Following, ..Default::default() };
+        for line in 0..1998 { logs.text.push(format!("{line}\n").as_bytes()); }
+        logs.text.scroll(-1898);
+        let view = test_view(Pane::Logs(Box::new(logs)));
+        update_logs(&view.shared, |logs| logs.text.push(&vec![b'\n'; burst]));
+        let state = view.shared.state.locked();
+        let Pane::Logs(logs) = &state.pane else { unreachable!() };
+        assert_eq!(logs.text.visible().next(), Some(first));
+        assert_eq!(state.rev != 0, repaint);
+    }
+}
+
+#[tokio::test]
+async fn anchored_appends_keep_wrapped_utf8_for_live_return_and_retry_still_works() {
+    let view = test_view(Pane::Logs(Box::default()));
+    let shared = &view.shared;
+    update_logs(shared, |logs| logs.status = LogStatus::Following);
+    update_logs(shared, |logs| logs.text.push(&[b'\n'; 50]));
+    shared.scroll(&wheel(-5.0 * LINE_HEIGHT), 3);
+    let before = shared.state.locked().rev;
+    for chunk in format!("{}€", "x".repeat(usize::from(COLS))).as_bytes().chunks(1) {
+        update_logs(shared, |logs| logs.text.push(chunk));
+    }
+    assert_eq!(shared.state.locked().rev, before);
+    shared.scroll(&wheel(10.0 * LINE_HEIGHT), 4);
+    {
+        let state = shared.state.locked();
+        let Pane::Logs(logs) = &state.pane else { unreachable!() };
+        assert_eq!(logs.text.visible().last(), Some("€"));
+    }
+    shared.scroll(&wheel(-LINE_HEIGHT), 5);
+    update_logs(shared, |logs| logs.status = LogStatus::Ended);
+    assert_eq!(shared.state.locked().rev, before + 3);
+    view.screenshot().await.unwrap();
+    for pressed in [true, false] {
+        view.plan_input(mouse(6, 1010.0, 24.0, pressed), false).await.unwrap();
+    }
+    let state = shared.state.locked();
+    let Pane::Logs(logs) = &state.pane else { unreachable!() };
+    assert!(logs.status == LogStatus::Connecting);
+    assert_eq!(state.input_seq, 6);
+}
+
 #[test]
 fn log_chunks_preserve_utf8_and_wrap_without_dropping_unfinished_lines() {
     let prefix = "x".repeat(usize::from(COLS) - 1);
