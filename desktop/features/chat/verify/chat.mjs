@@ -182,6 +182,49 @@ function observeFirstPage(_page, latest) {
   observer.observe(document, {childList: true, subtree: true});
 }
 
+async function findMutationCounts({transcript}, query) {
+  const wrapper = document.createElement('div');
+  wrapper.role = 'button';
+  const message = document.createElement('div');
+  message.dataset.transcriptMessage = '';
+  const button = document.createElement('button');
+  button.dataset.transcriptText = '';
+  const text = document.createElement('span');
+  button.textContent = text.textContent = query;
+  message.append(button, text);
+  wrapper.append(message);
+  transcript.append(wrapper);
+  const matches = CSS.highlights.get('omgui-transcript-matches');
+  try {
+    await Promise.resolve();
+    const counts = {initial: matches.size};
+    text.role = 'button';
+    text.firstChild.appendData('!');
+    await Promise.resolve();
+    counts.role = matches.size;
+    text.removeAttribute('role');
+    await Promise.resolve();
+    counts.restored = matches.size;
+    button.removeAttribute('data-transcript-text');
+    button.firstChild.appendData('!');
+    await Promise.resolve();
+    counts.unmarked = matches.size;
+    button.firstChild.appendData('!');
+    text.firstChild.data = 'changed';
+    await Promise.resolve();
+    counts.mixed = matches.size;
+    button.dataset.transcriptText = '';
+    await Promise.resolve();
+    counts.marked = matches.size;
+    message.removeAttribute('data-transcript-message');
+    await Promise.resolve();
+    counts.outside = matches.size;
+    return counts;
+  } finally {
+    wrapper.remove();
+  }
+}
+
 function compactState({button, composer, main, ready, transcript}, {reply, draft, width, height}) {
   if (!composer || !transcript) return null;
   const scroller = transcript.closest('.chat-layout');
@@ -345,6 +388,9 @@ export async function exerciseChat(window, {click, clickButton, drag, evaluate, 
     });
     await readHistory('Find to show the oldest message', state =>
       state.count === totalRows && state.anchor?.text === historyTitle);
+    assert.deepEqual(await evaluate(contents, findMutationCounts, historyTitle), {
+      initial: 3, role: 2, restored: 3, unmarked: 2, mixed: 1, marked: 2, outside: 1,
+    });
   }
 
   async function compactDrafts() {
