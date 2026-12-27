@@ -14,6 +14,7 @@ const MAX_RETRIES: usize = 30;
 const PENDING_FILE: &str = "usage-pending.json";
 const CURSOR_FILE: &str = "usage-cursor.json";
 const SWEEP_MAX_AGE: Duration = Duration::from_secs(13 * 12 * 60 * 60);
+const SWEEP_QUIET: Duration = Duration::from_secs(60 * 60);
 static REPORT_LOCK: Mutex<()> = Mutex::new(());
 
 const DONE: i64 = 3;
@@ -272,7 +273,8 @@ fn sweep_directory(dir: &Path, agent_dir: &Path) {
     let conversations = dir.join("gemini").join(super::SETTINGS_FOLDER).join("conversations");
     let Ok(databases) = std::fs::read_dir(conversations) else { return };
     let parent = pending.session_id.map(|session_id| UsageParent { session_id, session_file: pending.session_file });
-    let earliest = omgui_util_api::time::now_ms() - SWEEP_MAX_AGE.as_millis() as i64;
+    let now = omgui_util_api::time::now_ms();
+    let earliest = now - SWEEP_MAX_AGE.as_millis() as i64;
     let mut state = State::new(dir.join(CURSOR_FILE), agent_dir.to_owned(), parent, Some(earliest));
     if legacy {
         state.load();
@@ -290,6 +292,7 @@ fn sweep_directory(dir: &Path, agent_dir: &Path) {
             .and_then(|time| i64::try_from(time.as_millis()).ok())
             .unwrap_or(0);
         if ts >= earliest {
+            state.closed = ts <= now - SWEEP_QUIET.as_millis() as i64;
             state.report(&Turn { conversation: conversation.to_owned(), db, model: model.clone(), ts });
         }
     }
@@ -307,7 +310,7 @@ struct State {
 
 impl State {
     fn new(cursor_path: PathBuf, agent_dir: PathBuf, parent: Option<UsageParent>, earliest: Option<i64>) -> Self {
-        Self { cursor_path, agent_dir, parent, earliest, closed: earliest.is_some(), next: HashMap::new(), warned: HashSet::new() }
+        Self { cursor_path, agent_dir, parent, earliest, closed: false, next: HashMap::new(), warned: HashSet::new() }
     }
 
     fn load(&mut self) {

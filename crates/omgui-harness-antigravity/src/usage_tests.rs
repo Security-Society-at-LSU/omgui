@@ -616,15 +616,16 @@ fn startup_recovers_a_legacy_conversation_with_a_verified_cursor() {
     assert_eq!(written[0]["id"], format!("{CONVERSATION}:3"));
 }
 
-fn swept_ids(steps: &str, cursor: i64) -> Vec<String> {
+fn swept_ids(steps: &str, cursor: i64, idle: Duration) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
     let private = delegated_run(dir.path(), "omgui-child");
     let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
-    let db = rusqlite::Connection::open(conversations.join(format!("{CONVERSATION}.db"))).unwrap();
-    db.execute_batch(&format!("DELETE FROM steps; INSERT INTO steps VALUES {steps};")).unwrap();
-    drop(db);
+    let path = conversations.join(format!("{CONVERSATION}.db"));
+    rusqlite::Connection::open(&path).unwrap()
+        .execute_batch(&format!("DELETE FROM steps; INSERT INTO steps VALUES {steps};")).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - idle).unwrap();
     std::fs::write(private.join(PENDING_FILE), r#"{"version":"1.5.25"}"#).unwrap();
     std::fs::write(private.join(CURSOR_FILE), format!(r#"{{"{CONVERSATION}":{cursor}}}"#)).unwrap();
     let root = dir.path().join("delegated-harness");
@@ -636,16 +637,19 @@ fn swept_ids(steps: &str, cursor: i64) -> Vec<String> {
 #[test]
 fn startup_recovers_a_run_that_stopped_at_a_failed_step_without_repeating_calls() {
     let call = "x'4a080805100718034801'";
-    assert_eq!(swept_ids(&format!("(1, 3, {call}), (2, 7, NULL), (3, 3, {call}), (4, 6, {call}), (5, 3, {call})"), 1), ["3", "4", "5"]);
+    assert_eq!(swept_ids(&format!("(1, 3, {call}), (2, 7, NULL), (3, 3, {call}), (4, 6, {call}), (5, 3, {call})"), 1, Duration::ZERO), ["3", "4", "5"]);
 }
 
 #[test]
-fn an_unknown_status_blocks_a_closed_run_only_without_a_completion_time() {
+fn a_sweep_passes_an_unknown_status_only_when_it_ended_and_the_run_is_quiet() {
+    let quiet = SWEEP_QUIET + Duration::from_secs(60);
     let call = "x'4a080805100718034801'";
     let now = u64::try_from(omgui_util_api::time::now_ms() / 1000).unwrap();
     let ended: String = timestamp_metadata(now).iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(swept_ids(&format!("(1, 42, x'{ended}'), (2, 3, {call})"), 0), ["1", "2"]);
-    assert_eq!(swept_ids(&format!("(1, 42, {call}), (2, 3, {call})"), 0), [""; 0]);
+    let ended = format!("(1, 42, x'{ended}'), (2, 3, {call})");
+    assert_eq!(swept_ids(&ended, 0, quiet), ["1", "2"]);
+    assert_eq!(swept_ids(&ended, 0, Duration::ZERO), [""; 0], "another OMGUI may still be running it");
+    assert_eq!(swept_ids(&format!("(1, 42, {call}), (2, 3, {call})"), 0, quiet), [""; 0]);
 }
 
 #[test]
