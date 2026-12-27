@@ -16,6 +16,8 @@ import {
 
 interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'shown' | 'onForked' | 'onRewound'> {
   sessionId: string | null;
+  title?: string;
+  sessionHarness?: string | null;
   getSessions(): readonly ActivityComparisonSession[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
@@ -88,15 +90,14 @@ export function SessionActivityPanel({shown, ...props}: SessionActivityPanelProp
   return shown ? <SessionActivityContent {...props} /> : null;
 }
 
-function SessionActivityContent({sessionId, getSessions, onOpenTimeline, onJumpToChat, onOpenDecisions, onForked, onRewound, branchesOpen, onBranchesChange}:
-  Omit<SessionActivityPanelProps, 'shown'>) {
+function SessionActivityContent({sessionId, title, sessionHarness, getSessions, onOpenTimeline, onJumpToChat, onOpenDecisions,
+  onForked, onRewound, branchesOpen, onBranchesChange}: Omit<SessionActivityPanelProps, 'shown'>) {
   const [comparisonSessionId, setComparisonSessionId] = useState<string>();
   const comparing = comparisonSessionId !== undefined;
   const comparisonLabel = comparing ? 'Back to timeline' : 'Compare sessions';
   const {projection, live, harness, error, refresh} = useSessionTimeline(sessionId, !comparing);
   const tree = projection?.tree;
-  const session = getSessions().find(entry => entry.id === sessionId);
-  const source = harness || session?.harness;
+  const source = harness || sessionHarness;
   const metrics = projection?.summary(source ?? '');
   const comparisonToggle = useRef<HTMLButtonElement>(null);
   const comparisonId = useId();
@@ -106,7 +107,7 @@ function SessionActivityContent({sessionId, getSessions, onOpenTimeline, onJumpT
     className="activity-timeline-panel" isScrollable width="100%" height="100%" minHeight={0}>
     <HStack className="activity-heading" gap={2} vAlign="center" hAlign="between" paddingInline={4} paddingBlock={3}>
       <VStack gap={1} className="activity-identity">
-        <Heading level={2} maxLines={1}>{comparing ? 'Compare sessions' : session?.title || 'Session Activity'}</Heading>
+        <Heading level={2} maxLines={1}>{comparing ? 'Compare sessions' : title || 'Session Activity'}</Heading>
         {!comparing && sessionId && <HStack gap={2} vAlign="center">
           {live !== undefined && <Text color="secondary" className="activity-source" data-live={live}>
             {live ? 'Live journal' : 'Local history'}
