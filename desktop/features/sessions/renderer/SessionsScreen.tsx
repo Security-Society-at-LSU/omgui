@@ -1,6 +1,6 @@
 import {client} from './client';
 import {useFormAction} from '../../../ui/useFormAction';
-import {useMemo, useState} from 'react';
+import {useImperativeHandle, useMemo, useRef, useState, type RefObject} from 'react';
 import {Button, Card, CheckboxInput, HStack, Heading, ListItem, StackItem, Text, VStack} from '@astryxdesign/core';
 import type {SessionRow} from '../../../app/shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
@@ -23,6 +23,17 @@ export function transferFailure(operation: 'import' | 'export', error: unknown) 
   return {message: `Can't ${operation}: ${errorMessage(error)}`, error: true};
 }
 
+type OpenAction = (action: SessionAction) => void;
+
+function SessionActions({open, onChanged}: {
+  open: RefObject<OpenAction | null>;
+  onChanged: SessionHistoryProps['onSessionChanged'];
+}) {
+  const [action, setAction] = useState<SessionAction>();
+  useImperativeHandle(open, () => setAction, []);
+  return action && <SessionActionDialog action={action} onChanged={onChanged} onClose={() => setAction(undefined)} />;
+}
+
 export function SessionsScreen({
   history,
   rows,
@@ -38,7 +49,7 @@ export function SessionsScreen({
   onRefresh,
 }: SessionsScreenProps) {
   const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
-  const [action, setAction] = useState<SessionAction>();
+  const openAction = useRef<OpenAction>(null);
   const [exportTargetId, setExportTargetId] = useState<string | null>(null);
   const {busy: transferBusy, feedback, run} = useFormAction(errorMessage);
   const transfer = transferBusy ? feedback.field : undefined;
@@ -125,21 +136,17 @@ export function SessionsScreen({
               endContent={<HStack gap={1} align="center" wrap="wrap">
                 <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
                 <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} />
-                <Button label="Move…" size="sm" variant="ghost" onClick={() => setAction({kind: 'move', row})} />
-                <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />
+                <Button label="Move…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'move', row})} />
+                <Button label="Rename…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'rename', row})} />
                 {exportButton(row, 'native', 'row')}
-                <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} />
+                <Button label="Delete…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'delete', row})} />
               </HStack>}
             />;
           })}
         </HistoryList>
       </VStack>
 
-      {action && <SessionActionDialog
-        action={action}
-        onChanged={onSessionChanged}
-        onClose={() => setAction(undefined)}
-      />}
+      <SessionActions open={openAction} onChanged={onSessionChanged} />
     </VStack>
   );
 }

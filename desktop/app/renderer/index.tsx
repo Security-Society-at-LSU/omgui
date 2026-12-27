@@ -558,12 +558,8 @@ function WorkspaceContent() {
     return destination;
   }, [activeHost, catalog, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, sections, select, selectChat, showPicker, tabletSidebar]);
 
-  const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
-  actionHost.current = createActionHost;
-  const getActionHost = useCallback(() => actionHost.current(), []);
-  const buttonContext = useCallback((): ProfileButtonContext => ({session: id, project: selectedProject ?? null}), [id, selectedProject]);
-  const {run: runButton, dialog: buttonDialog} = useButtonRunner(getActionHost, activeProfile, buttonContext);
+  const {run: runButton, dialog: buttonDialog} = useButtonRunner(createActionHost, activeProfile);
   const {bindings: buttonBindings, notices, topbar, workspaceButtons, composerButtons} = useMemo(() => {
     const placed = (place: 'topbar' | 'tile' | 'composer') =>
       activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, place) : [];
@@ -657,11 +653,12 @@ function WorkspaceContent() {
     invalidateHistory();
   }, [id, invalidate, invalidateHistory]);
 
-  function createActionHost(): Omit<RendererActionHost, 'notify' | 'runShell'> {
+  function createActionHost(): Omit<RendererActionHost, 'notify' | 'runShell'> & {context: ProfileButtonContext} {
     const target = createActionSession(id);
     const host = activeHost();
     setButtonHost(host);
     return {
+      context: {session: id, project: selectedProject ?? null},
       openWorkspace: field => {
         setWorkspaceTarget(previous => ({field, nonce: (previous?.nonce ?? 0) + 1}));
         workbench.current?.openTile('profiles');

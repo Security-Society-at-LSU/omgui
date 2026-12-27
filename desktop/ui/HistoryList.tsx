@@ -6,13 +6,18 @@ import {Badge, Button, HStack, Heading, List, Text, TextInput, VStack} from '@as
 
 type Pins = ReadonlySet<string> | null;
 
-export function useHistoryList<T>(rows: readonly T[], pins: Pins, filter: (rows: readonly T[], query: string, pins: Pins) => T[]) {
-  const [query, setQuery] = useState('');
+export function useHistoryClock() {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
+  return now;
+}
+
+export function useHistoryList<T>(rows: readonly T[], pins: Pins, filter: (rows: readonly T[], query: string, pins: Pins) => T[]) {
+  const [query, setQuery] = useState('');
+  const now = useHistoryClock();
   const filtered = useMemo(() => filter(rows, query, pins), [filter, rows, query, pins]);
   return {query, setQuery, now, filtered};
 }
