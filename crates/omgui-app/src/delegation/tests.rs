@@ -152,7 +152,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     }).await.unwrap();
     let prompts = harness.seen().prompts;
     assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains("\"id\":\"first\""));
+    assert!(prompts[0].contains("\"id\":\"first\"") && !prompts[0].contains(FOLLOWED_UP));
     writer.with_dom(|dom| {
         for id in ["first", "middle", "last", "late"] {
             assert_eq!(task_job(dom, id).unwrap().bool_attr(attr::RESULT_ACKNOWLEDGED), Some(true));
@@ -160,6 +160,148 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     });
     app.with_orchestration(|runtime| assert!(!runtime.state.interop.pending.contains_key("parent")));
     app.shutdown().await.unwrap();
+}
+
+fn decide(writer: &SessionWriter, parent: NodeId, kind: DecisionKind, status: DecisionStatus, answers: &[&str], by: &str, title: &str) {
+    let answers = Value::List(answers.iter().copied().map(Value::from).collect());
+    let attrs = [(attr::KIND, Value::from(kind)), (attr::STATUS, status.into()), (attr::ANSWER, answers), (attr::BY, by.into()), (attr::TITLE, title.into())];
+    writer.commit(Draft::insert(parent, ElementKind::Decision, attrs, "")).unwrap();
+}
+
+fn deny(writer: &SessionWriter, parent: NodeId, by: &str, title: &str) {
+    decide(writer, parent, DecisionKind::Approval, DecisionStatus::Answered, &[answer::DENY], by, title);
+}
+
+#[tokio::test]
+async fn a_silent_child_reports_every_denied_action_in_the_live_and_stored_result() {
+    use DecisionKind::{Approval, Plan, Question};
+    use DecisionStatus::{Answered, Cancelled};
+    let (_dir, app, _) = scripted(&["parent", "child"]).await;
+    let writer = app.library().live("child").unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    deny(&writer, root, "antigravity-policy", "Startup write");
+    let turn = RunningTurn::new(&app, "child");
+    let call = turn.call("write_file", &json!({}));
+    deny(&writer, call, "user", " File denied.txt ");
+    deny(&writer, turn.id, omgui_session::decision::TIMEOUT_BY, "");
+    decide(&writer, turn.id, Approval, Answered, &[answer::ALLOW_ONCE, answer::DENY], "user", "Allowed");
+    decide(&writer, turn.id, Approval, Cancelled, &[], "", "Never answered");
+    decide(&writer, turn.id, Question, Answered, &[answer::DENY], "user", "A question");
+    decide(&writer, turn.id, Plan, Answered, &[answer::REJECT], "user", "A plan");
+    writer.commit(Draft::set(turn.id, attr::STATUS, "done")).unwrap();
+    let next = RunningTurn::new(&app, "child");
+    deny(&writer, next.id, "user", "A later turn");
+
+    let args = serde_json::from_value(json!({"task":"write", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        let job = job(runtime, &parent, "child", &args, false);
+        let live = runtime.state.interop.live["child"].status.subscribe();
+        finish_turn(runtime, "child", Some(turn.id));
+        let expected = json!({"id":"child", "status":"done", "text":"", "truncated":false, "read":{"id":"child"}, "denied":[
+            {"title":"Startup write"}, {"tool":"write_file", "title":"File denied.txt"}, {},
+        ]});
+        assert_eq!(*live.borrow(), expected);
+        assert_eq!(parent.with_dom(|dom| stored_result("child", dom.get(job).unwrap())), expected);
+        assert_eq!(task_status(runtime, "parent", "child", ReadOnly).unwrap(), expected);
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_or_cancelling_a_child_keeps_its_denied_actions() {
+    let (_dir, app, _) = scripted(&["parent", "child", "clean"]).await;
+    let turn = RunningTurn::new(&app, "child");
+    deny(&turn.writer, turn.id, "user", "Run ls");
+    let clean = RunningTurn::new(&app, "clean").writer;
+    let args = serde_json::from_value(json!({"task":"write", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        for id in ["child", "clean"] { job(runtime, &parent, id, &args, false); }
+        let denied = json!([{"title":"Run ls"}]);
+        assert_eq!(child_denied(runtime, "child", Some(&turn.writer)), Some(denied.clone()));
+        closing(runtime, "child", Some(&turn.writer));
+        closing(runtime, "clean", Some(&clean));
+        parent.with_dom(|dom| {
+            let stored = |id| stored_result(id, task_job(dom, id).unwrap());
+            assert_eq!((&stored("child")["status"], &stored("child")["denied"]), (&json!("cancelled"), &denied));
+            assert_eq!(stored("clean"), json!({"id":"clean", "status":"cancelled", "text":"", "truncated":false, "read":{"id":"clean"}}));
+            assert!(task_job(dom, "clean").unwrap().attr(attr::DENIED).is_none());
+        });
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_actions_are_bounded_on_character_boundaries() {
+    let (_dir, app, _) = scripted(&["child"]).await;
+    let turn = RunningTurn::new(&app, "child");
+    for _ in 0..MAX_DENIED + 5 { deny(&turn.writer, turn.id, "user", &"é".repeat(MAX_DENIED_CHARS + 1)); }
+    let denied = turn.writer.with_dom(|dom| denied_actions(dom, NodeId(0), None)).unwrap();
+    let denied = denied.as_array().unwrap();
+    assert_eq!(denied.len(), MAX_DENIED);
+    assert!(denied.iter().all(|action| action["title"].as_str().unwrap().chars().count() == MAX_DENIED_CHARS));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reading_or_cancelling_a_follow_up_keeps_an_unread_first_result() {
+    for read_first in [false, true] {
+        for tool in ["task_status", "task_wait", "task_cancel"] {
+            let (_dir, app, harness) = scripted(&["parent", "child"]).await;
+            let parent = app.library().live("parent").unwrap().writer;
+            let child = app.library().live("child").unwrap().writer;
+            let root = child.with_dom(|dom| dom.root().unwrap().id);
+            for (name, value) in [(attr::DELEGATED_ACCESS, "read-only"), (attr::PARENT_SESSION, "parent")] {
+                child.commit(Draft::set(root, name, value)).unwrap();
+            }
+            let answer = |text: &str| {
+                let turn = RunningTurn::new(&app, "child");
+                child.commit(Draft::insert(turn.id, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap();
+                child.commit(Draft::set(turn.id, attr::STATUS, "done")).unwrap();
+                turn.id
+            };
+            let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"async"})).unwrap();
+            app.track_orchestration_send("parent");
+            let job = app.with_orchestration(|runtime| job(runtime, &parent, "child", &args, false));
+            parent.commit(Draft::set(job, attr::CALL, job)).unwrap();
+            let first = answer("first answer");
+            app.with_orchestration(|runtime| {
+                finish_turn(runtime, "child", Some(first));
+                if read_first { assert_eq!(task_status(runtime, "parent", "child", ReadOnly).unwrap()["text"], "first answer"); }
+                reserve_turn(runtime, "child").unwrap();
+            });
+            if tool != "task_cancel" {
+                let second = answer("second answer");
+                app.with_orchestration(|runtime| finish_turn(runtime, "child", Some(second)));
+            }
+            app.with_orchestration(|runtime| {
+                let result = match tool {
+                    "task_status" => task_status(runtime, "parent", "child", ReadOnly).unwrap(),
+                    "task_cancel" => task_cancel(runtime, "parent", "child", ReadOnly).unwrap(),
+                    _ => {
+                        let (status, delivery) = observe(runtime, "parent", "child").unwrap();
+                        let snapshot = status.borrow().clone();
+                        acknowledge_result(runtime, "parent", "child", &snapshot, &status, &delivery);
+                        snapshot
+                    }
+                };
+                let expected = if tool == "task_cancel" { ("cancelled", "") } else { ("done", "second answer") };
+                assert_eq!((result["status"].as_str().unwrap(), result["text"].as_str().unwrap()), expected);
+                assert_eq!(runtime.state.interop.pending.contains_key("parent"), !read_first, "{tool}");
+                assert_eq!(parent.with_dom(|dom| task_job(dom, "child").unwrap().bool_attr(attr::RESULT_ACKNOWLEDGED)), read_first.then_some(true), "{tool}");
+            });
+            app.clear_orchestration_send("parent");
+            if !read_first {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while harness.seen().prompts.is_empty() { tokio::task::yield_now().await; }
+                }).await.unwrap_or_else(|_| panic!("{tool} lost the first result"));
+                let prompt = &harness.seen().prompts[0];
+                assert!(prompt.contains("first answer") && prompt.contains(FOLLOWED_UP), "{tool}: {prompt}");
+            }
+            app.shutdown().await.unwrap();
+        }
+    }
 }
 
 async fn delegate_with_wrapper(server: &str) -> Outcome {

@@ -126,6 +126,42 @@ async fn delegated_child_tool_approval_cannot_be_answered_by_the_parent() {
 }
 
 #[tokio::test]
+async fn a_follow_up_reports_only_its_own_denied_actions() {
+    let (_directory, app) = application();
+    register(&app, ScriptedAdapter::new("claude").with_delegation_access(&[AccessLevel::ReadOnly]).with_approval_call(("bash", None)));
+    start(&app, "parent").await;
+    let args = json!({"task":"Run a command", "harness":"claude", "access":"read-only", "mode":"async"});
+    let (child, mut updates, _) = delegate(&app, "parent", args).await.unwrap();
+    assert!(finished(&mut updates).await.get("denied").is_none());
+    let send = |text: &str| app.send(&child, Prompt { text: text.into(), ..Default::default() });
+    let status = async || tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match app.interop("parent", Operation::Status(child.clone())).await {
+                Some(Reply::Status(Ok(result))) if terminal(&result) => return result,
+                Some(Reply::Status(Ok(_))) => tokio::time::sleep(Duration::from_millis(5)).await,
+                other => panic!("expected a task status, got {other:?}"),
+            }
+        }
+    }).await.unwrap();
+
+    send("ask").await.unwrap();
+    let decision = until(|| app.snapshot(&child).ok().and_then(|dom| waiting_decision(&dom))).await;
+    app.answer(&child, decision, vote("user", omgui_core_api::answer::DENY)).await.unwrap();
+    let result = status().await;
+    assert_eq!((&result["status"], &result["text"]), (&json!("done"), &json!("ok")));
+    assert_eq!(result["denied"], json!([{"tool":"bash", "title":"Run ls"}]));
+    app.library().live("parent").unwrap().writer.with_dom(|dom| {
+        assert!(task_job(dom, &child).unwrap().attr(attr::DENIED).is_none(), "the first result is unchanged");
+    });
+
+    send("carry on").await.unwrap();
+    let result = status().await;
+    assert_eq!(result["status"], "done");
+    assert!(result.get("denied").is_none(), "{result}");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_callers_require_opt_in_and_cannot_grant_more_than_their_mode() {
     use AccessLevel::*;
 

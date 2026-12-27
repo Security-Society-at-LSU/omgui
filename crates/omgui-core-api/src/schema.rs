@@ -100,6 +100,7 @@ schema! {
         PLAN_REVIEWED = "x-omgui-host-plan-reviewed",
         CURRENT_TOOL = "x-job-current-tool", CANCELLABLE = "x-job-cancellable",
         RUN_DETAILS = "x-omgui-host-agent-run",
+        DENIED = "x-omgui-host-denied",
         READ = "read", MENTIONS = "mentions", MEMBERS = "members", EDITED = "edited", RECORD = "record", LAYOUT = "layout",
         APPROVED = "approved",
         PERMISSIONS = "permissions",
@@ -140,7 +141,7 @@ schema! {
         opt SESSION: Str, opt AGENT: Str, opt HARNESS: Str, opt MODEL: Str, opt REQUEST_ID: Str, opt DELEGATED_ACCESS: Str, opt DELEGATED_ACCESS_CAVEAT: Str, opt EXIT_CODE: Int, opt CALL: Int, opt STARTED: Int, opt ENDED: Int,
         opt TRUNCATED: Bool, opt DELEGATION_DETACHED: Bool, opt RESULT_ACKNOWLEDGED: Bool, opt WAITING_FOR_INPUT: Bool,
         opt CURRENT_TOOL: Str, opt CANCELLABLE: Bool, opt CONTEXT_TOKENS: Int, opt CONTEXT_WINDOW: Int,
-        opt RUN_DETAILS: Str,
+        opt RUN_DETAILS: Str, opt DENIED: Str,
     }
     Todo = "todo" under [Turn, Session] { opt STATE: Str(TodoState), opt ID: Str, opt PHASE: Str, opt TODO_SERIES: Str, opt ORIGIN: Str }
     Surface = "surface" under [Turn, Call, Session] {

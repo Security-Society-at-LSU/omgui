@@ -657,7 +657,7 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
     let cfg = delegated("ringfenced-codex", &dir, AccessLevel::Ask);
     let (sink, session) = WatchSink::start(&adapter, cfg).await;
     session.send(Prompt { text: "Print a line".into(), ..Default::default() }).await.unwrap();
-    let decision = sink.wait_map("shell approval", |dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id)).await;
+    let decision = sink.wait_map("shell approval", |dom| dom.iter().find(|n| n.is_waiting_decision()).map(|n| n.id)).await;
     assert_eq!(session.answer(decision, vote("person", answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::InvalidArgument);
     session.answer(decision, vote("person", answer::ALLOW_ONCE)).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_closed()).await.unwrap();
@@ -790,7 +790,9 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
     session.send(Prompt { text: "Try to write".into(), ..Default::default() }).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_idle()).await.unwrap().unwrap();
     assert!(fake.received().iter().any(|frame| frame["id"] == "escape" && frame["result"]["decision"] == "decline"));
-    assert!(!sink.dom().iter().any(|node| node.kind == ElementKind::Decision));
+    let dom = sink.dom();
+    let denied: Vec<_> = dom.iter().filter(|node| node.kind == ElementKind::Decision).map(|node| (node.str_attr(attr::TITLE), node.str_attr(attr::STATUS))).collect();
+    assert_eq!(denied, [(Some("Run command"), Some("answered"))]);
     session.shutdown().await.unwrap();
 }
 

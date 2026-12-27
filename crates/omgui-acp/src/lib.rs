@@ -436,6 +436,7 @@ fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Out> {
         Frame::Request(id, "session/request_permission", params) => m.permission(w, id.clone(), params)?,
         Frame::Request(id, method, params) => {
             if m.delegated_access.is_some() && (client_action_refused(method) || (m.read_only() && method == "fs/read_text_file")) {
+                m.client_action_denied(w, id, method)?;
                 let refused = RpcError::Command { command: "request".into(), message: format!("`{method}` is not available to a delegated session"), code: Some(METHOD_NOT_FOUND.to_string()), data: None };
                 return Ok(Out::Frames(vec![DIALECT.framing.response(id.clone(), method, Err(refused))]));
             }

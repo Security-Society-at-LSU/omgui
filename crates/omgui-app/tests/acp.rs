@@ -160,6 +160,9 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
     let decision = dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::REQUEST_ID) == Some("p1")).unwrap();
     assert_eq!(decision.str_attr(attr::BY), Some("delegation-policy"));
     assert_eq!(decision.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [answer::DENY]);
+    let refused: Vec<_> = dom.iter().filter(|node| node.kind == K::Decision && node.str_attr(attr::REQUEST_ID) != Some("p1"))
+        .map(|node| (node.str_attr(attr::TITLE).unwrap(), node.str_attr(attr::STATUS).unwrap(), node.attr(attr::ANSWER).unwrap().str_items().next().unwrap())).collect();
+    assert_eq!(refused, ["fs/write_text_file", "terminal/create", "fs/read_text_file"].map(|method| (method, "answered", answer::DENY)));
     assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "from disk");
     session.shutdown().await.unwrap();
 }
