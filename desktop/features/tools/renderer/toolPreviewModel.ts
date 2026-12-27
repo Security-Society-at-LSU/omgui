@@ -1,4 +1,4 @@
-import type {MessageActivity, ActivityPreview} from '../../../app/shared/api';
+import type {MessageActivity} from '../../../app/shared/api';
 
 const lexicalToken = /\s*(?:[\p{L}\p{M}\p{N}_]+|[^\s])?\s*/uy;
 const maxAnimatedLength = 1_024;
@@ -85,15 +85,19 @@ const hunkHeader = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/m;
 const patchFile = /^\*\*\* (Add|Update|Delete) File: (\S.*)$|^\[(.+)#[\da-fA-F]{4}\]$/;
 const rangeOperation = /^(?:CUT|PUT) (\d+)\.=(\d+)(?=[: ]|$)/;
 
-export function scanPreview(text: string, mode: PreviewMode, language?: string, render = true):
-  {rows: PreviewRow[]; counts?: LineCounts; language?: string} {
-  const lines = text.split('\n');
+interface PreviewScan {
+  rows: PreviewRow[];
+  counts?: LineCounts;
+  language?: string;
+}
+
+export function scanPreview(text: string, mode: PreviewMode, language?: string): PreviewScan {
   let start = 0;
-  const rows: PreviewRow[] = render ? lines.map(line => {
+  const rows: PreviewRow[] = text.split('\n').map(line => {
     const row = mode === 'source' ? {line, start, sourceStart: 0, language} : {line, start};
     start += line.length + 1;
     return row;
-  }) : [];
+  });
   if (mode === 'plain' || mode === 'source') return {rows};
 
   const request = mode === 'patch';
@@ -101,7 +105,6 @@ export function scanPreview(text: string, mode: PreviewMode, language?: string, 
   let context = unified;
   const languages = new Set<string | undefined>();
   function selectFile(path: string) {
-    if (!render) return;
     language = fileLanguage(path);
     languages.add(language);
   }
@@ -115,10 +118,9 @@ export function scanPreview(text: string, mode: PreviewMode, language?: string, 
   let unknownAdded = false;
   let unknownRemoved = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const row: PreviewRow | undefined = rows[i];
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const line = row.line.endsWith('\r') ? row.line.slice(0, -1) : row.line;
     if (request && line === '*** End Patch') break;
     const file = request && patchFile.exec(line);
     const header = unified && !patch && hunkHeader.exec(line);
@@ -132,13 +134,13 @@ export function scanPreview(text: string, mode: PreviewMode, language?: string, 
       selectFile(file[3] ?? file[2]);
       if (file[1] === 'Delete') {
         unknownRemoved = true;
-        if (row) row.tone = 'removed';
+        row.tone = 'removed';
       }
       continue;
     }
-    if (!patch && !oldRemaining && !newRemaining && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+    if (!patch && !oldRemaining && !newRemaining && line.startsWith('--- ') && rows[i + 1]?.line.startsWith('+++ ')) {
       bare = false;
-      const next = lines[++i];
+      const next = rows[++i].line;
       context = true;
       const path = next.startsWith('+++ /dev/null') ? line : next;
       selectFile(path.slice(4).split(/[\t\r]/, 1)[0]);
@@ -168,34 +170,30 @@ export function scanPreview(text: string, mode: PreviewMode, language?: string, 
       else if (/^(?:CUT|PUT) \d+\*(?=[: ]|$)|^REM$/.test(line)) unknownRemoved = true;
       if (/^PUT \S+ @/.test(line)) unknownAdded = true;
     }
-    if (row && (tone || numbered || context && line[0] === ' ')) {
+    if (tone || numbered || context && line[0] === ' ') {
       row.tone = tone;
       row.sourceStart = numbered ? numbered[0].length : 1;
       row.language = language;
       if (!request && tone === 'added' && rows[i - 1]?.tone === 'removed' && rows[i - 2]?.tone !== 'removed')
         markReplacement(rows[i - 1], row);
-    } else if (row && request && (/^CUT \d/.test(line) || line.trimEnd() === 'REM')) row.tone = 'removed';
+    } else if (request && (/^CUT \d/.test(line) || line.trimEnd() === 'REM')) row.tone = 'removed';
   }
   const counts = patch || unified || bare && (marker || added > 0 && removed > 0)
     ? {added: unknownAdded ? undefined : added, removed: unknownRemoved ? undefined : removed} : undefined;
   return {rows, counts, language: languages.size === 1 ? language : undefined};
 }
 
-export function filePreviewLineCounts({kind, input, output}: ActivityPreview, status: MessageActivity['status']):
+export function filePreviewLineCounts(kind: 'edit' | 'write', status: MessageActivity['status'],
+  request: PreviewScan, result: PreviewScan):
   (LineCounts & {source: 'write' | 'request' | 'diff'}) | undefined {
-  if (kind === 'command') return;
   if (kind === 'write') {
-    if (!input) return;
-    let added = input.endsWith('\n') ? 0 : 1;
-    for (let i = input.indexOf('\n'); i !== -1; i = input.indexOf('\n', i + 1)) added++;
-    return {added, source: 'write'};
+    const {rows} = request;
+    const added = rows.at(-1)?.line === '' ? rows.length - 1 : rows.length;
+    return added ? {added, source: 'write'} : undefined;
   }
   if (status === 'error' || status === 'cancelled') return;
-  for (const source of status === 'done' ? ['diff', 'request'] as const : ['request', 'diff'] as const) {
-    const request = source === 'request';
-    const text = request ? input : output;
-    if (!text) continue;
-    const {counts} = scanPreview(text, request ? 'patch' : 'diff', undefined, false);
-    if (counts && (!request || counts.added || counts.removed)) return {...counts, source};
-  }
+  const requested = request.counts;
+  if ((requested?.added || requested?.removed) && !(status === 'done' && result.counts))
+    return {...requested, source: 'request'};
+  if (result.counts) return {...result.counts, source: 'diff'};
 }
