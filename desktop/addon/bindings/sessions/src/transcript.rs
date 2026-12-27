@@ -701,9 +701,9 @@ fn project_job(job: &Node) -> Value {
         .or_else(|| job.str_attr(attr::KIND)).unwrap_or("job");
     let status = job.str_attr(attr::STATUS).and_then(JobStatus::parse);
     let marker = match status {
-        Some(JobStatus::Error) => " · Failed",
-        Some(JobStatus::Cancelled) => " · Interrupted",
-        Some(JobStatus::Running) => " · Running",
+        Some(JobStatus::Error) => " (Failed)",
+        Some(JobStatus::Cancelled) => " (Interrupted)",
+        Some(JobStatus::Running) => " (Running)",
         _ => "",
     };
     let text = if job.text.trim().is_empty() || job.text == name {
@@ -937,7 +937,7 @@ mod tests {
                 "activity":{"kind":"agent","label":"Ran 1 agent call","status":"done","durationMs":null}},
             {"id":first.to_string(), "role":"tool", "text":"builder",
                 "activity":{"kind":"agent","label":"Agent: builder","status":"done","durationMs":null}},
-            {"id":second.to_string(), "role":"tool", "text":"builder · Failed",
+            {"id":second.to_string(), "role":"tool", "text":"builder (Failed)",
                 "activity":{"kind":"agent","label":"Agent: builder","status":"error","durationMs":null}},
         ]));
 

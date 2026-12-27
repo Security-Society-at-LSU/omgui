@@ -95,7 +95,7 @@ const Scene = memo(function Scene({run, layout, selected, focused}: {
       return <button key={node.id} className="jam-graph-node" type="button" aria-pressed={selected === node.id}
         data-state={node.state} data-jam-index={i} data-node-id={node.id}
         tabIndex={focused === node.id || (focused === null && i === 0) ? 0 : -1}
-        title="Click for node details · Drag to move"
+        title="Click for node details. Drag to move."
         style={{left: x, top: y, width: NODE_WIDTH, height: NODE_HEIGHT}}>
         <NodePreview node={node} />
       </button>;

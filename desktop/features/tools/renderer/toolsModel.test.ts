@@ -18,7 +18,7 @@ test('built-in tools follow the registered harness unless explicitly targeted, w
 
 test('a harness switch or unavailable installation hides old toggles without suppressing app tools', () => {
   const rows = [
-    {key: 'harness' as const, title: 'Harness tools · omp', tools: [tool('write')], note: null},
+    {key: 'harness' as const, title: 'Harness tools: omp', tools: [tool('write')], note: null},
     {key: 'app' as const, title: 'App tools', tools: [tool('sandbox_task')], note: null},
   ];
   assert.equal(toolGroups(rows, true, {id: 'omp'}), rows);
@@ -175,7 +175,7 @@ test('remote host summaries state the limits a grant follows', () => {
     alias: 'build', host: 'build.internal', user: 'dev', port: 2222, proxyJump: 'bastion', allowedPaths: ['/srv'],
     readOnly: true, commands: false, autoApprove: false,
   };
-  assert.equal(hostSummary(host), 'read only · no commands · asks first · /srv');
+  assert.equal(hostSummary(host), 'read only, no commands, asks first; /srv');
   assert.deepEqual(parseSshHosts(' build, ci\nweb '), ['build', 'ci', 'web']);
 });
 

@@ -462,7 +462,7 @@ fn builtin_catalog(runtime: &Runtime, settings: &ProjectTools, harness: Option<&
         OmpTools::Ready(_, result) => Some(result.as_deref()),
         _ => None,
     };
-    let title = harness.map_or_else(|| "Harness tools".to_owned(), |id| format!("Harness tools · {}", harness_label(id)));
+    let title = harness.map_or_else(|| "Harness tools".to_owned(), |id| format!("Harness tools: {}", harness_label(id)));
     let (tools, note) = match harness {
         None => (Vec::new(), Some("No harness is available".to_owned())),
         Some(OMP) => match listing {

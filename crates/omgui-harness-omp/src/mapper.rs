@@ -904,7 +904,7 @@ impl Mapper {
                     self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
                 }
                 UiRequest::SetWidget { widget_key, widget_lines, .. } => {
-                    let joined = widget_lines.as_deref().unwrap_or_default().iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let joined = widget_lines.as_deref().unwrap_or_default().iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
                     self.set_status(w, format!("w:{widget_key}"), joined)
                 }
                 UiRequest::SetTitle { title, .. } => {
@@ -996,7 +996,7 @@ impl Mapper {
         } else {
             self.status_items.insert(key, value);
         }
-        let text = self.status_items.values().map(String::as_str).collect::<Vec<_>>().join(" · ");
+        let text = self.status_items.values().map(String::as_str).collect::<Vec<_>>().join(", ");
         if text.is_empty() { w.clear(self.session(), attr::STATUS) } else { w.set(self.session(), attr::STATUS, text.as_str()) }
     }
 

@@ -41,7 +41,7 @@ function ProductCard({product, busy, overview}: {product: UpdateProduct; busy: b
           label={download ? `Download ${offered}` : id === 'app' ? `Install ${offered} and restart` : held ? `Retry checks and install ${offered}` : `Check and install ${offered}`} />}
       </HStack>
       <Text as="p" type="supporting">
-        Current: {current ?? 'Not detected'}{newest !== null && <> · Latest: {newest}</>}
+        Current: {current ?? 'Not detected'}{newest !== null && <>, Latest: {newest}</>}
       </Text>
       {available && <Text as="p" className="updates-offer">
         {held === offered ? `Update ${offered} held by compatibility checks` :

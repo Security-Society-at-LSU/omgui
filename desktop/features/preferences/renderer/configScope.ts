@@ -20,7 +20,7 @@ const sections = {
 } as const;
 
 export function configTabLabel(tab: ConfigsTab) {
-  return `${tab} · ${sections[tab].scope}`;
+  return `${tab} (${sections[tab].scope})`;
 }
 
 export function initialConfigTarget(harness?: string | null, chatRules?: {remote: boolean; harness?: string | null}) {

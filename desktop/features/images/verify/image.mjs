@@ -238,7 +238,7 @@ export async function exerciseLocalImages(contents, folder, setTheme, ui) {
         height: canvas.height, status, pixels};
     }, untilArgs: [width, height]});
     const {pixels, ...preview} = rendered;
-    assert.deepEqual(preview, {visible: true, dialog: alt, name: alt, width, height, status: `${width} × ${height} · ${format}`});
+    assert.deepEqual(preview, {visible: true, dialog: alt, name: alt, width, height, status: `${width} × ${height}, ${format}`});
     assert.ok(pixels.every((value, index) => Math.abs(value - rgba[index % 4]) <= (format === 'JPEG' ? 3 : 0)),
       `${label}: expected pixel ${rgba}; received ${pixels.slice(0, 4)}`);
     await press(contents, 'Escape', {in: () => {

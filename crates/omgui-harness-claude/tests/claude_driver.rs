@@ -1201,9 +1201,9 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
     let read = session.subagent_transcript("wf-demo#1").await.unwrap();
     assert!(!read.addressable);
     assert!(!messages(&read.dom).is_empty());
-    assert_ne!(read.dom.root().unwrap().str_attr(attr::TITLE), Some("Review · Reader"));
+    assert_ne!(read.dom.root().unwrap().str_attr(attr::TITLE), Some("Review: Reader"));
     let preview = session.subagent_transcript("wf-demo#2").await.unwrap();
-    assert_eq!(preview.dom.root().unwrap().str_attr(attr::TITLE), Some("Review · Writer"));
+    assert_eq!(preview.dom.root().unwrap().str_attr(attr::TITLE), Some("Review: Writer"));
     assert_eq!(messages(&preview.dom), ["Summarize findings", "Summary ready"]);
     assert!(!session.subagent_transcript("agent-other").await.unwrap().addressable);
     assert_eq!(session.message_subagent("agent-other", "hello".into()).await.unwrap_err().code, Errc::Unsupported);

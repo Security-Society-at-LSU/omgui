@@ -323,6 +323,6 @@ export function activityHistory(messages: Messages, start: number, latest: numbe
     tools && `${tools} tool call${tools === 1 ? '' : 's'}`,
     thoughts && `${thoughts} thought${thoughts === 1 ? '' : 's'}`,
     failed && `${failed} failed`,
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(', ');
   return {end, label};
 }

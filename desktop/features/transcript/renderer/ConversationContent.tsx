@@ -396,7 +396,7 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
   return <VStack gap={1} className="transcript-activity" data-kind={kind} data-status={status ?? undefined}
     data-preview-kind={preview?.kind}>
     <Button size="sm" variant="ghost" className="transcript-activity-trigger"
-      label={[label, statusText, headerDuration].filter(Boolean).join(' · ')}
+      label={[label, statusText, headerDuration].filter(Boolean).join(', ')}
       aria-expanded={expanded} aria-controls={id} onClick={() => setManualExpansion(!expanded)}
       icon={<Icon icon={activityIcons[kind]} color={status === 'error' ? 'error' : 'secondary'} size="sm" />}
       endContent={<HStack as="span" gap={2} vAlign="center">
@@ -426,7 +426,7 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
       {expanded && activity.fullOutput && <FullOutputAction sessionId={sessionId} output={activity.fullOutput} />}
       {commandFooter && duration && <HStack as="footer" className="transcript-command-clock" aria-label="Command execution time"
         vAlign="center" gap={1} paddingInline={1}>
-        execute · <Icon icon="clock" size="xsm" /><time className="transcript-activity-duration">{duration}</time>
+        execute <Icon icon="clock" size="xsm" /><time className="transcript-activity-duration">{duration}</time>
       </HStack>}
     </section>
   </VStack>;

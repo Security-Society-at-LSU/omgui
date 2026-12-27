@@ -119,7 +119,7 @@ export function RemoteShellPanel() {
 
         {overview.hostKeys.map(key => <VStack key={key.id} gap={2} padding={2} className="terminal-notice">
           <Text weight="semibold">{key.changed ? 'Remote host key changed' : 'New remote host key'}</Text>
-          <Text type="supporting">{key.hostname}:{key.port} · {key.keyType} · {key.fingerprint}</Text>
+          <Text type="supporting">{key.hostname}:{key.port}, {key.keyType}, {key.fingerprint}</Text>
           <Text type="supporting">
             {key.changed
               ? 'Trust it only if you know why the host key changed.'
@@ -143,7 +143,7 @@ export function RemoteShellPanel() {
         {overview.shells.length > 0 && <HStack gap={2} wrap="wrap" vAlign="center">
           {overview.shells.map(row => <Button key={row.id} size="sm"
             variant={row.id === shellId ? 'secondary' : 'ghost'}
-            label={`${row.host} · ${row.state === 'running' ? 'shell' : row.state}`}
+            label={`${row.host}: ${row.state === 'running' ? 'shell' : row.state}`}
             onClick={() => setShellId(row.id)} />)}
           {shellId && <Button label="Close shell" size="sm" variant="ghost" isDisabled={busy}
             onClick={() => void run(async () => {
@@ -157,7 +157,7 @@ export function RemoteShellPanel() {
         {shellId && <VStack gap={2} width="100%" minHeight={0} style={{flex: '1 1 auto'}}>
           <HStack gap={2} wrap="wrap" vAlign="center">
             <Text weight="semibold">Remote shell</Text>
-            <Text type="supporting">{shellHost} · {status ?? 'connecting'}</Text>
+            <Text type="supporting">{shellHost}: {status ?? 'connecting'}</Text>
             <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={disabled}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'interrupt'))} />
             <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={disabled}

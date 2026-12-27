@@ -85,13 +85,13 @@ test('a long activity run spans pages, rolls the old tool into history, and fold
   }
   assert.equal(activityPageStart(messages, messages.length - 32), 1);
   assert.equal(latestToolIndex(messages), 60);
-  assert.deepEqual(activityHistory(messages, 1, latestToolIndex(messages)), {end: 60, label: '29 tool calls · 30 thoughts'});
+  assert.deepEqual(activityHistory(messages, 1, latestToolIndex(messages)), {end: 60, label: '29 tool calls, 30 thoughts'});
   messages.push({id: 'read', role: 'tool', text: 'Read file'});
   assert.equal(latestToolIndex(messages), 61);
-  assert.deepEqual(activityHistory(messages, 1, latestToolIndex(messages)), {end: 61, label: '30 tool calls · 30 thoughts'});
+  assert.deepEqual(activityHistory(messages, 1, latestToolIndex(messages)), {end: 61, label: '30 tool calls, 30 thoughts'});
   messages.push({id: 'reply', role: 'assistant', text: 'Done'});
   assert.equal(latestToolIndex(messages), -1);
-  assert.deepEqual(activityHistory(messages, 1, -1), {end: 62, label: '31 tool calls · 30 thoughts'});
+  assert.deepEqual(activityHistory(messages, 1, -1), {end: 62, label: '31 tool calls, 30 thoughts'});
 });
 
 test('the newest tool wins even when pending, and queued input does not close it', () => {

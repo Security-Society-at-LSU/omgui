@@ -40,7 +40,7 @@ impl Workflow {
     pub fn progress(&mut self, writer: &DomWriter<'_>, task: &str, frame: &Value) -> Result<()> {
         for row in frame["workflow_progress"].as_array().into_iter().flatten().filter(|row| row["type"] == "workflow_agent") {
             let (Some(index), Some(label), Some(status)) = (row["index"].as_u64(), row["label"].as_str(), status(row)) else { continue };
-            let title = format!("{} · {label}", self.title);
+            let title = format!("{}: {label}", self.title);
             let attempt = row["attempt"].as_u64();
             let member = match self.members.entry(index) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),

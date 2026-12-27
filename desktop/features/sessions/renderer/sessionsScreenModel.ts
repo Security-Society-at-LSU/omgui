@@ -29,7 +29,7 @@ export function formatSessionMeta(row: SessionRow, nowMs: number, isPinned: bool
   ];
   const status = sessionStatusLabel(row, isPinned);
   if (status) parts.push(status);
-  return parts.join(' · ');
+  return parts.join(', ');
 }
 
 export function resolveExportTarget(

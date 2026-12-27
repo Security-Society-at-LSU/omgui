@@ -10,8 +10,8 @@ import {startDockerEngine} from './docker-engine.mjs';
 
 const execute = promisify(execFile);
 const inventory = 'Docker containers';
-const logs = 'Docker logs · api';
-const shell = 'Docker exec · api';
+const logs = 'Docker logs: api';
+const shell = 'Docker exec: api';
 
 const approveOnX11 = String.raw`
 import ctypes as c

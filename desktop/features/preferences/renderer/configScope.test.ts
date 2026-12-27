@@ -6,7 +6,7 @@ test('only an explicit OMP target mounts OMP editors', () => {
   for (const harness of ['codex', 'claude-code', 'acp', 'omp2', 'unknown', '', null]) {
     for (const tab of ['Model roles', 'Agents', 'Skills'] as const) {
       assert.equal(configEditor(tab, harness), null);
-      assert.equal(configTabLabel(tab), `${tab} · OMP`);
+      assert.equal(configTabLabel(tab), `${tab} (OMP)`);
     }
     assert.equal(configEditor('Rules', harness), 'projectInstructions');
     assert.equal(configEditor('Tools & MCP', harness), 'tools');

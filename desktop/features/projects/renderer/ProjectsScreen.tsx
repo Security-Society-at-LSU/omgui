@@ -406,7 +406,7 @@ function ProjectDetail({
               </Text> : <List edge="flush" density="compact" hasDividers>
                 {draft.pinned.map((pin, index) => <ListItem
                   key={pin.path}
-                  label={pin.note ? `${pin.path} · ${pin.note}` : pin.path}
+                  label={pin.note ? `${pin.path}: ${pin.note}` : pin.path}
                   endContent={<Button label="Remove" size="sm" variant="ghost" isDisabled={savingSettings}
                     onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})} />}
                 />)}

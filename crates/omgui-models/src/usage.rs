@@ -49,7 +49,8 @@ pub struct Limit {
 
 fn limit(label: Option<&str>, window: &str, fraction: Option<f64>, reset: &Value, reported_at: Option<i64>) -> Limit {
     let fraction = fraction.map(|n| n as f32).filter(|n| n.is_finite() && *n >= 0.0);
-    Limit { label: label.unwrap_or("Limit").into(), window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
+    let label = label.unwrap_or("Limit").replace(" · ", ": ");
+    Limit { label, window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -202,7 +203,7 @@ pub fn parse(json: &str) -> Result<Usage, String> {
             let meter = text(&w["meter"]).map_or_else(String::new, |m| format!(" {m}"));
             let window = text(&w["window"]).unwrap_or("");
             Some(format!("{window}{meter} {:.0}% used", used * 100.0))
-        }).reduce(|summary, part| summary + " · " + &part);
+        }).reduce(|summary, part| summary + ", " + &part);
     }
     Ok(usage)
 }

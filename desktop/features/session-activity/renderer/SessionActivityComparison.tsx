@@ -127,7 +127,7 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
                   {session && <Button label="Retry" size="sm" onClick={retry} />}
                 </> : <>
                   <HStack gap={1} vAlign="center" hAlign="end" wrap="wrap">
-                    <Text color="secondary">{isBaseline ? 'Baseline · ' : ''}{source ? harnessNames[source] ?? source : 'Harness not reported'}</Text>
+                    <Text color="secondary">{isBaseline ? 'Baseline: ' : ''}{source ? harnessNames[source] ?? source : 'Harness not reported'}</Text>
                     <Button label="Open" aria-label={`Open timeline for ${session.title}`} size="sm" variant="ghost"
                       tooltip={`Open ${session.title}`} onClick={() => onOpenTimeline(session.id)} />
                   </HStack>

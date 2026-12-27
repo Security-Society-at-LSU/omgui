@@ -10,7 +10,7 @@ function formatFileSize(bytes: number): string {
 
 export function FileChip({name, kind, bytes, onRemove}: SentFile & {onRemove?: () => void}) {
   return <Token size="sm" label={name} icon={<Icon icon={FileIcon} size="sm" />}
-    endContent={<Text type="supporting">{kind} · {formatFileSize(bytes)}</Text>}
+    endContent={<Text type="supporting">{kind}, {formatFileSize(bytes)}</Text>}
     onRemove={onRemove} />;
 }
 

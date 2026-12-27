@@ -30,7 +30,7 @@ async function exerciseHostLimits(window, dialog) {
     assert.equal(await readFile(config, 'utf8'), before);
     approve = true;
     await clickButton(contents, 'Save limits', null, {until: ({button}) =>
-      !button('Save limits') && document.body.innerText.includes('asks first · /srv/app') &&
+      !button('Save limits') && document.body.innerText.includes('asks first; /srv/app') &&
       [...document.querySelectorAll('[role="status"]')].some(node => node.innerText === 'Saved build.')});
     assert.match(await readFile(config, 'utf8'), /\/srv\/app/);
     await screenshot(contents, 'host-limits');
@@ -43,7 +43,7 @@ async function exerciseHostLimits(window, dialog) {
   await clickButton(contents, 'Remove /srv/app');
   await clickButton(contents, 'Save limits', null, {until: ({button}) =>
     !button('Save limits') && document.body.innerText.includes('Saved build. Some Remote hosts') &&
-    document.body.innerText.includes('asks first · no paths')});
+    document.body.innerText.includes('asks first; no paths')});
   assert.doesNotMatch(await readFile(config, 'utf8'), /\/srv\/app/);
 
   await clickButton(contents, 'Limits');

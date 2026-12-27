@@ -139,7 +139,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
         </HStack>}
         <HStack className="jam-actions" align="center" wrap="wrap" gap={2}>
           {page === 'graph' && runs && runs.length > 1 && <Selector label="Run history" isLabelHidden value={run.id} size="sm" variant="ghost"
-            options={runs.map(item => ({value: item.id, label: `${item.title} · ${item.id}`}))}
+            options={runs.map(item => ({value: item.id, label: `${item.title} (${item.id})`}))}
             onChange={id => void setDetail(id === primary?.id ? null : id ?? null)} />}
           <RunControls key={run.id} run={run} act={act} hasLiveRun={!!active} />
         </HStack>
@@ -154,7 +154,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
         </Activity>}
         {(page === 'graph' || visitedBoth) && <Activity mode={page === 'graph' ? 'visible' : 'hidden'}>
           {graphRun ? <>
-            <Text className="jam-run-banner" data-state={graphRun.state}>{graphRun.title} · {graphRun.state}{graphRun.outcome ? ` with outcome ${graphRun.outcome}` : ''}</Text>
+            <Text className="jam-run-banner" data-state={graphRun.state}>{graphRun.title}: {graphRun.state}{graphRun.outcome ? ` with outcome ${graphRun.outcome}` : ''}</Text>
             {graphRun.detailed ? <JamGraph key={graphRun.id} run={graphRun} act={act} />
               : <Text className="jam-notice" role="status">Loading run…</Text>}
           </> : <JamEmpty title="No graph runs yet">Open a saved jam or ask the lead to create a graph in this conversation.</JamEmpty>}

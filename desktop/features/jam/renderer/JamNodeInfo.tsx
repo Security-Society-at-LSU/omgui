@@ -9,11 +9,11 @@ function command(argv: string[] | null, shell: string | null) {
 function identity(node: JamNode) {
   const spec = node.runtime ?? node.definition;
   if (!spec) return 'Definition unavailable';
-  if (spec.kind === 'agent') return `Agent · ${spec.agent ?? 'Default agent'} · ${spec.harness ?? 'omp'}`;
-  if (spec.kind === 'graph') return `Subgraph · ${spec.graph}`;
+  if (spec.kind === 'agent') return `Agent: ${spec.agent ?? 'Default agent'}, ${spec.harness ?? 'omp'}`;
+  if (spec.kind === 'graph') return `Subgraph: ${spec.graph}`;
   const configured = node.definition?.kind === 'program' ? node.definition : undefined;
-  return spec.shell != null || configured?.shell != null ? 'Program · Shell command'
-    : `Program · ${spec.argv?.[0] ?? configured?.argv?.[0] ?? 'Recorded command'}`;
+  return spec.shell != null || configured?.shell != null ? 'Program: Shell command'
+    : `Program: ${spec.argv?.[0] ?? configured?.argv?.[0] ?? 'Recorded command'}`;
 }
 
 export function stateLabel(state: string) {
@@ -82,7 +82,7 @@ export function NodeIncidents({path, incidents}: {path: string; incidents: JamIn
     <h4>Execution incidents</h4>
     <dl>{matching.map(({id, kind, detail, resolved}) => <Fragment key={id}>
       <dt data-state={resolved === null ? 'faulted' : undefined}>
-        <Text type="inherit" className="jam-graph-state">#{id} · {kind.replaceAll('_', ' ')} · {resolved ?? 'Awaiting resolution'}</Text>
+        <Text type="inherit" className="jam-graph-state">#{id}, {kind.replaceAll('_', ' ')}, {resolved ?? 'Awaiting resolution'}</Text>
       </dt>
       <dd>{detail}</dd>
     </Fragment>)}</dl>

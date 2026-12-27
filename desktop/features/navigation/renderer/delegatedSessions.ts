@@ -65,7 +65,7 @@ export function formatDelegatedSummary(counts: DelegatedCounts): string {
   if (counts.waiting === 0 && counts.working === 0 && counts.done > 0) {
     parts.push(`${counts.done} done`);
   }
-  return parts.join(' · ');
+  return parts.join(', ');
 }
 
 export function defaultDelegatedExpanded(counts: DelegatedCounts): boolean {

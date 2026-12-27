@@ -382,7 +382,7 @@ fn form_and_status_requests() {
         json!({"type": "extension_ui_request", "id": "p1", "method": "setStatus", "statusKey": "k1", "statusText": "Indexing"}),
         json!({"type": "extension_ui_request", "id": "p2", "method": "setWidget", "widgetKey": "w1", "widgetLines": ["L1", "L2"]}),
     ] { mapper.test_frame(&w, f); }
-    assert_eq!(sink.dom().root().unwrap().str_attr(attr::STATUS), Some("Indexing · L1 · L2"));
+    assert_eq!(sink.dom().root().unwrap().str_attr(attr::STATUS), Some("Indexing, L1, L2"));
     for f in [
         json!({"type": "extension_ui_request", "id": "p4", "method": "setStatus", "statusKey": "k1"}),
         json!({"type": "extension_ui_request", "id": "p5", "method": "setWidget", "widgetKey": "w1"}),

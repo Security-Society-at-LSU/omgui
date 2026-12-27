@@ -49,14 +49,14 @@ export async function run({window, electron: {dialog}}) {
   await expectPage(contents, 'saved session tokens and unknown spend in Usage without a model turn',
     ({visible}, tokens) => {
       const panel = document.querySelector('dialog[open][aria-label="Usage"]');
-      return visible(panel) && panel.innerText.includes(`Session · Not reported · ${tokens} tokens`);
+      return visible(panel) && panel.innerText.includes(`Session: Not reported, ${tokens} tokens`);
     }, '17');
   const quotaVisible = stale => evaluate(contents, ({visible}, stale) => {
     const panel = document.querySelector('dialog[open][aria-label="Usage"]');
     if (!visible(panel) || panel.innerText.includes('Reading subscriptions and usage…')) return false;
     const rows = [...panel.querySelectorAll('.usage-limit')];
     return [['7d', '25%'], ['5h', '50%']].every(([window, percent]) => rows.some(row =>
-      row.innerText.includes(`Gemini Models · ${window}`) && row.innerText.includes(`${percent} used`) &&
+      row.innerText.includes(`Gemini Models: ${window}`) && row.innerText.includes(`${percent} used`) &&
       (stale ? /last reported .+ ago/.test(row.innerText) : !row.innerText.includes('last reported'))));
   }, stale);
   await waitFor(() => quotaVisible(false), () => 'Expected both Antigravity quota windows after a 5.5s CLI read', 10_000);

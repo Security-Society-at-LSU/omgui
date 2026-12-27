@@ -176,7 +176,7 @@ export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
     const peak = peaks['5h'] ?? peaks['7d'];
     return <Button label="Usage" variant="ghost" icon={<Icon icon={Gauge} />} aria-haspopup="dialog" onClick={() => onOpen()}
       endContent={showMeters && peak ? <Text type="supporting" hasTabularNumbers>
-        {peaks['5h'] ? '5h' : '7d'} · {percent(peak.fraction)}{peak.stale || stale ? ' · Last reported' : ''}
+        {peaks['5h'] ? '5h' : '7d'}: {percent(peak.fraction)}{peak.stale || stale ? ' (last reported)' : ''}
       </Text> : undefined} />;
   }
   return <VStack gap={1} className="usage-summary">
@@ -206,8 +206,8 @@ function note(message: string) {
 
 function LimitRow({limit, now, stale}: {limit: UsageLimit; now: number; stale: boolean}) {
   const {label, fraction, resetsAt, reportedAt} = limit;
-  const lastReported = limit.stale && reportedAt !== null ? ` · last reported ${reportedAge(reportedAt, now)}`
-    : stale || isStale(limit, now) ? ' · last reported' : '';
+  const lastReported = limit.stale && reportedAt !== null ? `, last reported ${reportedAge(reportedAt, now)}`
+    : stale || isStale(limit, now) ? ', last reported' : '';
   const amount = fraction === null ? 'Not reported' : `${percent(fraction)} used${lastReported}`;
   return <VStack gap={0.5} className="usage-limit">
     <HStack gap={2} justify="between" align="center">
@@ -257,7 +257,7 @@ function Providers({providers, now, spending, recorded = false, selection, selec
       const unlinked = provider.accounts.some(account => account.status.startsWith('unlinked-'));
       const count = provider.accounts.length;
       return <details key={provider.id} className="usage-provider" open={!selection || selection.provider.id === provider.id}>
-        <summary><Text>{provider.name} · {unlinked ? 'accounts and unlinked entries' : `${count} ${count === 1 ? 'account' : 'accounts'}`}</Text></summary>
+        <summary><Text>{provider.name}: {unlinked ? 'accounts and unlinked entries' : `${count} ${count === 1 ? 'account' : 'accounts'}`}</Text></summary>
         {provider.accounts.map((account, index) => <AccountRow key={index} account={account} selected={account === selected} now={now} spending={spending} recorded={recorded} />)}
         {provider.capacity && <Text type="supporting" className="usage-capacity">Pooled capacity: {provider.capacity}</Text>}
       </details>;
@@ -274,7 +274,7 @@ function SessionTotals({session, revision}: {session: string | null; revision: n
   const {cost, tokens} = value;
   const amount = cost.value === null ? 'Not reported' : `$${cost.value.toFixed(4)}${cost.partial ? ' (partial)' : ''}`;
   const count = tokens.value === null ? 'Not reported' : `${tokens.value.toLocaleString()}${tokens.partial ? ' (partial)' : ''}`;
-  return <Text>Session · {amount} · {count} tokens</Text>;
+  return <Text>Session: {amount}, {count} tokens</Text>;
 }
 
 const updatedTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
@@ -312,7 +312,7 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
     {report?.reportError && <Text role="alert" className="usage-error">{report.reportError}</Text>}
     {report && !failed && report.providers.length === 0 && <Text color="secondary">No subscriptions or usage reported.</Text>}
     {unmatched && <section aria-label="Selected recorded account" className="usage-recorded">
-      <Text>{selection.provider.name} · Last reported usage</Text>
+      <Text>{selection.provider.name}: Last reported usage</Text>
       {note('This account could not be identified in the current report.')}
       <AccountRow account={selection.account} now={now} recorded selected />
     </section>}

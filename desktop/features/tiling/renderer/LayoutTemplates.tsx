@@ -34,7 +34,7 @@ function Preview({node, flex = 1, review}: {node: ProfileLayoutTile; flex?: numb
   return <VStack align="center" justify="center" style={{flex, borderRadius: 'var(--radius-inner)',
     background: tile === 'chat' ? 'var(--color-accent-muted)' : 'var(--color-background-body)',
     border: tile === 'blank' ? 'thin dashed var(--color-border-emphasized)' : 'thin solid var(--color-border)'}}>
-    <Text type="supporting" weight="medium">{review && tile === 'files' ? 'Files · Diff' : tile === 'blank' ? 'Choose a tile' : isBuiltinTile(tile) && tileMetadata(tile).title}</Text>
+    <Text type="supporting" weight="medium">{review && tile === 'files' ? 'Files (Diff)' : tile === 'blank' ? 'Choose a tile' : isBuiltinTile(tile) && tileMetadata(tile).title}</Text>
   </VStack>;
 }
 

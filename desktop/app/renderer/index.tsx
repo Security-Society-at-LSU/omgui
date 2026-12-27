@@ -717,7 +717,7 @@ function WorkspaceContent() {
       return {
         id: ['page', page.name, tab].join('.'),
         label: page.config ? configTabLabel(page.config) : tab ?? page.name,
-        description: page.settings ? `Settings · ${settingsScope[page.settings]}`
+        description: page.settings ? `Settings: ${settingsScope[page.settings]}`
           : page.config ? 'Configs' : page.name === 'Configs' ? 'Harness and project configuration'
           : page.name === 'Settings' ? 'Application and connections' : 'Workspace',
         run: host => changePage({...page, host}),

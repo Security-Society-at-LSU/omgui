@@ -43,7 +43,7 @@ export function ExtensionSettings() {
       }, id);
       return <VStack key={id} as="section" gap={2}>
         <Switch label={title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
-          description={`${id} · ${version} · ${trust}`}
+          description={`${id}, ${version}, ${trust}`}
           isLoading={busy && field === id} isDisabled={!desktop || busy}
           onChange={value => change(value ? 'enable' : 'disable')} />
         <GrantPrompt state={state} busy={!desktop || busy} onGrant={() => change('approve')}

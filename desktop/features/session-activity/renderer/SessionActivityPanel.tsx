@@ -80,7 +80,7 @@ function recordName(entry: TimelineEntry) {
   const {row} = entry;
   if (row.kind === 'turn') return `Turn ${entry.turnNumber}`;
   if (row.kind === 'job') return `${row.label} #${row.id}`;
-  if (row.kind === 'decision' && entry.parent?.row.kind === 'call') return `${row.label} · ${entry.parent.row.label}`;
+  if (row.kind === 'decision' && entry.parent?.row.kind === 'call') return `${row.label}, ${entry.parent.row.label}`;
   return row.label || kinds[row.kind];
 }
 
@@ -167,12 +167,12 @@ const Overview = memo(function Overview({tree, readings}: {tree: ActivityTree; r
       {stepMs.value === undefined ? 'No timed steps' : `${formatMetric(stepMs, duration)} in steps`}
     </Stat>
     <Stat icon="tokens" label="Model tokens" value={metricValue(tokens)} partial={tokens.coverage === 'partial'}>
-      {`${metricValue(inputTokens)} in · ${metricValue(outputTokens)} out`}
+      {`${metricValue(inputTokens)} in, ${metricValue(outputTokens)} out`}
     </Stat>
     <VStack data-activity-context data-used={context?.used} data-window={context?.window}>
       <Stat icon="context" label={source ? `${kinds[source.kind]} #${source.id} context` : 'Context'}
         value={context && `${context.estimated ? '≈ ' : ''}${percent.format(context.used / context.window)}`}>
-        {context ? `${formatCount(context.used)} / ${formatCount(context.window)} tokens${context.estimated ? ' · estimated' : ''}`
+        {context ? `${formatCount(context.used)} / ${formatCount(context.window)} tokens${context.estimated ? ' (estimated)' : ''}`
           : tree.hasContext ? 'Incomplete reading' : notRecorded}
       </Stat>
     </VStack>
@@ -470,7 +470,7 @@ function RowDetails({entry, tree, turnMetrics, onSelectTurn, onClose, sessionId,
     isScrollable paddingInline={4} paddingBlock={3} gap={3}>
     <HStack vAlign="center" gap={2} wrap="wrap">
       <Heading level={3}>{recordName(entry)}</Heading>
-      <Text color="secondary">{kinds[row.kind]} #{row.id} · {stateLabel(row)}</Text>
+      <Text color="secondary">{kinds[row.kind]} #{row.id}: {stateLabel(row)}</Text>
       <HStack className="activity-tools" gap={1} vAlign="center" wrap="wrap">
         {row.kind === 'decision' && row.status === 'waiting' ? (
           <Button size="sm" label="Open pending decisions" icon={<Glyph name="decision" />} onClick={onOpenDecisions} />
@@ -481,7 +481,7 @@ function RowDetails({entry, tree, turnMetrics, onSelectTurn, onClose, sessionId,
       </HStack>
     </HStack>
     <Readings values={{
-      Turn: turn && `${turn.turnNumber} · #${turn.row.id}`,
+      Turn: turn && `${turn.turnNumber} (#${turn.row.id})`,
       Parent: parent && parent !== turn ? `#${parent.row.id} ${parent.row.label}` : undefined,
       Started: timestamp(row.started),
       Ended: timestamp(row.ended),

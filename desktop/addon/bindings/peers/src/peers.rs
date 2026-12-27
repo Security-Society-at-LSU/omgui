@@ -262,7 +262,7 @@ fn endpoint_line(endpoint: &Endpoint) -> Value {
         Endpoint::Stopped => line("not started", "faint"),
         Endpoint::Starting => line("starting", "danger"),
         Endpoint::Listening { udp, tcp } => {
-            line(format!("UDP {} · TCP {tcp}", udp.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")), "ok")
+            line(format!("UDP {}, TCP {tcp}", udp.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")), "ok")
         }
         Endpoint::Failed(error) => line(format!("failed: {error}"), "danger"),
     }
@@ -283,7 +283,7 @@ fn builtin_state(state: Option<&BuiltinTailscaleState>, applying: bool) -> Value
         Some(State::NeedsLogin { .. }) => ("needs_login", "Sign in required".into(), "warn"),
         Some(State::Running { ip4, ip6, dns_name, .. }) => {
             let status = ["Connected"].into_iter().chain(ip4.as_deref().or(ip6.as_deref())).chain(dns_name.as_deref());
-            ("running", status.collect::<Vec<_>>().join(" · "), "ok")
+            ("running", status.collect::<Vec<_>>().join(", "), "ok")
         }
         Some(State::Error { error }) => ("error", format!("Error: {error}"), "danger"),
         None | Some(State::Stopped) if applying => ("stopped", "Applying…".into(), "warn"),
@@ -342,7 +342,7 @@ fn summarize_grant(grant: &GrantInfo, resources: &[(Resource, String)], remote: 
         }
         end
     };
-    format!("{name}, {permission} · {end}")
+    format!("{name}, {permission}, {end}")
 }
 
 fn resource_key(resource: &Resource) -> String {

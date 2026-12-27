@@ -14,7 +14,7 @@ function snapshot(): Record<string, unknown> {
     now: 1_700_000_000_000,
     node: {
       running: true, startError: null, notice: null, key, name: 'this node', appVersion: '1.2.3',
-      keySource: 'OS keychain', endpoint: {text: 'UDP 1 · TCP 2', tone: 'ok'}, lan: {text: 'on', tone: 'ok'}, listening: true,
+      keySource: 'OS keychain', endpoint: {text: 'UDP 1, TCP 2', tone: 'ok'}, lan: {text: 'on', tone: 'ok'}, listening: true,
     },
     tailscale: {
       mode: 'off', hostname: '', sshRouting: false, applying: false, notice: null, systemDetected: false, ready: false,
@@ -28,7 +28,7 @@ function snapshot(): Record<string, unknown> {
     nearby: [{key: 'c'.repeat(64), name: 'nearby', source: 'Tailscale', seenMs: 1_699_999_500_000, lastSeen: 'now', appVersion: '1.2.0', relation: 'current'}],
     remoteSessions: [{peer: other, peerName: 'peer', id: 'session-1', title: 'A session', harness: 'omp', access: 'view, drive', canDrive: true, canFork: true, online: true}],
     sharedFolders: [{peer: other, peerName: 'peer', path: '/srv/share', canWrite: true, online: true}],
-    grants: [{id: 'g1', peer: other, peerName: 'peer', direction: 'given', summary: 'Share, drive · no end date', reshare: false, ended: false}],
+    grants: [{id: 'g1', peer: other, peerName: 'peer', direction: 'given', summary: 'Share, drive, no end date', reshare: false, ended: false}],
     resources: [{key: '{"Prompt":{"session":"session-1","turn":1}}', label: 'A session prompt', permissions: ['suggest', 'drive', 'fork'], initial: 'fork', prompt: true, ssh: false}],
     screen: {kind: 'panel'},
   };

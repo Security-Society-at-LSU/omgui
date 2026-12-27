@@ -14,7 +14,7 @@ export function MobileHost({project}: {project?: string}) {
   return <HStack gap={1} vAlign="center" className="mobile-host">
     <i className="local-dot" data-connected={connected} aria-hidden />
     <Text type="supporting" maxLines={1}>
-      {project && `${project} · `}{host}{!connected ? ' · Reconnecting…' : !project && ' · Connected'}
+      {project && `${project}: `}{host}{!connected ? ', Reconnecting…' : !project && ', Connected'}
     </Text>
   </HStack>;
 }

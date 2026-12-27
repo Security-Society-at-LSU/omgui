@@ -51,7 +51,7 @@ impl BrowserApp {
         let theme = if dark { "dark" } else { "light" };
         let payload = json!({"html": format!("{POLICY}{}", app.html), "input": app.input, "output": app.output, "tool": app.tool, "serverTools": app.server_tools, "theme": theme});
         self.send("mount", &payload).await?;
-        *self.tab.label.lock().map_err(|_| omgui_util_api::error::err(Errc::Closed, "MCP app view closed"))? = format!("{} · {}", app.server, app.tool);
+        *self.tab.label.lock().map_err(|_| omgui_util_api::error::err(Errc::Closed, "MCP app view closed"))? = format!("{}: {}", app.server, app.tool);
         Ok(())
     }
 

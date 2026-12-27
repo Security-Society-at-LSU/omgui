@@ -248,7 +248,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                         <Text type="code" color="secondary">{button.id}</Text>
                         {button.keys && <Text type="code" color="secondary">{button.keys}</Text>}
                       </HStack>}
-                      description={`${eligibility.summary}${bars.length ? ` · ${bars.join(', ')}` : ''}`}
+                      description={`${eligibility.summary}${bars.length ? `; ${bars.join(', ')}` : ''}`}
                       endContent={<HStack gap={1} vAlign="center">
                         <Button label="Run" size="sm" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
                         {ghostButton('Edit', () => startEditing(button))}
