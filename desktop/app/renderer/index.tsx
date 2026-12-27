@@ -819,8 +819,9 @@ function WorkspaceContent() {
     ...sessionContext,
     title: active ? sessionTitle(active) : id ? 'Session' : 'New session',
     renderTitle: active && !remote ? (cwd?: string, branch?: string) =>
-      <SessionTitleMenu key={active.id} row={active} cwd={cwd} branch={branch} pinned={pins?.has(active.id)}
-        onPin={pinSession} onChanged={sessionChanged} onOpen={openFromTitle} /> : undefined,
+      <SessionTitleMenu key={active.id} id={active.id} title={active.title} project={active.project}
+        cwd={cwd} branch={branch} pinned={pins?.has(active.id)} onPin={pinSession} onChanged={sessionChanged}
+        onOpen={openFromTitle} /> : undefined,
     activityChatJump,
     openChildSession: select,
     focusRequest,
