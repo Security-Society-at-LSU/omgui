@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -282,6 +283,116 @@ func TestLargeFrame(t *testing.T) {
 	}
 	if got != big {
 		t.Fatalf("echo big: got %d bytes, want %d", len(got), len(big))
+	}
+}
+
+func TestFragmentedAndCoalescedFrames(t *testing.T) {
+	server, client := net.Pipe()
+	p := NewPeer(server)
+	runEchoHandlers(p)
+	go p.Run(context.Background())
+	t.Cleanup(func() {
+		p.Close()
+		client.Close()
+	})
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	replies := make(chan frame, 8)
+	go func() {
+		defer close(replies)
+		for {
+			f, err := readFrame(client)
+			if err != nil {
+				return
+			}
+			replies <- f
+		}
+	}()
+
+	payload := func(id, size int) string {
+		return strings.Repeat(string(rune('a'+id)), size)
+	}
+	request := func(id, size int) []byte {
+		params, err := json.Marshal(payload(id, size))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire bytes.Buffer
+		if err := writeFrame(&wire, &frame{ID: uint64(id), Method: "echo", Params: params}); err != nil {
+			t.Fatal(err)
+		}
+		return wire.Bytes()
+	}
+	send := func(chunk []byte) {
+		t.Helper()
+		if _, err := client.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(sizes map[int]int) {
+		t.Helper()
+		for range len(sizes) {
+			f, ok := <-replies
+			if !ok {
+				t.Fatal("connection ended before every reply arrived")
+			}
+			size, known := sizes[int(f.ID)]
+			var got string
+			if err := json.Unmarshal(f.Result, &got); err != nil || !known || got != payload(int(f.ID), size) {
+				t.Fatalf("reply %d: %d bytes, known %v, error %v", f.ID, len(got), known, err)
+			}
+			delete(sizes, int(f.ID))
+		}
+	}
+
+	for _, b := range request(1, 8) {
+		send([]byte{b})
+	}
+	expect(map[int]int{1: 8})
+
+	split := request(4, 8)
+	send(slices.Concat(request(2, 8), request(3, 8), split[:2]))
+	expect(map[int]int{2: 8, 3: 8})
+
+	send(slices.Concat(split[2:], request(5, 4000), request(6, 70<<10), request(7, 8)))
+	expect(map[int]int{4: 8, 5: 4000, 6: 70 << 10, 7: 8})
+}
+
+type closeAfterRead struct {
+	net.Conn
+	close func()
+}
+
+func (c closeAfterRead) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.close()
+	return n, err
+}
+
+func TestBufferedRequestsDropAfterClose(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	var p *Peer
+	p = NewPeer(closeAfterRead{server, func() { p.Close() }})
+	called := make(chan struct{}, 2)
+	p.Handle("stop", func(context.Context, json.RawMessage) (any, error) {
+		called <- struct{}{}
+		return nil, nil
+	})
+	var wire bytes.Buffer
+	for id := range uint64(2) {
+		if err := writeFrame(&wire, &frame{ID: id + 1, Method: "stop"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go client.Write(wire.Bytes())
+	p.Run(context.Background())
+	select {
+	case <-called:
+		t.Fatal("a buffered request ran after the peer closed")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

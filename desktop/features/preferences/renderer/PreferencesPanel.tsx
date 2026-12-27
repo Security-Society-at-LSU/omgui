@@ -449,25 +449,20 @@ function ComposerGlowControls({glow, busy, save, feedback}: {
   </VStack>;
 }
 
-function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
-  const {ThemeAppearance} = useSlots();
-  const {value, error, reload, busy, feedback, save} = useSettingsEditor();
+function ChatLineLengthForm({savedLength, busy, save, feedback}: {
+  savedLength: number | null; busy: boolean; save: SaveSetting; feedback: SaveFeedback;
+}) {
   const [lengthDraft, setLengthDraft] = useState<string>();
   const [leaving, setLeaving] = useState<(() => void) | null>(null);
-  const textSizeRef = useRef<HTMLSelectElement>(null);
   const lengthRef = useRef<HTMLInputElement>(null);
-  const motionFeedback = useFieldFeedback(feedback, 'reduceMotion', 'reduce motion');
-  const textSizeHelpId = useId();
-  const textSizeFeedback = useFieldFeedback(feedback, 'chatTextSize', 'text size');
   const lengthHelpId = useId();
   const lengthPendingId = useId();
   const lengthFeedback = useFieldFeedback(feedback, 'chatLineLength', 'chat line length');
 
-  const savedLength = value?.chatLineLength ?? null;
   const length = lengthDraft ?? savedLength?.toString() ?? '';
   const lengthValue = length === '' ? null : Number(length);
   const validLength = lengthValue === null || /^\d+$/.test(length) && lengthValue >= CHAT_LINE_LENGTH_MIN && lengthValue <= CHAT_LINE_LENGTH_MAX;
-  const lengthPending = value !== undefined && lengthDraft !== undefined && (!validLength || lengthValue !== savedLength);
+  const lengthPending = lengthDraft !== undefined && (!validLength || lengthValue !== savedLength);
 
   useDraftGuard(lengthPending, proceed => setLeaving(current => current ?? proceed));
 
@@ -477,9 +472,6 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
     leaving();
   }, [leaving, lengthPending]);
 
-  if (!value) {
-    return <div className="preferences-panel appearance-settings"><LoadState error={error} reload={reload} /></div>;
-  }
   const lengthHint = `Enter a whole number from ${CHAT_LINE_LENGTH_MIN} to ${CHAT_LINE_LENGTH_MAX}, or leave it empty.`;
   const clearLengthDraft = () => setLengthDraft(undefined);
   const applyLength = (next: number | null) => void save({kind: 'chatLineLength', value: next}, {
@@ -492,6 +484,44 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
     requestAnimationFrame(() => lengthRef.current?.focus());
   };
 
+  return <>
+    <PreferenceForm label="Apply line length" save={applyPending} size="sm" status={lengthFeedback.content}
+      actions={<Button size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
+        onClick={() => applyLength(null)} />}>
+      <label>Chat line length<input ref={lengthRef} inputMode="numeric" value={length} placeholder="Theme default" readOnly={busy}
+        onChange={event => setLengthDraft(event.currentTarget.value)} aria-invalid={!validLength}
+        aria-describedby={`${lengthHelpId} ${lengthPendingId} ${lengthFeedback.descriptionId}`} /></label>
+      <Text as="p" id={lengthHelpId} type="supporting">{CHAT_LINE_LENGTH_MIN}–{CHAT_LINE_LENGTH_MAX} characters</Text>
+      <p id={lengthPendingId} className={`preferences-field-status ${validLength ? 'preferences-pending' : 'preferences-error'}`}
+        role="status">{lengthPending ? (validLength
+          ? 'Unapplied change. Select Apply line length to save it.'
+          : `Not applied. ${lengthHint}`) : null}</p>
+    </PreferenceForm>
+    {leaving && lengthPending && <ActionDialog title="Apply chat line length?" purpose="form" width="min(90vw, 28rem)"
+      onCancel={continueEditing} cancel={{label: 'Continue editing'}}
+      extraAction={<Button label="Discard" isDisabled={busy} onClick={clearLengthDraft} />}
+      confirm={{label: 'Apply', variant: 'primary', isLoading: busy, isDisabled: !applyPending, onClick: applyPending}}>
+      <Text as="p">{validLength
+        ? `Chat line length has an unapplied change: ${lengthValue ?? 'theme default'}.`
+        : `Chat line length “${length}” isn’t valid. ${lengthHint}`}</Text>
+      <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
+      {lengthFeedback.error &&
+        <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
+    </ActionDialog>}
+  </>;
+}
+
+function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
+  const {ThemeAppearance} = useSlots();
+  const {value, error, reload, busy, feedback, save} = useSettingsEditor();
+  const textSizeRef = useRef<HTMLSelectElement>(null);
+  const motionFeedback = useFieldFeedback(feedback, 'reduceMotion', 'reduce motion');
+  const textSizeHelpId = useId();
+  const textSizeFeedback = useFieldFeedback(feedback, 'chatTextSize', 'text size');
+
+  if (!value) {
+    return <div className="preferences-panel appearance-settings"><LoadState error={error} reload={reload} /></div>;
+  }
   return <div className="preferences-panel appearance-settings">
     <div className="preferences-content">
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
@@ -527,32 +557,9 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
             }} /></Actions>
           {textSizeFeedback.content}
         </div>
-        <PreferenceForm label="Apply line length" save={applyPending} size="sm" status={lengthFeedback.content}
-          actions={<Button size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
-            onClick={() => applyLength(null)} />}>
-          <label>Chat line length<input ref={lengthRef} inputMode="numeric" value={length} placeholder="Theme default" readOnly={busy}
-            onChange={event => setLengthDraft(event.currentTarget.value)} aria-invalid={!validLength}
-            aria-describedby={`${lengthHelpId} ${lengthPendingId} ${lengthFeedback.descriptionId}`} /></label>
-          <Text as="p" id={lengthHelpId} type="supporting">{CHAT_LINE_LENGTH_MIN}–{CHAT_LINE_LENGTH_MAX} characters</Text>
-          <p id={lengthPendingId} className={`preferences-field-status ${validLength ? 'preferences-pending' : 'preferences-error'}`}
-            role="status">{lengthPending ? (validLength
-              ? 'Unapplied change. Select Apply line length to save it.'
-              : `Not applied. ${lengthHint}`) : null}</p>
-        </PreferenceForm>
+        <ChatLineLengthForm savedLength={value.chatLineLength} busy={busy} save={save} feedback={feedback} />
       </div>
-
     </div>
-    {leaving && lengthPending && <ActionDialog title="Apply chat line length?" purpose="form" width="min(90vw, 28rem)"
-      onCancel={continueEditing} cancel={{label: 'Continue editing'}}
-      extraAction={<Button label="Discard" isDisabled={busy} onClick={clearLengthDraft} />}
-      confirm={{label: 'Apply', variant: 'primary', isLoading: busy, isDisabled: !applyPending, onClick: applyPending}}>
-      <Text as="p">{validLength
-        ? `Chat line length has an unapplied change: ${lengthValue ?? 'theme default'}.`
-        : `Chat line length “${length}” isn’t valid. ${lengthHint}`}</Text>
-      <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
-      {lengthFeedback.error &&
-        <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
-    </ActionDialog>}
   </div>;
 }
 
