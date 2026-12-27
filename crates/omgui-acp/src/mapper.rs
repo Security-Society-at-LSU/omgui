@@ -1,7 +1,7 @@
 use super::HARNESS;
 use super::host::Host;
 use crate::agent::{Agent, Decision, PolicyRequest};
-use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_todos, update_attr};
+use omgui_codec::ledger::{DELEGATION_POLICY, TurnLedger, assistant_attrs, insert_result, record_policy_denial, sync_todos, update_attr};
 use omgui_harness_runtime::delegation::mode_access;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt};
@@ -481,6 +481,10 @@ impl AcpMapper {
         Ok(Some(node))
     }
 
+    pub(super) fn client_action_denied(&self, w: &DomWriter, rpc_id: &Json, method: &str) -> Result<()> {
+        record_policy_denial(w, self.ledger.active().unwrap_or(self.root()), None, omgui_rpc::rpc::id_key(rpc_id), method)
+    }
+
     pub fn permission(&mut self, w: &DomWriter, rpc_id: Json, params: &Json) -> Result<Vec<Json>> {
         let mut request = match PermissionRequest::deserialize(params) {
             Ok(request) => request,
@@ -530,7 +534,7 @@ impl AcpMapper {
         if let Some((value, rule, reason, option)) = auto {
             let action = if value == answer::DENY { "Auto-denied" } else { "Auto-approved" };
             attrs.push((attr::ANSWER, Value::List(vec![value.into()])));
-            attrs.push((attr::BY, self.agent.as_ref().map_or("delegation-policy", |agent| agent.profile().policy_name).into()));
+            attrs.push((attr::BY, self.agent.as_ref().map_or(DELEGATION_POLICY, |agent| agent.profile().policy_name).into()));
             attrs.push((attr::REASON, format!("{action}: {reason} (rule: {rule})").into()));
             attrs.push((attr::ENDED, w.now().into()));
             attrs.extend(option.map(|option| (X_OPTION, option.option_id.as_str().into())));

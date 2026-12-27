@@ -2,13 +2,26 @@ use omgui_journal::editor_files::JournalPrompt;
 use omgui_journal::todo::is_harness_root_todo;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, NodeId, Role, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionKind, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, NodeId, Role, TurnStatus, Value, answer, attr};
 use omgui_util_api::error::Result;
 
+pub const DELEGATION_POLICY: &str = "delegation-policy";
+
 pub fn approval_options(session: bool) -> Value {
-    use omgui_core_api::answer;
     let options = [Some(answer::ALLOW_ONCE), session.then_some(answer::ALLOW_SESSION), Some(answer::DENY)];
     Value::List(options.into_iter().flatten().map(Value::from).collect())
+}
+
+pub fn record_policy_denial(w: &DomWriter, parent: NodeId, call: Option<NodeId>, request: String, title: &str) -> Result<()> {
+    let now = w.now();
+    let attrs = [
+        (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, DecisionStatus::Answered.into()),
+        (attr::ANSWER, Value::List(vec![answer::DENY.into()])), (attr::BY, DELEGATION_POLICY.into()),
+        (attr::REQUEST_ID, request.into()), (attr::TITLE, title.into()),
+        (attr::CREATED, now.into()), (attr::ENDED, now.into()),
+    ];
+    let attrs = attrs.into_iter().chain(call.map(|call| (attr::CALL, call.into()))).collect::<Vec<_>>();
+    w.insert(call.unwrap_or(parent), E::Decision, attrs, "").map(drop)
 }
 
 #[derive(Debug)]

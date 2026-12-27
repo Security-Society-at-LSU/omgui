@@ -6,7 +6,7 @@ use crate::apps::{self, Candidate};
 use crate::activity::{Activity, Deadline};
 use crate::{HARNESS, USAGE, call_title, task_output, workflow::{self, Workflow}};
 use super::permission::{self, LaunchPermission};
-use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_attr};
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, record_policy_denial, sync_attr};
 use omgui_harness_runtime::insert_root;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -1892,6 +1892,14 @@ impl Mapper {
         }
     }
 
+    pub(super) fn tool_denied(&self, request_id: &str, request: &Value) -> Result<()> {
+        let tool = request["tool_name"].as_str().unwrap_or_default();
+        if matches!(tool, "EnterPlanMode" | "ExitPlanMode") { return Ok(()); }
+        let call = request["tool_use_id"].as_str().and_then(|id| self.calls.get(id)).map(|call| call.node);
+        let title = request["title"].as_str().map_or_else(|| format!("Allow {tool}?").into(), Cow::Borrowed);
+        record_policy_denial(&self.w(), self.turn().unwrap_or(self.ledger.session), call, request_id.to_owned(), &title)
+    }
+
     fn on_can_use_tool(&mut self, request_id: &str, mut request: Value, foreground: bool) -> Result<Option<Output>> {
         let reply = |body| Ok(Some(Output::Write(control_response(request_id, Ok(body)))));
         if self.turn().is_some_and(|turn| self.stop_pending(turn)) {
@@ -1903,6 +1911,7 @@ impl Mapper {
         if tool == "Bash" && self.effective_approval_mode().as_deref() == Some("bypassPermissions")
             && let Some(reason) = removal_safety_reason(&request)
         {
+            if self.delegated_mode.is_some() { self.tool_denied(request_id, &request)?; }
             return reply(json!({"behavior": "deny", "message": format!("The desktop declined this request in Bypass permissions mode. Claude reported: {reason}")}));
         }
         let call = request["tool_use_id"].as_str().and_then(|id| self.calls.get(id)).map(|c| c.node);

@@ -869,6 +869,9 @@ impl Inbound for Shared {
                 || (grant != AccessLevel::Full && apps::is_direct_tool_use(request)))
         {
             if let Some(id) = id {
+                if let Err(error) = self.mapper.locked().tool_denied(id, request) {
+                    tracing::warn!(%error, "couldn't record a denied Claude tool request");
+                }
                 let deny = json!({"behavior": "deny", "message": "This tool is not allowed by the delegated permission policy."});
                 let _ = self.write(&control_response(id, Ok(deny)));
             }

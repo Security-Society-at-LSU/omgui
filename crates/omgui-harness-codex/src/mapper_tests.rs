@@ -97,6 +97,27 @@ fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
 }
 
 #[test]
+fn a_policy_denial_links_its_command_and_never_opens_a_turn() {
+    let sink = MemorySink::new();
+    let (w, mut mapper) = Mapper::fixture(DomWriter::new(&sink), "session");
+    let command = "item/commandExecution/requestApproval";
+    mapper.request_denied(&json!("early"), command, &json!({"turnId":"other"}), &w).unwrap();
+    assert!(sink.with_dom(|dom| dom.turns().next().is_none()));
+    mapper.notify(&w, "turn/started", json!({"turn":{"id":"turn"}}));
+    mapper.notify(&w, "item/started", json!({"turnId":"turn","item":{"id":"run","type":"commandExecution","command":"touch x"}}));
+    mapper.request_denied(&json!("run"), command, &json!({"turnId":"turn","itemId":"run"}), &w).unwrap();
+    mapper.request_denied(&json!("tool"), "item/tool/call", &json!({"turnId":"turn","tool":"surface_click"}), &w).unwrap();
+    let dom = sink.dom();
+    let denied: Vec<_> = dom.iter().filter(|node| node.kind == E::Decision).map(|node| {
+        assert_eq!((node.str_attr(attr::KIND), node.str_attr(attr::STATUS)), (Some("approval"), Some("answered")));
+        assert!(node.attr(attr::ANSWER).unwrap().str_items().eq([answer::DENY]));
+        (dom.get(node.parent).unwrap().kind, node.str_attr(attr::TITLE).unwrap(), node.attr(attr::CALL).is_some())
+    }).collect();
+    assert_eq!(denied, [(E::Session, "Run command", false), (E::Call, "Run command", true), (E::Turn, "surface_click", false)]);
+    assert_eq!(mapper.ledger.state(), SessionState::Running);
+}
+
+#[test]
 fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
     for (delta, final_text, expected) in [
         ("cat", Some("dog"), "dog"), ("é", Some("ø"), "ø"), ("old", Some("longer"), "longer"),

@@ -162,6 +162,88 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     app.shutdown().await.unwrap();
 }
 
+fn decide(writer: &SessionWriter, parent: NodeId, kind: DecisionKind, status: DecisionStatus, answers: &[&str], by: &str, title: &str) {
+    let answers = Value::List(answers.iter().copied().map(Value::from).collect());
+    let attrs = [(attr::KIND, Value::from(kind)), (attr::STATUS, status.into()), (attr::ANSWER, answers), (attr::BY, by.into()), (attr::TITLE, title.into())];
+    writer.commit(Draft::insert(parent, ElementKind::Decision, attrs, "")).unwrap();
+}
+
+fn deny(writer: &SessionWriter, parent: NodeId, by: &str, title: &str) {
+    decide(writer, parent, DecisionKind::Approval, DecisionStatus::Answered, &[answer::DENY], by, title);
+}
+
+#[tokio::test]
+async fn a_silent_child_reports_every_denied_action_in_the_live_and_stored_result() {
+    use DecisionKind::{Approval, Plan, Question};
+    use DecisionStatus::{Answered, Cancelled};
+    let (_dir, app, _) = scripted(&["parent", "child"]).await;
+    let writer = app.library().live("child").unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    deny(&writer, root, "antigravity-policy", "Startup write");
+    let turn = RunningTurn::new(&app, "child");
+    let call = turn.call("write_file", &json!({}));
+    deny(&writer, call, "user", " File denied.txt ");
+    deny(&writer, turn.id, omgui_session::decision::TIMEOUT_BY, "");
+    decide(&writer, turn.id, Approval, Answered, &[answer::ALLOW_ONCE, answer::DENY], "user", "Allowed");
+    decide(&writer, turn.id, Approval, Cancelled, &[], "", "Never answered");
+    decide(&writer, turn.id, Question, Answered, &[answer::DENY], "user", "A question");
+    decide(&writer, turn.id, Plan, Answered, &[answer::REJECT], "user", "A plan");
+    writer.commit(Draft::set(turn.id, attr::STATUS, "done")).unwrap();
+    let next = RunningTurn::new(&app, "child");
+    deny(&writer, next.id, "user", "A later turn");
+
+    let args = serde_json::from_value(json!({"task":"write", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        let job = job(runtime, &parent, "child", &args, false);
+        let live = runtime.state.interop.live["child"].status.subscribe();
+        finish_turn(runtime, "child", Some(turn.id));
+        let expected = json!({"id":"child", "status":"done", "text":"", "truncated":false, "read":{"id":"child"}, "denied":[
+            {"title":"Startup write"}, {"tool":"write_file", "title":"File denied.txt"}, {},
+        ]});
+        assert_eq!(*live.borrow(), expected);
+        assert_eq!(parent.with_dom(|dom| stored_result("child", dom.get(job).unwrap())), expected);
+        assert_eq!(task_status(runtime, "parent", "child", ReadOnly).unwrap(), expected);
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_or_cancelling_a_child_keeps_its_denied_actions() {
+    let (_dir, app, _) = scripted(&["parent", "child", "clean"]).await;
+    let turn = RunningTurn::new(&app, "child");
+    deny(&turn.writer, turn.id, "user", "Run ls");
+    let clean = RunningTurn::new(&app, "clean").writer;
+    let args = serde_json::from_value(json!({"task":"write", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        for id in ["child", "clean"] { job(runtime, &parent, id, &args, false); }
+        let denied = json!([{"title":"Run ls"}]);
+        assert_eq!(child_denied(runtime, "child", Some(&turn.writer)), Some(denied.clone()));
+        closing(runtime, "child", Some(&turn.writer));
+        closing(runtime, "clean", Some(&clean));
+        parent.with_dom(|dom| {
+            let stored = |id| stored_result(id, task_job(dom, id).unwrap());
+            assert_eq!((&stored("child")["status"], &stored("child")["denied"]), (&json!("cancelled"), &denied));
+            assert_eq!(stored("clean"), json!({"id":"clean", "status":"cancelled", "text":"", "truncated":false, "read":{"id":"clean"}}));
+            assert!(task_job(dom, "clean").unwrap().attr(attr::DENIED).is_none());
+        });
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_actions_are_bounded_on_character_boundaries() {
+    let (_dir, app, _) = scripted(&["child"]).await;
+    let turn = RunningTurn::new(&app, "child");
+    for _ in 0..MAX_DENIED + 5 { deny(&turn.writer, turn.id, "user", &"é".repeat(MAX_DENIED_CHARS + 1)); }
+    let denied = turn.writer.with_dom(|dom| denied_actions(dom, NodeId(0), None)).unwrap();
+    let denied = denied.as_array().unwrap();
+    assert_eq!(denied.len(), MAX_DENIED);
+    assert!(denied.iter().all(|action| action["title"].as_str().unwrap().chars().count() == MAX_DENIED_CHARS));
+    app.shutdown().await.unwrap();
+}
+
 async fn delegate_with_wrapper(server: &str) -> Outcome {
     let (_dir, app) = crate::Application::test_local("local");
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());

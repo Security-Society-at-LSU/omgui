@@ -195,6 +195,9 @@ impl Inbound for Shared {
                 approval.thread_id.clone()
             };
             if let Some(result) = policy.refused_request(method, &params, expected_thread.as_deref()) {
+                if let Err(error) = self.mapped(|m, w| m.request_denied(&id, method, &params, w)) {
+                    tracing::warn!(%error, "codex: couldn't record a denied delegated request");
+                }
                 if let Err(error) = self.reply(Reply::Result { id, result }) {
                     tracing::warn!(%error, "codex: couldn't deny a delegated request");
                 }

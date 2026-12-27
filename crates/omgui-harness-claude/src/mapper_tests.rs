@@ -621,6 +621,20 @@ fn approval_without_linked_call_preserves_input_and_session_scope() {
 }
 
 #[test]
+fn a_policy_denial_is_recorded_without_waiting_or_reporting_plan_mode() {
+    let (sink, mut mapper) = Mapper::for_test(&SessionConfig::default());
+    let turn = mapper.open_turn(&owner_prompt("Write a file"), "turn").unwrap();
+    mapper.tool_denied("plan", &json!({"tool_name": "ExitPlanMode"})).unwrap();
+    mapper.tool_denied("write", &json!({"tool_name": "Write", "tool_use_id": "unseen-call"})).unwrap();
+    let dom = sink.dom();
+    let [denied] = dom.iter().filter(|node| node.kind == E::Decision).collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!((denied.parent, denied.str_attr(attr::REQUEST_ID), denied.str_attr(attr::TITLE)), (turn, Some("write"), Some("Allow Write?")));
+    assert_eq!((denied.str_attr(attr::KIND), denied.str_attr(attr::STATUS)), (Some("approval"), Some("answered")));
+    assert!(denied.attr(attr::ANSWER).unwrap().str_items().eq([answer::DENY]));
+    assert_eq!(mapper.state(), SessionState::Running);
+}
+
+#[test]
 fn allow_session_rewrites_suggestion_destinations_to_session() {
     let (sink, mut mapper) = Mapper::fixture("allow-session");
     mapper.handle(json!({"type": "control_request", "request_id": "req-1", "request": {

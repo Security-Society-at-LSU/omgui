@@ -1838,7 +1838,10 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     let (sink, session) = WatchSink::start(&adapter, config).await;
     assert_eq!(session.set_mode(SessionMode::Normal).await.unwrap_err().code, Errc::PermissionDenied);
     send_and_wait(&*session, "self-escalation probe").await;
-    assert!(sink.inner.with_dom(|dom| nodes(dom, ElementKind::Decision).next().is_none()));
+    sink.inner.with_dom(|dom| {
+        let denied: Vec<_> = nodes(dom, ElementKind::Decision).map(|node| (node.str_attr(attr::REQUEST_ID), node.str_attr(attr::STATUS))).collect();
+        assert_eq!(denied, [(Some("bash-permission"), Some("answered"))]);
+    });
     let frames = files.stdin();
     assert!(requests(&frames, "set_permission_mode").next().is_none());
     assert!(frames.iter().any(|frame| frame["response"]["request_id"] == "native-raise" && frame["response"]["subtype"] == "error"));

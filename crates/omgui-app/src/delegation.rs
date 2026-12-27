@@ -31,10 +31,10 @@ use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_tools::supports_session_subagent;
 pub use omgui_tools::interop_tool;
 use omgui_core_api::schema::native_attr;
-use omgui_core_api::{CallStatus, Dom, Draft, ElementKind, JobKind, JobStatus, MessageKind, Node, PatchSink, Role, Value, attr};
+use omgui_core_api::{CallStatus, DecisionKind, DecisionStatus, Dom, Draft, ElementKind, JobKind, JobStatus, MessageKind, Node, PatchSink, Role, Value, answer, attr};
 use omgui_core_api::NodeId;
 use omgui_mcp::HttpHost;
-use omgui_session_view::session_activity::{job_detached, job_kind, job_status};
+use omgui_session_view::session_activity::{job_detached, job_kind, job_status, linked_call};
 use omgui_settings::app::InteropSettings;
 use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_util_api::{LockExt, time::now_ms};
@@ -177,6 +177,7 @@ pub struct Child {
     opening_send: bool,
     pub follow_up: bool,
     previous_turn: Option<NodeId>,
+    since: NodeId,
     announced: HashSet<NodeId>,
     pub question: Option<child_decisions::Question>,
     extension: Option<(String, Option<omgui_ext_api::BoardJoin>)>,
@@ -427,8 +428,8 @@ impl Interop {
             self.request("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.",
                 |args: Subagent| Operation::Subagent(args.for_harness(String::new()))),
             self.request("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
-            self.request("task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", |args: TaskId| Operation::Status(args.id)).read_only(),
-            self.tool("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", task_wait).read_only(),
+            self.request("task_status", "Read a delegated task’s status and acknowledge its result when it finishes. `denied` in a result lists actions the child was refused, so check it even when the status is done.", |args: TaskId| Operation::Status(args.id)).read_only(),
+            self.tool("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. `denied` in a result lists actions the child was refused, so check it even when the status is done. The default timeout is 10 minutes and the cap is 25 minutes.", task_wait).read_only(),
             self.request("task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
             self.request("task_answer", "Answer a waiting question from a task you delegated with answer_by: parent. Use the decision ID from the notice or task_status, with a string answer or an array of selected options.", Operation::Answer),
             self.request("sessions_list", "List the sessions you delegated, including indirect descendants.", |_: NoArgs| Operation::Session(Session::List)).read_only(),
@@ -978,7 +979,7 @@ fn record_job(app: &mut Runtime, parent: ParentJournal, id: &str, args: &Delegat
     let status = watch::channel(wait.map_or_else(|| working(id), |reason| queued(id, reason))).0;
     let delivery = Arc::new(Mutex::new(if parent.graph() { Delivery::Acknowledged } else if matches!(args.mode, Mode::Async) { Delivery::Wake } else { Delivery::Waiting }));
     app.state.interop.live.insert(id.to_owned(), Child { parent, job, status, delivery, queued_delegate: wait.is_some(),
-        answer_by: args.answer_by, opening_send: true, follow_up: false, previous_turn: None, announced: HashSet::new(), question: None, extension: None });
+        answer_by: args.answer_by, opening_send: true, follow_up: false, previous_turn: None, since: NodeId(0), announced: HashSet::new(), question: None, extension: None });
     Ok(job)
 }
 
@@ -1072,11 +1073,13 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     };
     check_capacity(app, child.parent.id(), id, &config.interop, runner_child_live(child))?;
     if session.live_harness().is_none() { return Ok(()) }
-    let previous = session.with_journal(|dom| dom.turns().rfind(|turn| !turn.is_open_turn()).map(|turn| turn.id));
+    let (previous, since) = session.with_journal(|dom|
+        (dom.turns().rfind(|turn| !turn.is_open_turn()).map(|turn| turn.id), dom.next_id()));
     let Some((key, mut child)) = app.state.interop.idle.remove_entry(id) else { return Ok(()) };
     child.opening_send = true;
     child.follow_up = true;
     child.previous_turn = previous;
+    child.since = since;
     child.status = watch::channel(working(id)).0;
     child.delivery = Arc::new(Mutex::new(Delivery::Acknowledged));
     app.state.interop.live.insert(key, child);
@@ -1182,7 +1185,8 @@ fn known_job<'a>(dom: &'a Dom, known: Option<NodeId>, id: &str) -> Option<&'a No
 
 pub fn stored_result(id: &str, job: &Node) -> Json {
     if job_detached(job) { return json!({"id":id, "status":"detached"}); }
-    result(id, completed_status(job).unwrap_or(JobStatus::Cancelled), &job.text, job.bool_attr(attr::TRUNCATED).unwrap_or_default())
+    let denied = job.str_attr(attr::DENIED).and_then(|denied| serde_json::from_str(denied).ok());
+    result(id, completed_status(job).unwrap_or(JobStatus::Cancelled), &job.text, job.bool_attr(attr::TRUNCATED).unwrap_or_default(), denied)
 }
 
 fn completed_status(node: &Node) -> Option<JobStatus> {
@@ -1199,9 +1203,42 @@ fn task_state(status: JobStatus) -> &'static str {
     }
 }
 
-pub fn result(id: &str, status: JobStatus, text: &str, truncated: bool) -> Json {
+pub fn result(id: &str, status: JobStatus, text: &str, truncated: bool, denied: Option<Json>) -> Json {
     let status = task_state(status);
-    json!({"id": id, "status": status, "text": text, "truncated": truncated, "read": {"id": id}})
+    let mut result = json!({"id": id, "status": status, "text": text, "truncated": truncated, "read": {"id": id}});
+    if let Some(denied) = denied { result["denied"] = denied; }
+    result
+}
+
+const MAX_DENIED: usize = 20;
+const MAX_DENIED_CHARS: usize = 256;
+
+fn denied_approval(node: &Node) -> bool {
+    node.kind == ElementKind::Decision && node.str_attr(attr::KIND) == Some(DecisionKind::Approval.into())
+        && node.str_attr(attr::STATUS) == Some(DecisionStatus::Answered.as_str())
+        && node.attr(attr::ANSWER).and_then(|answer| answer.str_items().next()) == Some(answer::DENY)
+}
+
+fn denied_actions(dom: &Dom, since: NodeId, end: Option<NodeId>) -> Option<Json> {
+    let label = |node: &Node, name| {
+        let text = node.str_attr(name)?.trim();
+        (!text.is_empty()).then(|| text.chars().take(MAX_DENIED_CHARS).collect::<String>())
+    };
+    let denied: Vec<_> = dom.iter()
+        .filter(|node| node.id >= since && end.is_none_or(|end| node.id < end) && denied_approval(node))
+        .take(MAX_DENIED).map(|node| {
+            let call = linked_call(dom, node).or_else(|| dom.ancestors(node.id).find(|node| node.kind == ElementKind::Call));
+            let mut action = json!({});
+            if let Some(tool) = call.and_then(|call| label(call, attr::TOOL)) { action["tool"] = tool.into(); }
+            if let Some(title) = label(node, attr::TITLE).or_else(|| label(call?, attr::TITLE)) { action["title"] = title.into(); }
+            action
+        }).collect();
+    (!denied.is_empty()).then_some(Json::Array(denied))
+}
+
+fn child_denied(app: &Runtime, id: &str, writer: Option<&SessionWriter>) -> Option<Json> {
+    let since = app.state.interop.live.get(id)?.since;
+    writer?.with_dom(|dom| denied_actions(dom, since, None))
 }
 
 pub(crate) fn ancestors(app: &Runtime, parent: &str) -> Result<Vec<String>, &'static str> {
@@ -1354,7 +1391,12 @@ impl Drop for Worktree {
 
 pub const MAX_RESULT_CHARS: usize = 16_384;
 
-pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: String) {
+pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, text: String) {
+    let denied = child_denied(app, id, app.writer(id).as_deref());
+    finish_with(app, id, status, text, denied);
+}
+
+fn finish_with(app: &mut Runtime, id: &str, status: JobStatus, mut text: String, denied: Option<Json>) {
     let Some((key, mut child)) = app.state.interop.live.remove_entry(id) else { return };
     app.state.admission.remove_child(id);
     launch_review::cancel(app, child.parent.id(), id, None);
@@ -1367,10 +1409,11 @@ pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: S
     if !child.follow_up && !text.is_empty() { let _ = child.parent.commit(Draft::append(child.job, text)); }
     child.clear_waiting(app, id);
     if !child.follow_up {
+        if let Some(denied) = &denied { let _ = child.parent.commit(Draft::set(child.job, attr::DENIED, denied.to_string())); }
         let _ = child.parent.commit(Draft::set(child.job, attr::ENDED, now_ms()));
         let _ = child.parent.commit(Draft::set(child.job, attr::STATUS, status));
     }
-    child.status.send_replace(result(id, status, text, cut.is_some()));
+    child.status.send_replace(result(id, status, text, cut.is_some(), denied));
     app.state.interop.session_tools.notify();
     let wake = queue_result(app, child.parent.id(), id, child.job, &child.delivery).then(|| child.parent.id().to_owned());
     if app.writer(id).is_some() { app.state.interop.idle.insert(key, child); }
@@ -1534,9 +1577,10 @@ fn finish_turn(app: &mut Runtime, id: &str, ended: Option<NodeId>) {
                 && message.str_attr(attr::KIND).is_none_or(|kind| kind == MessageKind::Text.as_str()))
             .enumerate().flat_map(|(index, message)| (index > 0).then_some('\n').into_iter().chain(message.text.chars()))
             .take(MAX_RESULT_CHARS + 1).collect::<String>();
-        Some((status, text))
+        let next = dom.turns().find(|next| next.id > turn.id).map(|next| next.id);
+        Some((status, text, denied_actions(dom, child.since, next)))
     }));
-    if let Some((status, text)) = terminal { finish(app, id, status, text); }
+    if let Some((status, text, denied)) = terminal { finish_with(app, id, status, text, denied); }
 }
 
 pub(crate) fn detach(app: &mut Runtime, parent: &str, id: &str) {
@@ -1571,7 +1615,8 @@ pub(crate) fn closing(app: &mut Runtime, id: &str, writer: Option<&SessionWriter
     if let Some(question) = app.state.interop.live.get_mut(id).and_then(|child| child.question.take()) {
         child_decisions::cancel_question_in(writer, question);
     }
-    finish(app, id, JobStatus::Cancelled, String::new());
+    let denied = child_denied(app, id, writer);
+    finish_with(app, id, JobStatus::Cancelled, String::new(), denied);
     app.state.interop.idle.remove(id);
     for child in children {
         if let Some(child) = app.state.interop.live.get(&child) { *child.delivery.locked() = Delivery::Acknowledged; }
@@ -1640,7 +1685,7 @@ pub(crate) fn task_cancel(app: &mut Runtime, parent: &str, id: &str, caller_acce
     let status = if let Some(child) = app.state.interop.live.get(id) {
         child.parent.commit(Draft::set(child.job, attr::RESULT_ACKNOWLEDGED, true)).map_err(|_| "parent_journal_unavailable")?;
         *child.delivery.locked() = Delivery::Acknowledged;
-        result(id, JobStatus::Cancelled, "", false)
+        result(id, JobStatus::Cancelled, "", false, child_denied(app, id, app.writer(id).as_deref()))
     } else {
         task_status(app, parent, id, caller_access)?
     };

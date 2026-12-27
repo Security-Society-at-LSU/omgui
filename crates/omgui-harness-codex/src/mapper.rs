@@ -1,6 +1,6 @@
 use super::{HARNESS, array_at, canonical, str_at};
 use omgui_rpc::rpc::id_key;
-use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result, sync_todos};
+use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result, record_policy_denial, sync_todos};
 use omgui_harness_runtime::insert_root;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -658,6 +658,19 @@ impl Mapper {
             (None, None) => self.ledger.session,
         };
         Ok((parent, call))
+    }
+
+    pub(super) fn request_denied(&self, id: &Json, method: &str, params: &Json, w: &DomWriter) -> Result<()> {
+        let call = str_at(params, "itemId").or_else(|| str_at(params, "callId")).and_then(|id| self.items.get(id))
+            .filter(|item| item.open == Some(E::Call)).map(|item| item.node);
+        let title = match method {
+            "item/commandExecution/requestApproval" => "Run command",
+            "item/fileChange/requestApproval" => "Apply patch",
+            "item/permissions/requestApproval" => "Grant permissions",
+            "item/tool/call" => str_at(params, "tool").unwrap_or(method),
+            _ => str_at(params, "serverName").unwrap_or(method),
+        };
+        record_policy_denial(w, self.ledger.active().unwrap_or(self.ledger.session), call, id_key(id), title)
     }
 
     fn approval(&mut self, id: Json, params: &Json, (title, mut body): (String, String), pending: Pending, w: &DomWriter) -> Result<Option<Reply>> {

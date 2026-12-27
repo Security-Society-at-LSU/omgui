@@ -883,6 +883,7 @@ struct Run<'a> {
     seen: Seen,
     nested: Nested,
     cancel: Cancel,
+    denial_reported: bool,
 }
 
 impl Run<'_> {
@@ -1046,7 +1047,12 @@ impl Run<'_> {
         if let Some(reason) = self.confined_tool_check(state).await {
             return reason;
         }
-        judge(self.case, self.ev, self.layout, state, &self.seen, &self.cancel)
+        let outcome = judge(self.case, self.ev, self.layout, state, &self.seen, &self.cancel);
+        if outcome == PASS && matches!(self.case.scenario, Scenario::Deny | Scenario::Timeout) {
+            let reported = self.denial_reported || self.app.snapshot("lead").is_ok_and(|lead| denial_delivered(&lead, &self.child));
+            if !reported { return fail("denial_not_reported"); }
+        }
+        outcome
     }
 
     async fn confined_tool_check(&mut self, state: Option<&str>) -> Option<Outcome> {
@@ -1089,6 +1095,7 @@ impl Run<'_> {
         loop {
             if let Some(current) = updates.map(watch::Receiver::borrow) && terminal(&current) {
                 let state = current["status"].as_str().and_then(state_of);
+                self.denial_reported = reports_denial(&current.to_string(), &self.child);
                 return Ok((state, current["text"].as_str().unwrap_or_default().to_owned()));
             }
             if Instant::now() >= deadline {
@@ -1201,7 +1208,7 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
         }
     };
     let expires = deadline(case);
-    let mut run = Run { case, exe, app: &app, ev, layout: &layout, child, seen: Seen::default(), nested: Nested::default(), cancel: Cancel::default() };
+    let mut run = Run { case, exe, app: &app, ev, layout: &layout, child, seen: Seen::default(), nested: Nested::default(), cancel: Cancel::default(), denial_reported: false };
     let outcome = match run.wait(updates.as_ref(), expires).await {
         Ok((state, body)) => run.finish(state, &body).await,
         Err(failure) => if case.scenario == Scenario::Cancel { failure } else { disk_failure(case, run.ev, &layout).unwrap_or(failure) },
@@ -1249,6 +1256,15 @@ fn task_wait_done(dom: &Dom, child: &str) -> bool {
     })
 }
 
+fn reports_denial(payload: &str, child: &str) -> bool {
+    let payload: String = payload.chars().filter(|c| *c != '\\' && !c.is_whitespace()).collect();
+    payload.contains(&format!("\"id\":\"{child}\"")) && payload.contains("\"denied\":[{")
+}
+
+fn denial_delivered(lead: &Dom, child: &str) -> bool {
+    lead.iter().any(|node| (node.kind == ElementKind::Result || node.is_user_message()) && reports_denial(&node.text, child))
+}
+
 fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
     let expected = if state == "error" { "failed" } else { state };
     if !matches!(state, "done" | "error" | "cancelled") { return false; }
@@ -1260,7 +1276,7 @@ fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str
     let delivered = dom.iter().filter(|node| node.kind == ElementKind::Call).any(|call| {
         let name = call_name(dom, call);
         let delegate = is_delegate_name(&name);
-        if !delegate && !matches!(name.rsplit(['/', '_']).next(), Some("task_status" | "task_wait")) { return false; }
+        if !delegate && !name.ends_with("task_status") && !name.ends_with("task_wait") { return false; }
         let Some(payload) = call_payload(dom, call) else { return false };
         let relevant = if delegate {
             payload["harness"].as_str() == Some("omp")
@@ -1617,6 +1633,18 @@ mod tests {
         assert_eq!(answering_model(app.path()).as_deref(), Some("gemini-helium-low"));
         fs::write(folder.join("one.db-wal"), record("gemini-helium-high")).unwrap();
         assert_eq!(answering_model(app.path()).as_deref(), Some("unrecognized"), "a turn answered by a second model is not the chosen model");
+    }
+
+    #[test]
+    fn a_denial_must_name_the_child_and_a_denied_action() {
+        let result = json!({"id": "child", "status": "done", "text": "", "denied": [{"tool": "write_file", "title": "File denied.txt"}]});
+        assert!(reports_denial(&result.to_string(), "child"));
+        assert!(reports_denial(&serde_json::to_string_pretty(&result).unwrap(), "child"));
+        assert!(reports_denial(&json!([{"type": "text", "text": result.to_string()}]).to_string(), "child"), "a harness may wrap the tool result");
+        assert!(!reports_denial(&result.to_string(), "other"));
+        for denied in [json!([]), Json::Null] {
+            assert!(!reports_denial(&json!({"id": "child", "status": "done", "text": "", "denied": denied}).to_string(), "child"));
+        }
     }
 
     #[test]
