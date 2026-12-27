@@ -19,7 +19,7 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
     return innerWidth === 1280 && innerHeight === 800 && visible(chat) && chat.getAttribute('aria-selected') === 'true' &&
       {chat: paneFor('chat').dataset.pane, panes: paneIds()};
   });
-  await expectPage(contents, 'tile actions clear of the native Linux window controls', () => {
+  await expectPage(contents, 'tile actions clear of the native window controls', () => {
     const overlay = navigator.windowControlsOverlay;
     if (!overlay?.visible) return false;
     const safe = overlay.getTitlebarAreaRect();

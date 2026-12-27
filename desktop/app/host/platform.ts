@@ -4,7 +4,6 @@ export const bridgeExecutable = process.platform === 'win32' ? 'omgui-bridge.exe
 export const usesFilesHelper = process.platform === 'darwin';
 export const adoptsLoginShellPath = process.platform === 'darwin';
 export const quitOnLastWindowClosed = process.platform !== 'darwin';
-export const titleBarOptions = process.platform === 'linux' ? {titleBarStyle: 'hidden', titleBarOverlay: true} as const : {};
 
 export function windowIconPath(directory: string) {
   return process.platform === 'win32' ? join(directory, 'assets', 'omp.ico') : undefined;
