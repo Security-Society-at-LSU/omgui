@@ -1,6 +1,6 @@
 import type {ComposerProps} from './api';
 import {useSlots} from './slots';
-import {memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
+import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
 import {Button, ChatComposer, HStack, Icon, Text, VStack, VisuallyHidden, useMediaQuery} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
@@ -402,6 +402,16 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
     updateDraft(id, files.draft);
   }
 
+  const actions = {attachFiles, startMention, addFolder, startCommand};
+  const committed = useRef(actions);
+  useLayoutEffect(() => { committed.current = actions; });
+  const menu = useMemo(() => ({
+    insert: (files: File[]) => committed.current.attachFiles(files),
+    mention: () => committed.current.startMention(),
+    folder: () => committed.current.addFolder(),
+    slash: () => { if (draftSession.current === id) committed.current.startCommand(); },
+  }), [id]);
+
   const toolbar = (
     <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
       <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
@@ -504,10 +514,10 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
         }
         footerActions={(
           <>
-            <AttachFiles key={id} isNonlocal={isNonlocal} insert={attachFiles}
-              mention={canMention ? startMention : undefined} folder={options.chooseFolder ? addFolder : undefined}
-              slash={availableCommands?.length ? startCommand : undefined}
-              controls={applicableControls} />
+            <AttachFiles key={id} isNonlocal={isNonlocal} insert={menu.insert}
+              mention={canMention ? menu.mention : undefined} folder={options.chooseFolder ? menu.folder : undefined}
+              slash={availableCommands?.length ? menu.slash : undefined}
+              controls={applicableControls} pluginMenu={options.pluginMenu} openRules={options.openRules} />
             {newChat && toolbar}
             {options.composerControls}
             <VisuallyHidden id={shortcuts}>{touchEditor ? 'Enter' : 'Shift+Enter'} for a new line. While working, {busyHelp}</VisuallyHidden>

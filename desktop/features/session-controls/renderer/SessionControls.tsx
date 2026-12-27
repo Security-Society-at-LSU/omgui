@@ -413,19 +413,32 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
       onChange={value => { if (value) void chooseMode(value); }} />
   );
 
-  function modelControls() {
-    if (!state || !plan) return null;
-    const savedEffort = !isDraft && state.effortSupported && !state.bound && state.effort !== 'off' ? state.effort : null;
-    const effortOptions = (savedEffort ? [savedEffort] : efforts).map(value => ({value, label: effortLabel(value)}));
-    if (efforts.length && !effort) effortOptions.unshift({value: emptyChoice, label: 'Default'});
-    const effortControl = {
-      options: effortOptions,
+  const effortControl = useMemo(() => {
+    const savedEffort = !isDraft && state?.effortSupported && !state.bound && state.effort !== 'off' ? state.effort : null;
+    const options = (savedEffort ? [savedEffort] : efforts).map(value => ({value, label: effortLabel(value)}));
+    if (efforts.length && !effort) options.unshift({value: emptyChoice, label: 'Default'});
+    return {
+      options,
       value: savedEffort ?? effort ?? emptyChoice,
       disabledMessage: savedEffort ? 'Resume the session to change effort' : undefined,
       isDisabled: disabled || Boolean(savedEffort),
       onChange: (value: string) => void change('effort', value),
     };
-    const resetModel = session && hasReset ? () => void applySelection(session, {kind: 'resetModel'}) : undefined;
+  }, [isDraft, state, efforts, effort, disabled, change]);
+  const presets = useMemo(() => mobile || !state || !plan ? [] : state.roles.flatMap(name => {
+    const preset = rolePreset(state, name);
+    if (!preset) return [];
+    const active = preset.model === effectiveModel && (role === name || (!role && name === 'default' && !model));
+    return [{name, label: plan.displayLabels.get(preset.model) ?? preset.model, active}];
+  }), [mobile, state, plan, effectiveModel, role, model]);
+  const resetModel = useMemo(() => session && hasReset ? () => void applySelection(session, {kind: 'resetModel'}) : undefined,
+    [session, hasReset, applySelection]);
+  const onModel = useCallback((value: string) => value === resetChoice ? resetModel?.() : void change('model', value), [resetModel, change]);
+  const onRole = useCallback((name: string) => void change('role', name), [change]);
+
+  function modelControls() {
+    if (!state || !plan) return null;
+    const {options: effortOptions} = effortControl;
     const showModel = Boolean(plan.hasModels || state.modelUnavailable || hasReset);
     if (waitingForModel || plan.manualModel || (!showModel && !mobile)) {
       return <>
@@ -441,20 +454,14 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     }
     if (!showModel && !effortOptions.length) return null;
     const Picker = mobile ? MobileModelSheet : DesktopModelMenu;
-    const presets = mobile ? [] : state.roles.flatMap(name => {
-      const preset = rolePreset(state, name);
-      if (!preset) return [];
-      const active = preset.model === effectiveModel && (role === name || (!role && name === 'default' && !model));
-      return [{name, label: plan.displayLabels.get(preset.model) ?? preset.model, active}];
-    });
     const modelValue = model ?? emptyChoice;
     const inheritedLabel = isDraft && role ? plan.manualLabel : plan.inheritedModel ?? (needsModel ? 'Choose model' : undefined);
     return <Picker key="model-picker" isDefaultOpen={openingModel} provider={plan.providerLabel} presets={presets}
-      onRole={(name: string) => void change('role', name)} hasModel={Boolean(effectiveModel)}
+      onRole={onRole} hasModel={Boolean(effectiveModel)}
       modelLabel={showModel ? modelValue === emptyChoice && inheritedLabel ? inheritedLabel : plan.displayLabels.get(modelValue) ?? modelValue : null}
       models={showModel ? plan.options : []}
-      hasSearch={showModel && plan.hasSearch} model={modelValue} feedback={actionMessage}
-      onModel={value => value === resetChoice ? resetModel?.() : void change('model', value)}
+      hasSearch={showModel && plan.hasSearch} model={modelValue} feedback={mobile ? actionMessage : undefined}
+      onModel={onModel}
       effort={effortControl}
       isDisabled={disabled || (showModel && !plan.hasModels && !hasReset)} />;
   }
