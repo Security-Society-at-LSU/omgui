@@ -205,7 +205,7 @@ impl Child {
     }
 }
 
-pub struct PendingResult { id: String, job: NodeId, delivery: Arc<Mutex<Delivery>> }
+pub struct PendingResult { id: String, job: NodeId, delivery: Arc<Mutex<Delivery>>, followed_up: bool }
 
 pub(crate) struct Starting {
     id: String,
@@ -1082,6 +1082,9 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     child.since = since;
     child.status = watch::channel(working(id)).0;
     child.delivery = Arc::new(Mutex::new(Delivery::Acknowledged));
+    for result in app.state.interop.pending.get_mut(child.parent.id()).into_iter().flatten().filter(|result| result.id == id) {
+        result.followed_up = true;
+    }
     app.state.interop.live.insert(key, child);
     Ok(())
 }
@@ -1420,6 +1423,8 @@ fn finish_with(app: &mut Runtime, id: &str, status: JobStatus, mut text: String,
     if let Some(parent) = wake { release_results(app, &parent); }
 }
 
+const FOLLOWED_UP: &str = " This is the result of the original task. The child has been sent a follow-up since, so this may not be its latest answer.";
+
 fn wake_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) {
     {
         let mut state = delivery.locked();
@@ -1438,11 +1443,12 @@ fn queue_result(app: &mut Runtime, parent: &str, id: &str, job: NodeId, delivery
     {
         return false;
     }
+    let followed_up = app.state.interop.child(id).is_some_and(|child| child.follow_up);
     let pending = match app.state.interop.pending.get_mut(parent) {
         Some(pending) => pending,
         None => app.state.interop.pending.entry(parent.to_owned()).or_default(),
     };
-    pending.push_back(PendingResult { id: id.to_owned(), job, delivery: delivery.clone() });
+    pending.push_back(PendingResult { id: id.to_owned(), job, delivery: delivery.clone(), followed_up });
     true
 }
 
@@ -1456,7 +1462,7 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
     let (key, mut pending) = app.state.interop.pending.remove_entry(parent).unwrap();
     for _ in 0..pending.len() {
         let Some(result) = pending.pop_front() else { break };
-        let PendingResult { id, job, delivery } = &result;
+        let PendingResult { id, job, delivery, followed_up } = &result;
         let mut state = delivery.locked();
         if *state != Delivery::Wake { continue; }
         let interop = &app.state.interop;
@@ -1484,7 +1490,8 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
         };
         *state = Delivery::Acknowledged;
         drop(state);
-        let text = format!("Delegated task result from the app. The `text` field contains the child's output.\n\n{value}");
+        let note = if *followed_up { FOLLOWED_UP } else { "" };
+        let text = format!("Delegated task result from the app. The `text` field contains the child's output.{note}\n\n{value}");
         let prompt = session_tools::prompt(text);
         app.send(parent, prompt, sessions::Dispatch::Notice(sender));
         break;

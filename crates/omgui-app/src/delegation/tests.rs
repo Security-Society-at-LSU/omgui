@@ -152,7 +152,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     }).await.unwrap();
     let prompts = harness.seen().prompts;
     assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains("\"id\":\"first\""));
+    assert!(prompts[0].contains("\"id\":\"first\"") && !prompts[0].contains(FOLLOWED_UP));
     writer.with_dom(|dom| {
         for id in ["first", "middle", "last", "late"] {
             assert_eq!(task_job(dom, id).unwrap().bool_attr(attr::RESULT_ACKNOWLEDGED), Some(true));
@@ -296,7 +296,8 @@ async fn reading_or_cancelling_a_follow_up_keeps_an_unread_first_result() {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     while harness.seen().prompts.is_empty() { tokio::task::yield_now().await; }
                 }).await.unwrap_or_else(|_| panic!("{tool} lost the first result"));
-                assert!(harness.seen().prompts[0].contains("first answer"), "{tool}");
+                let prompt = &harness.seen().prompts[0];
+                assert!(prompt.contains("first answer") && prompt.contains(FOLLOWED_UP), "{tool}: {prompt}");
             }
             app.shutdown().await.unwrap();
         }
