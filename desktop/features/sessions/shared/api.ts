@@ -34,6 +34,6 @@ export interface SessionLaunchApi {
   startSession(harness: string, choices?: SessionLaunchChoices, project?: string): Promise<SessionStartResult>;
 }
 
-export function sessionTitle(row: SessionRow) {
+export function sessionTitle(row: Pick<SessionRow, 'title'>) {
   return row.title.trim() || 'Untitled session';
 }

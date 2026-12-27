@@ -270,11 +270,8 @@ const GUEST_FIELDS = [
 
 export function SandboxPanel({detached = false}: {detached?: boolean}) {
   const snapshot = useSandbox(detached);
-  const [edit, setEdit] = useState<Pick<SandboxSnapshot, 'settings' | 'revision'>>();
-  const proposal = edit ?? snapshot.value;
-  const [host, setHost] = useState('');
-  const [pathError, setPathError] = useState<string>();
-  const {busy, notice, error, setNotice, report, run} = useToolChange();
+  const controls = useToolChange();
+  const {busy, setNotice, report, run} = controls;
   const [selected, setSelected] = useState<number>();
   const {busy: applying, run: apply} = useFormSubmission(report);
 
@@ -299,8 +296,59 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
     });
   }
 
-  if (!proposal) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
-  const {settings, revision} = proposal;
+  if (!snapshot.value) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
+  return <Card title="Sandbox" actions={
+    <ToolButton variant="secondary" label="Check again" isDisabled={busy} onClick={() => void run(async () => {
+      await fetchSandbox('recheck');
+      setNotice('Sandbox status checked.');
+    })} />
+  }>
+    <Alert>{snapshot.error}</Alert>
+    <ul className="sandbox-providers" aria-label="Sandbox providers">{snapshot.value.statuses.map(status => <VStack as="li" key={status.kind} gap={1}>
+      <HStack justify="between" align="center" wrap="wrap" gap={1}>
+        <strong>{status.label}</strong>
+        <Text type="supporting" color="inherit" className={toneClass(availabilityTone(status.availability))}>{availabilityLabel(status.availability)}</Text>
+      </HStack>
+      <Supporting>{status.detail}</Supporting>
+    </VStack>)}</ul>
+    <Note>Provider checks do not boot guests or mount a checkout. Only local, top-level OMP sessions with Full access can use sandbox_task.</Note>
+    <Note>
+      Change isolation is a separate Git checkout, not OS containment.
+      {snapshot.value.isolationBackend === 'ovnfs'
+        ? ' It tries ovnfs and stops without editing your original files if the mount fails. '
+        : ' Install ovnfs on Linux or macOS to prefer a copy-on-write checkout. '}
+      Direct workspace writes require isolation: false.
+    </Note>
+    <Inline className="tools-field-label">Runs</Inline>
+    {snapshot.value.runs.length
+      ? <ul className="tools-list">{snapshot.value.runs.map(run => <li key={run.run}>
+          <button type="button" className="tools-plugin-row" aria-pressed={selected === run.run}
+            onClick={() => setSelected(run.run)}>
+            <strong>{run.label}</strong>
+            <Inline className="tools-tone-muted">{sandboxRunSummary(run)}</Inline>
+            <Inline>{run.task}</Inline>
+            <Inline className="tools-tone-muted">{run.isolated ? 'isolated checkout of' : 'direct writes in'} {run.workspace}</Inline>
+          </button>
+        </li>)}</ul>
+      : <Note>{sandboxEmptyText(snapshot.value.statuses)}</Note>}
+    {selected !== undefined && <Grid className="tools-audit" gap={1}>
+      {detail.value
+        ? <RunDetailCard detail={detail.value} applying={applying} onApply={applySelected} />
+        : detail.error ? <Alert>{detail.error}</Alert> : <Note>Loading the run…</Note>}
+    </Grid>}
+    <SandboxSettingsForm snapshot={snapshot.value} controls={controls} />
+  </Card>;
+}
+
+function SandboxSettingsForm({snapshot, controls}: {
+  snapshot: SandboxSnapshot;
+  controls: SaveFeedback & {busy: boolean; setNotice: (notice: string) => void; run: (action: () => Promise<void>) => void};
+}) {
+  const [edit, setEdit] = useState<Pick<SandboxSnapshot, 'settings' | 'revision'>>();
+  const [host, setHost] = useState('');
+  const [pathError, setPathError] = useState<string>();
+  const {busy, notice, error, setNotice, run} = controls;
+  const {settings, revision} = edit ?? snapshot;
   const field = bindFields(settings, update => setEdit(current => ({
     revision, settings: update(current?.settings ?? settings),
   })), busy);
@@ -312,67 +360,27 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
       setEdit(undefined);
     }
   });
-  return <Card title="Sandbox" actions={
-    <ToolButton variant="secondary" label="Check again" isDisabled={busy} onClick={() => void run(async () => {
-      await fetchSandbox('recheck');
-      setNotice('Sandbox status checked.');
-    })} />
-  }>
-    <Alert>{snapshot.error}</Alert>
-    <ul className="sandbox-providers" aria-label="Sandbox providers">{snapshot.value?.statuses.map(status => <VStack as="li" key={status.kind} gap={1}>
-      <HStack justify="between" align="center" wrap="wrap" gap={1}>
-        <strong>{status.label}</strong>
-        <Text type="supporting" color="inherit" className={toneClass(availabilityTone(status.availability))}>{availabilityLabel(status.availability)}</Text>
-      </HStack>
-      <Supporting>{status.detail}</Supporting>
-    </VStack>)}</ul>
-    <Note>Provider checks do not boot guests or mount a checkout. Only local, top-level OMP sessions with Full access can use sandbox_task.</Note>
-    <Note>
-      Change isolation is a separate Git checkout, not OS containment.
-      {snapshot.value?.isolationBackend === 'ovnfs'
-        ? ' It tries ovnfs and stops without editing your original files if the mount fails. '
-        : ' Install ovnfs on Linux or macOS to prefer a copy-on-write checkout. '}
-      Direct workspace writes require isolation: false.
-    </Note>
-    <Inline className="tools-field-label">Runs</Inline>
-    {snapshot.value?.runs.length
-      ? <ul className="tools-list">{snapshot.value.runs.map(run => <li key={run.run}>
-          <button type="button" className="tools-plugin-row" aria-pressed={selected === run.run}
-            onClick={() => setSelected(run.run)}>
-            <strong>{run.label}</strong>
-            <Inline className="tools-tone-muted">{sandboxRunSummary(run)}</Inline>
-            <Inline>{run.task}</Inline>
-            <Inline className="tools-tone-muted">{run.isolated ? 'isolated checkout of' : 'direct writes in'} {run.workspace}</Inline>
-          </button>
-        </li>)}</ul>
-      : <Note>{sandboxEmptyText(snapshot.value?.statuses ?? null)}</Note>}
-    {selected !== undefined && <Grid className="tools-audit" gap={1}>
-      {detail.value
-        ? <RunDetailCard detail={detail.value} applying={applying} onApply={applySelected} />
-        : detail.error ? <Alert>{detail.error}</Alert> : <Note>Loading the run…</Note>}
-    </Grid>}
-    <ToolForm onSubmit={save}>
-      <Heading level={4}>Provider settings</Heading>
-      <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
-      <FormField {...field('dockerImage')} label="Docker image" placeholder={snapshot.value?.defaultImage ?? 'image'} />
-      <Switch {...field('dockerNetwork')} label="Give the container network access" />
-      <Note>Docker needs a local Linux engine (Linux containers in Docker Desktop), a compatible image already on that engine, and a Linux sandbox stub.</Note>
-      <Inline className="tools-field-label">Virtual machines</Inline>
-      <Note>Use trusted guest files and absolute paths. The Linux guest must run the sandbox stub on its first serial port. Firecracker requires KVM; desktop virtual machines run without network access.</Note>
-      {GUEST_FIELDS.map(([key, label]) => <TextInput key={key} htmlName={key} label={label} width="100%"
-        autoComplete="off" {...field(key)} />)}
-      <Inline className="tools-field-label">Saved SSH hosts</Inline>
-      <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
-      <Chips {...field('sshHosts')} input={host} setInput={setHost} onError={setPathError} />
-      <Alert>{pathError}</Alert>
-      <ActionPair label="Save sandbox settings" cancelLabel="Discard changes" size="sm" busy={busy}
-        onCancel={() => void run(async () => {
-          setEdit(undefined);
-          await fetchSandbox('reload');
-        })} />
-      <Feedback notice={notice} error={error} />
-    </ToolForm>
-  </Card>;
+  return <ToolForm onSubmit={save}>
+    <Heading level={4}>Provider settings</Heading>
+    <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
+    <FormField {...field('dockerImage')} label="Docker image" placeholder={snapshot.defaultImage} />
+    <Switch {...field('dockerNetwork')} label="Give the container network access" />
+    <Note>Docker needs a local Linux engine (Linux containers in Docker Desktop), a compatible image already on that engine, and a Linux sandbox stub.</Note>
+    <Inline className="tools-field-label">Virtual machines</Inline>
+    <Note>Use trusted guest files and absolute paths. The Linux guest must run the sandbox stub on its first serial port. Firecracker requires KVM; desktop virtual machines run without network access.</Note>
+    {GUEST_FIELDS.map(([key, label]) => <TextInput key={key} htmlName={key} label={label} width="100%"
+      autoComplete="off" {...field(key)} />)}
+    <Inline className="tools-field-label">Saved SSH hosts</Inline>
+    <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
+    <Chips {...field('sshHosts')} input={host} setInput={setHost} onError={setPathError} />
+    <Alert>{pathError}</Alert>
+    <ActionPair label="Save sandbox settings" cancelLabel="Discard changes" size="sm" busy={busy}
+      onCancel={() => void run(async () => {
+        setEdit(undefined);
+        await fetchSandbox('reload');
+      })} />
+    <Feedback notice={notice} error={error} />
+  </ToolForm>;
 }
 
 function BuiltinSection({groups, query, detached, ...controls}: ToolControls & {
@@ -557,14 +565,11 @@ function ServerCard({server, busy, onToggle, onAction}: ServerControls & {server
   </Card>;
 }
 
-function ServersSection({servers, serversError, project, query, ...controls}: ServerControls & {
-  servers: ServerRow[]; serversError: string | null; project: string; query: string;
-}) {
+function ServerSetup({project, serversError}: {project: string; serversError: string | null}) {
   type Panel = {kind: 'add' | 'import'};
   const [panel, setPanel] = useState<Panel>();
   const open = (kind: Panel['kind']) => setPanel(current => current?.kind === kind ? current : {kind});
   const close = () => setPanel(current => current === panel ? undefined : current);
-  const shown = shownServers(servers, query);
   return <>
     <Toolbar>
       <ToolButton variant="secondary" label="Add server" onClick={() => open('add')} />
@@ -573,6 +578,15 @@ function ServersSection({servers, serversError, project, query, ...controls}: Se
     <Alert>{serversError}</Alert>
     {panel?.kind === 'add' && <AddServer onClose={close} />}
     {panel?.kind === 'import' && <ImportPanel project={project} onClose={close} />}
+  </>;
+}
+
+function ServersSection({servers, serversError, project, query, ...controls}: ServerControls & {
+  servers: ServerRow[]; serversError: string | null; project: string; query: string;
+}) {
+  const shown = shownServers(servers, query);
+  return <>
+    <ServerSetup project={project} serversError={serversError} />
     {shown.length === 0 && !serversError ? <Note>{query.trim() ? 'No server matches the filter' : 'No MCP servers'}</Note>
       : <CardGrid>{shown.map(({server}) => <ServerCard key={server.name} server={server} {...controls} />)}</CardGrid>}
   </>;
