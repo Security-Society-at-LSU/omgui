@@ -735,7 +735,7 @@ body,
 }
 
 @container composer-footer (width >= 19rem) {
-  .conversation-composer[data-inline] > :has(.composer-input):not(:has(.profile-button-bar)) {
+  .conversation-composer[data-inline] > :only-child {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;

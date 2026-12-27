@@ -380,7 +380,7 @@ type WorkbenchProps = {
   sessionsPicker?: RefObject<HTMLDialogElement | null>;
   runWorkspaceCommand: (command: WorkspaceShortcutId, host?: HTMLElement | null) => void;
   openTemplates: (host?: HTMLElement | null) => void;
-  workspaceActions?: readonly PickerAction[];
+  addWorkspaceActions: (actions: PickerAction[], host?: HTMLElement) => void;
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
   onLayoutRecovery?: (recovery: LayoutRecovery) => void;
 };
@@ -424,7 +424,7 @@ function createTileMount() {
 }
 
 export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
-  revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,
+  revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, addWorkspaceActions,
   openTemplates, commandsRef, onLayoutRecovery}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
@@ -1031,7 +1031,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
           if (scope === 'workspace' || id === 'panel.catalog' || !resetFrom) run();
         }});
       }
-      for (const action of workspaceActions ?? []) actions.push({...action, run: () => action.run(host)});
+      addWorkspaceActions(actions, host);
       if (!locked && !compact) {
         const inWorkspace = (run: () => void) => () => {
           window.focus();

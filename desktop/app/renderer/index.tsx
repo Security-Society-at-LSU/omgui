@@ -350,15 +350,6 @@ function WorkspaceContent() {
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
   const composerEditor = useRef<HTMLTextAreaElement>(null);
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
-  const composerActions = useMemo((): PickerAction[] => {
-    if (!controlAccess || controlAccess.disabled) return [];
-    return controlAccess.efforts.filter(level => level !== controlAccess.effort).map(level => ({
-      id: `composer.effort.${level}`,
-      label: `Effort: ${effortLabel(level)}`,
-      description: 'Change reasoning effort for this model',
-      run: () => { void controlAccess.select('effort', level); },
-    }));
-  }, [controlAccess]);
   const {tileCatalog, retryTiles, reloadTiles} = useTileCatalog();
   const [tileAuthor, setTileAuthor] = useState<{initial?: TileAuthorStart; host: HTMLElement | null}>();
   const [shortcuts, setShortcuts] = useState<{host: HTMLElement | null}>();
@@ -435,6 +426,11 @@ function WorkspaceContent() {
   }, [groups, searching, expanded, id, projectPins, selectedProject]);
 
   const showPicker = useCallback(() => setPicker(true), []);
+  const focusSidebarSearch = useCallback(() => {
+    if (!compact) revealSidebar();
+    else if (!tabletSidebar) showPicker();
+    focusSearch();
+  }, [compact, tabletSidebar, revealSidebar, showPicker, focusSearch]);
   const inbox = useMemo(() => mobileWeb ? historyRows.filter(row => row.waiting) : noRows, [mobileWeb, historyRows]);
 
   const {chatSurfaces, surfaces, overlay} = useSurfaceWorkspace(id, selection, workbench);
@@ -535,9 +531,7 @@ function WorkspaceContent() {
         }, host);
         return;
       case 'sidebar.search':
-        if (!compact) revealSidebar();
-        else if (!tabletSidebar) showPicker();
-        return void focusSearch();
+        return void focusSidebarSearch();
       case 'keymap.show':
         return void setShortcuts({host: host ?? activeHost()});
     }
@@ -552,7 +546,7 @@ function WorkspaceContent() {
     if (command === 'session.new') selectChat(null);
     else if (destination !== undefined) select(destination);
     return destination;
-  }, [activeHost, catalog, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, sections, select, selectChat, showPicker, tabletSidebar]);
+  }, [activeHost, catalog, changePage, createProject, focusEditor, focusSidebarSearch, id, sections, select, selectChat]);
 
   const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
@@ -677,7 +671,7 @@ function WorkspaceContent() {
         return control(session, 'interrupt');
       },
       focusComposer: focusEditor,
-      focusSidebarSearch: () => runWorkspaceCommand('sidebar.search'),
+      focusSidebarSearch,
       toggleSessionPin: async () => {
         const session = target.resolve();
         if (!session) return 'No active session to pin.';
@@ -708,34 +702,43 @@ function WorkspaceContent() {
     };
   }
 
-  const workspaceActions = useMemo((): PickerAction[] => {
+  function addWorkspaceActions(actions: PickerAction[], host?: HTMLElement) {
     const settingsScope: Record<SettingsTab, string> = {
       General: 'App', Harnesses: 'App', Extensions: 'App', 'Web app': 'Connections', Appearance: 'Profile', Accounts: 'Harness accounts', Interop: 'Across harnesses',
     };
-    const destination = (page: WorkspacePage): PickerAction => {
+    function destination(page: WorkspacePage) {
       const tab = page.settings ?? page.config;
-      return {
+      actions.push({
         id: ['page', page.name, tab].join('.'),
         label: page.config ? configTabLabel(page.config) : tab ?? page.name,
         description: page.settings ? `Settings: ${settingsScope[page.settings]}`
           : page.config ? 'Configs' : page.name === 'Configs' ? 'Harness and project configuration'
           : page.name === 'Settings' ? 'Application and connections' : 'Workspace',
-        run: host => changePage({...page, host}),
-      };
-    };
-    return [
-      ...(!id && draftLaunch.readiness.ready ? [{
-        id: 'session.start', label: 'Start session', description: 'Start without sending your draft',
-        run: () => { void draftLaunch.start(false); },
-      }] : []),
-      {id: 'projects.browse', label: 'Manage projects', run: openProjects},
-      destination({name: 'Settings'}), destination({name: 'Configs'}),
-      destination({name: 'Usage'}), destination({name: 'Updates'}),
-      ...settingsTabs.map(settings => destination({name: 'Settings', settings})),
-      ...configTabs.map(config => destination({name: 'Configs', config})),
-      ...composerActions,
-    ];
-  }, [changePage, composerActions, draftLaunch.readiness.ready, draftLaunch.start, id, openProjects]);
+        run: () => changePage({...page, host}),
+      });
+    }
+    if (!id && draftLaunch.readiness.ready) actions.push({
+      id: 'session.start', label: 'Start session', description: 'Start without sending your draft',
+      run: () => { void draftLaunch.start(false); },
+    });
+    actions.push({id: 'projects.browse', label: 'Manage projects', run: () => openProjects(host)});
+    destination({name: 'Settings'});
+    destination({name: 'Configs'});
+    destination({name: 'Usage'});
+    destination({name: 'Updates'});
+    for (const settings of settingsTabs) destination({name: 'Settings', settings});
+    for (const config of configTabs) destination({name: 'Configs', config});
+    if (!controlAccess || controlAccess.disabled) return;
+    for (const level of controlAccess.efforts) {
+      if (level === controlAccess.effort) continue;
+      actions.push({
+        id: `composer.effort.${level}`,
+        label: `Effort: ${effortLabel(level)}`,
+        description: 'Change reasoning effort for this model',
+        run: () => { void controlAccess.select('effort', level); },
+      });
+    }
+  }
 
   const historyProps = {history, hasDelegated, showDelegated, onShowDelegated: setShowDelegated, pins, onSessionChanged: sessionChanged};
   const projectProps = {projectPins, onPinProject: pinProject, onProjectChanged: projectChanged};
@@ -810,7 +813,7 @@ function WorkspaceContent() {
     commandSearch: <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
       icon={<InputIcon name="search" />}
       onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />,
-    composerControls: <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
+    composerControls: composerButtons.length > 0 && <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
   };
   const conversationOptions = {
     ...sessionContext,
@@ -900,8 +903,8 @@ function WorkspaceContent() {
       );
     },
     btw: useCallback(({shown}) => (
-      <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={() => runWorkspaceCommand('sidebar.search')} />
-    ), [id, runWorkspaceCommand]),
+      <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={focusSidebarSearch} />
+    ), [id, focusSidebarSearch]),
     profiles: useCallback(({host, instance}) => <WorkspaceManager
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
       profiles={<ProfilesPanel
@@ -930,7 +933,7 @@ function WorkspaceContent() {
         workspaceDialogOpen={otherDialogOpen} runWorkspaceCommand={runWorkspaceCommand}
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
         sessionsPicker={sessionsPicker}
-        workspaceActions={workspaceActions}
+        addWorkspaceActions={addWorkspaceActions}
         onLayoutRecovery={setLayoutRecovery}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
