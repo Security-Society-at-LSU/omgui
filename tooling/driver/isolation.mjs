@@ -88,6 +88,7 @@ export async function isolate() {
     for (const key of ['DISPLAY', 'XAUTHORITY', 'LANG', 'LC_ALL']) {
       if (process.env[key]) env[key] = process.env[key];
     }
+    if (process.env.OMGUI_FLAME) env.OMGUI_FLAME = resolve(process.env.OMGUI_FLAME);
     if (process.env.OMGUI_SCREENSHOT) env.OMGUI_SCREENSHOT = resolve(process.env.OMGUI_SCREENSHOT);
     await Promise.all(['bin', 'home', 'tmp', 'data', 'config', 'cache', 'runtime', 'electron', 'orchard', 'station']
       .map(name => mkdir(join(root, name), {mode: 0o700})));

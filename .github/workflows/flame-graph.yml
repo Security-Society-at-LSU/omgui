@@ -1,0 +1,91 @@
+name: Flame graph
+on:
+  push:
+    branches: [main]
+    paths: ['desktop/**', 'tooling/driver/**', '.github/workflows/flame-graph.yml']
+  pull_request:
+    paths: ['desktop/**', 'tooling/driver/**', '.github/workflows/flame-graph.yml']
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Linux runtime check to profile
+        default: desktop/features/chat/verify/streaming.runtime.mjs
+permissions:
+  contents: read
+concurrency:
+  group: flame-graph-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  profile:
+    name: Profile the renderer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      OMGUI_NO_SYSTEM_NOTIFICATIONS: '1'
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        timeout-minutes: 10
+      - uses: ./.github/actions/runtime
+        timeout-minutes: 10
+        id: node
+        with:
+          tool: nodeCI
+          cache: npm
+      - run: npm ci --ignore-scripts
+        timeout-minutes: 10
+      - name: Prepare Linux verification tools
+        timeout-minutes: 15
+        env:
+          SMOKE: 'true'
+        run: node --experimental-strip-types ../tooling/doctor/linux.ts
+      - run: npm run postinstall
+        timeout-minutes: 10
+      - name: Fingerprint the CI native addon
+        id: addon-key
+        working-directory: .
+        env:
+          ADDON_PROFILE: ci
+          NODE_VERSION: ${{ steps.node.outputs.node-version }}
+        run: python .github/ci/ci-rust.py addon --cache-key >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/restore-addon
+        timeout-minutes: 10
+        id: addon
+        with:
+          key: ${{ steps.addon-key.outputs.key }}
+          sources: '{}'
+      - uses: ./.github/actions/rust/cache
+        timeout-minutes: 8
+        if: steps.addon.outputs.cache-hit != 'true'
+        with:
+          cache-key: backend-ci
+          save-cache: 'false'
+          trusted: 'false'
+          sccache: ${{ vars.SCCACHE_DISABLE != 'true' }}
+      - if: steps.addon.outputs.cache-hit != 'true'
+        run: node addon/build.mjs --profile ci
+      - name: Build with readable function names
+        run: node build/build.mjs --readable
+      - name: Profile the scenario
+        timeout-minutes: 10
+        env:
+          OMGUI_SMOKE_NO_SANDBOX: '1'
+          OMGUI_FLAME: ${{ runner.temp }}/flame-graph
+          RUNTIME_FILES: ${{ inputs.scenario || 'desktop/features/chat/verify/streaming.runtime.mjs' }}
+        run: |
+          npx --no-install tsx --tsconfig ../tooling/tsconfig.json ../tooling/verification/shards.ts
+          cat "$OMGUI_FLAME/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flame-graph
+          path: ${{ runner.temp }}/flame-graph
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

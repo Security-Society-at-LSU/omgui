@@ -38,7 +38,7 @@ const browser = {
   jsx: 'automatic',
   assetNames: 'assets/[name]-[hash]',
   loader: {'.woff2': 'file', '.woff': 'file', '.ttf': 'file'},
-  minify: true,
+  minify: !process.argv.includes('--readable'),
 };
 
 const web = new URL('dist/web/', desktop);

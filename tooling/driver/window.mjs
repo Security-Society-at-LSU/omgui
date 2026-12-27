@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {basename, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {recordTrace, writeFlame} from './flame.mjs';
 import {require} from './isolation.mjs';
 import {reporter} from './metric.mjs';
 import {ready, screenshot} from './ui.mjs';
@@ -40,12 +41,17 @@ async function start() {
   });
   app.once('browser-window-created', (_event, window) => {
     async function exercise() {
+      const recording = process.env.OMGUI_FLAME && recordTrace(window.webContents);
       if (first.group) await ready(window);
       for (const [index, check] of checks.entries()) {
         if (first.group) writeFileSync(join(root, 'current-check'), String(index));
         await check.run({window, electron, root, complete, metric: reporter(root, files[index])});
       }
       if (first.group) writeFileSync(join(root, 'current-check'), '');
+      if (recording) {
+        const finish = await recording;
+        await writeFlame(process.env.OMGUI_FLAME, await finish(), files.map(file => basename(file)).join(', '));
+      }
       if (first.ownsQuit) return;
       if (process.env.OMGUI_SCREENSHOT && !window.isDestroyed()) await screenshot(window.webContents);
       complete();
