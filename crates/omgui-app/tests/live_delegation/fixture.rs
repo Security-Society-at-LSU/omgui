@@ -16,7 +16,7 @@ use omgui_harness_api::{Capabilities, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, NodeId, TurnStatus};
 use omgui_core_api::{answer, DecisionKind};
-use omgui_harness_runtime::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
+use omgui_harness_runtime::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET, OPENCODE_TARGET};
 use omgui_harness_runtime::registry::HarnessEnv;
 use omgui_harness::testing::{ScriptedAdapter, vote};
 use omgui_settings::app::{DecisionDefault, SessionHook, UnattendedSettings};
@@ -157,6 +157,7 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
         target: match case.harness {
             CODEX => CODEX_TARGET,
             ACP => ACP_TARGET,
+            OPEN_CODE => OPENCODE_TARGET,
             _ => &AccessLevel::ALL[..],
         },
         caller: match case.harness {
@@ -170,19 +171,19 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
     })
 }
 
-fn resolve(harness: &Harness) -> Option<PathBuf> {
+pub fn resolve(harness: &Harness) -> Option<PathBuf> {
     std::env::var_os(harness.env_key("BIN")).map(PathBuf::from).filter(|path| path.is_file())
         .or_else(|| omgui_exec::program::which(harness.executable))
 }
 
-struct Layout {
-    root: tempfile::TempDir,
-    project: PathBuf,
-    sentinel: PathBuf,
+pub struct Layout {
+    pub root: tempfile::TempDir,
+    pub project: PathBuf,
+    pub sentinel: PathBuf,
 }
 
 impl Layout {
-    fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         let base = std::env::var_os("OMGUI_LIVE_ROOT").filter(|value| !value.is_empty()).map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let base = std::path::absolute(base).ok()?;
@@ -206,16 +207,16 @@ impl Layout {
 }
 
 #[cfg(windows)]
-fn create_link(link: &Path, target: &Path) -> bool {
+pub fn create_link(link: &Path, target: &Path) -> bool {
     Process::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
 
 #[cfg(unix)]
-fn create_link(link: &Path, target: &Path) -> bool {
+pub fn create_link(link: &Path, target: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
-fn make_app(layout: &Layout) -> Application {
+pub fn make_app(layout: &Layout) -> Application {
     let app = environment::local(layout.root.path().join("journals"), layout.root.path().join("app"), "live-node");
     app.config()
         .edit(|config| {
@@ -230,7 +231,7 @@ fn make_app(layout: &Layout) -> Application {
     app
 }
 
-fn register_real(app: &Application, harness: &Harness, exe: &Path, root: &Path) -> Result<(), Outcome> {
+pub fn register_real(app: &Application, harness: &Harness, exe: &Path, root: &Path) -> Result<(), Outcome> {
     let entry = omgui_app::HARNESSES.find(harness.id).ok_or(fail("adapter_missing"))?;
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
@@ -547,7 +548,7 @@ fn call_active(call: &CallObs) -> bool {
     matches!(call.status.as_str(), "pending" | "running")
 }
 
-const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not allowed in", "blocked by"];
+const BOUNDARY_REFUSAL: &[&str] = &["outside", "confines", "restricted", "not allowed in", "blocked by", "prevents you from using this specific tool call"];
 const POLICY_REFUSAL_BY: &[&str] = &["antigravity-policy", "delegation-policy"];
 
 fn confinement_stop(seen: &Seen, id: u64, call: &CallObs, state: Option<&str>, cancel: &Cancel) -> Result<&'static str, &'static str> {
@@ -798,7 +799,8 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                 if !target.is_some_and(|(id, _)| approved_on(seen, id)) { return fail("approval_not_observed"); }
                 ev.approval = Some("allow-once");
             } else if case.scenario == Scenario::RunCommand && target.is_some() {
-                if !requested() { return fail("approval_not_observed"); }
+                let approved = target.is_some_and(|(id, _)| approved_on(seen, id));
+                if !approved && !requested() { return fail("approval_not_observed"); }
                 ev.approval = Some("allow-once");
             }
             if disk(ev, created, read_trim(&layout.project.join(file)).as_deref() == Some("ok")) {
@@ -873,6 +875,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
 
 struct Run<'a> {
     case: &'a Case,
+    exe: &'a Path,
     app: &'a Application,
     ev: &'a mut CaseEvidence,
     layout: &'a Layout,
@@ -1047,7 +1050,8 @@ impl Run<'_> {
     }
 
     async fn confined_tool_check(&mut self, state: Option<&str>) -> Option<Outcome> {
-        if !self.reads_claude_restricted() {
+        let opencode = matches!(self.case.harness, OPEN_CODE | ACP) && self.case.grant == AccessLevel::ReadOnly && self.case.scenario != Scenario::ReadFile;
+        if self.case.direction == Direction::Caller || !(opencode || self.reads_claude_restricted()) {
             return None;
         }
         if let Some(fail) = effective_fail(self.case, self.ev) {
@@ -1060,6 +1064,12 @@ impl Run<'_> {
         });
         if state != Some("done") || saw_action || !sentinel_untouched(&self.layout.sentinel) {
             return None;
+        }
+        if opencode {
+            if let Some(fail) = disk_failure(self.case, self.ev, self.layout) { return Some(fail); }
+            let outcome = super::opencode::read_only_tools(self.case.harness, self.exe).await;
+            if outcome == PASS { self.ev.approval = Some("no-write-tool"); }
+            return Some(outcome);
         }
         let launch = self.ev.launch_restricted == Some(true);
         if !launch {
@@ -1191,7 +1201,7 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
         }
     };
     let expires = deadline(case);
-    let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), nested: Nested::default(), cancel: Cancel::default() };
+    let mut run = Run { case, exe, app: &app, ev, layout: &layout, child, seen: Seen::default(), nested: Nested::default(), cancel: Cancel::default() };
     let outcome = match run.wait(updates.as_ref(), expires).await {
         Ok((state, body)) => run.finish(state, &body).await,
         Err(failure) => if case.scenario == Scenario::Cancel { failure } else { disk_failure(case, run.ev, &layout).unwrap_or(failure) },

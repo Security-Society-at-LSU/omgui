@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const LISTENING: &str = "opencode server listening on ";
-const SUBDIRS: [&str; 5] = ["config", "data", "state", "cache", "tmp"];
+const SUBDIRS: [&str; 6] = ["config", "data", "state", "cache", "tmp", "home"];
 const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
 pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
 pub const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
@@ -130,10 +130,11 @@ fn configure(cmd: &mut tokio::process::Command, config: &SessionConfig, root: &P
     verify_private_dir(base, "Unsafe private directory")?;
     builder.create(root)?;
     let dirs = SUBDIRS.map(|sub| root.join(sub));
+    remove_path(&root.join("home"));
     for dir in &dirs {
         builder.create(dir)?;
     }
-    let [config_dir, data, state, cache, tmp] = dirs;
+    let [config_dir, data, state, cache, tmp, home] = dirs;
     base_environment(cmd);
     cmd.env("OPENCODE_CONFIG_DIR", &config_dir)
         .env("XDG_CONFIG_HOME", &config_dir)
@@ -141,6 +142,7 @@ fn configure(cmd: &mut tokio::process::Command, config: &SessionConfig, root: &P
         .env("XDG_STATE_HOME", &state)
         .env("XDG_CACHE_HOME", &cache)
         .env("TMPDIR", &tmp).env("TMP", &tmp).env("TEMP", &tmp)
+        .env("OPENCODE_TEST_HOME", &home)
         .env("OPENCODE_PURE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")

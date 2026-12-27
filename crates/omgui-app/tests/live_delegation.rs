@@ -5,6 +5,8 @@ mod cases;
 mod evidence;
 #[path = "live_delegation/fixture.rs"]
 mod fixture;
+#[path = "live_delegation/opencode.rs"]
+mod opencode;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live installed CLIs; set OMGUI_LIVE_DELEGATION=1"]
