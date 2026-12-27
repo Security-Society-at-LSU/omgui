@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ActivityPreview, MessageDelta} from '../../../app/shared/api';
 import type {Transcript} from '../shared/api';
-import {createTranscriptStore, sameTranscript, type TranscriptStore} from './transcriptModel';
+import {createTranscriptStore, reconcileTranscript, type TranscriptStore} from './transcriptModel';
 import {activityHistory, activityPageStart, latestToolIndex} from '../shared/api';
 
 function call(id: string, preview: ActivityPreview, status: 'pending' | 'running' | 'done'): Transcript['messages'][number] {
@@ -20,11 +20,43 @@ test('transcript refresh preserves input, output, path and start changes on an e
     {...command, output: 'first\nsecond\n'},
     {...command, startedAt: 1_771_236_000_000},
   ]) {
-    assert.equal(sameTranscript(previous, snapshot(update)), false);
+    assert.notEqual(reconcileTranscript(previous, snapshot(update)), previous);
   }
-  assert.equal(sameTranscript(previous, snapshot({...command})), true);
+  assert.equal(reconcileTranscript(previous, snapshot({...command})), previous);
   const write = {kind: 'write', input: 'const value = 1;', output: ''} as const;
-  assert.equal(sameTranscript(snapshot(write), snapshot({...write, path: 'orchard.ts'})), false);
+  const withPath = snapshot({...write, path: 'orchard.ts'});
+  assert.equal(reconcileTranscript(snapshot(write), withPath), withPath);
+});
+
+test('live output keeps matched attachments and previews without losing earlier corrections', async () => {
+  const {store, reads} = transcripts();
+  const snapshot = (output: string, bytes = 1): Transcript => ({
+    working: true, status: '', decisions: [], messages: [
+      {id: 'prompt', role: 'user', text: '', images: [{key: null, label: 'Image 1'}]},
+      {id: 'files', role: 'user', text: '', files: [{name: 'a.txt', kind: 'text/plain', bytes}]},
+      call('first', {kind: 'command', input: 'pwd', output: '/tmp'}, 'done'),
+      call('live', {kind: 'command', input: 'ls', output}, 'running'),
+    ],
+  });
+  store.select('a');
+  reads[0].resolve(snapshot('abc'));
+  await Promise.resolve();
+  const before = store.getSnapshot().data!;
+  store.refresh();
+  reads[1].resolve(snapshot('xyz'));
+  await Promise.resolve();
+  const live = store.getSnapshot().data!;
+  assert.equal(live.messages[0].images, before.messages[0].images);
+  assert.equal(live.messages[1].files, before.messages[1].files);
+  assert.equal(live.messages[2].activity, before.messages[2].activity);
+  assert.deepEqual(live, snapshot('xyz'));
+  assert.deepEqual(before, snapshot('abc'));
+
+  store.refresh();
+  reads[2].resolve(snapshot('xyz!', 2));
+  await Promise.resolve();
+  assert.deepEqual(store.getSnapshot().data, snapshot('xyz!', 2));
+  assert.deepEqual(live, snapshot('xyz'));
 });
 
 test('transcript refresh preserves todo-only updates and clears', () => {
@@ -33,20 +65,20 @@ test('transcript refresh preserves todo-only updates and clears', () => {
   const empty: Transcript = {messages: [], status: '', working: true, decisions: []};
   const previous: Transcript = {...empty, todos: [first, second]};
 
-  assert.equal(sameTranscript(empty, previous), false);
-  assert.equal(sameTranscript(previous, empty), false);
-  assert.equal(sameTranscript(previous, {...empty, todos: []}), false);
-  assert.equal(sameTranscript(empty, {...empty, todos: []}), true);
-  assert.equal(sameTranscript(previous, {...empty, todos: [{...first}, {...second}]}), true);
+  assert.equal(reconcileTranscript(empty, previous), previous);
+  assert.equal(reconcileTranscript(previous, empty), empty);
+  assert.notEqual(reconcileTranscript(previous, {...empty, todos: []}), previous);
+  assert.equal(reconcileTranscript(empty, {...empty, todos: []}), empty);
+  assert.equal(reconcileTranscript(previous, {...empty, todos: [{...first}, {...second}]}), previous);
   for (const todo of [
     {...first, id: 'replacement'},
     {...first, text: 'Review the revised plan'},
     {...first, state: 'blocked'} as const,
     {...first, phase: 'Review'},
   ]) {
-    assert.equal(sameTranscript(previous, {...empty, todos: [todo, second]}), false);
+    assert.notEqual(reconcileTranscript(previous, {...empty, todos: [todo, second]}), previous);
   }
-  assert.equal(sameTranscript(previous, {...empty, todos: [second, first]}), false);
+  assert.notEqual(reconcileTranscript(previous, {...empty, todos: [second, first]}), previous);
 });
 
 test('transcript refresh preserves OMP inventory-only updates and clears', () => {
@@ -55,11 +87,11 @@ test('transcript refresh preserves OMP inventory-only updates and clears', () =>
   const second = {name: 'compact'};
   const previous = {...empty, commands: [first, second]};
   const cleared = {...empty, commands: []};
-  assert.equal(sameTranscript(empty, previous), false);
-  assert.equal(sameTranscript(previous, empty), false);
-  assert.equal(sameTranscript(previous, cleared), false);
-  assert.equal(sameTranscript(empty, cleared), false);
-  assert.equal(sameTranscript(previous, {...empty, commands: [{...first, aliases: [...first.aliases]}, {...second}]}), true);
+  assert.equal(reconcileTranscript(empty, previous), previous);
+  assert.equal(reconcileTranscript(previous, empty), empty);
+  assert.equal(reconcileTranscript(previous, cleared), cleared);
+  assert.equal(reconcileTranscript(empty, cleared), cleared);
+  assert.equal(reconcileTranscript(previous, {...empty, commands: [{...first, aliases: [...first.aliases]}, {...second}]}), previous);
   for (const changed of [
     {...first, name: 'skill:docs/write'},
     {...first, description: 'Update docs'},
@@ -67,14 +99,14 @@ test('transcript refresh preserves OMP inventory-only updates and clears', () =>
     {...first, aliases: ['docs', 'write']},
     {...first, aliases: []},
   ]) {
-    assert.equal(sameTranscript(previous, {...empty, commands: [changed, second]}), false);
+    assert.notEqual(reconcileTranscript(previous, {...empty, commands: [changed, second]}), previous);
   }
-  assert.equal(sameTranscript(previous, {...empty, commands: [second, first]}), false);
+  assert.notEqual(reconcileTranscript(previous, {...empty, commands: [second, first]}), previous);
 });
 
 test('the reported child model updates even when the transcript did not change', () => {
   const before: Transcript = {messages: [], status: 'Working', working: true, decisions: []};
-  assert.equal(sameTranscript(before, {...before, model: 'actual/model'}), false);
+  assert.notEqual(reconcileTranscript(before, {...before, model: 'actual/model'}), before);
 });
 
 test('a long activity run spans pages, rolls the old tool into history, and folds completely on reply', () => {

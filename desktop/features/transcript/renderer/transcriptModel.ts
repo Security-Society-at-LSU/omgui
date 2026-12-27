@@ -15,16 +15,21 @@ function sameValue(a: unknown, b: unknown): boolean {
   return true;
 }
 
-export function sameTranscript(previous: Transcript, next: Transcript) {
+export function reconcileTranscript(previous: Transcript, owned: Transcript): Transcript {
   const {stream: oldStream, messages: before, todos: oldTodos = [], ...oldState} = previous;
-  const {stream, messages, todos = [], ...state} = next;
-  if (!sameValue(oldState, state) || !sameValue(oldTodos, todos)) return false;
-  if (before === messages) return true;
-  return before.length === messages.length && before.every((row, index) => {
-    const other = messages[index];
-    return row === other || (row.id === other.id && row.role === other.role && row.text === other.text
-      && sameValue(row.activity, other.activity) && sameValue(row.images, other.images) && sameValue(row.files, other.files));
-  });
+  const {stream, messages, todos = [], ...state} = owned;
+  if (before.length !== messages.length || !sameValue(oldState, state) || !sameValue(oldTodos, todos)) return owned;
+  if (before !== messages) {
+    for (let index = 0; index < before.length; index++) {
+      const row = before[index];
+      const other = messages[index];
+      if (row === other) continue;
+      if (row.id !== other.id || row.role !== other.role || row.text !== other.text
+        || !sameValue(row.activity, other.activity) || !sameValue(row.images, other.images) || !sameValue(row.files, other.files)) return owned;
+      if (row.activity || row.images || row.files) messages[index] = row;
+    }
+  }
+  return oldStream === stream ? previous : {...previous, stream};
 }
 
 type Messages = Transcript['messages'];
@@ -293,10 +298,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
         }
         const previous = entry.read;
         const before = previous.data;
-        let next = data;
-        if (before && sameTranscript(before, data)) {
-          next = before.stream === data.stream ? before : {...before, stream: data.stream};
-        }
+        let next = before ? reconcileTranscript(before, data) : data;
         if (before?.stream !== undefined && before.stream !== data.stream) entry.superseded = before.stream;
         if (data.stream !== undefined) {
           if (entry.timer !== undefined) queueRead(entry);
