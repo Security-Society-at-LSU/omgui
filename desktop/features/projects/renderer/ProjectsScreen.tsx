@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {
   Badge, Button, Card, CheckboxInput, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, HStack, Heading, Icon,
   List, ListItem, StackItem, Text, TextArea, TextInput, VStack,
@@ -7,7 +7,7 @@ import {
 import {Dialog} from '../../../ui/TileDialog';
 import {FolderIcon, PlusIcon} from 'lucide-react';
 import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary, ProjectWorkspace} from '../shared/api';
-import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
+import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryClock} from '../../../ui/HistoryList';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useFormSubmission} from '../../../ui/useFormAction';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
@@ -105,7 +105,7 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   useEffect(() => {
     if (inList) return projectList.subscribe(setProjects, setError, setLoading);
   }, [inList, revision]);
-  const {filtered, now, ...search} = useHistoryList(projects, projectPins, filterProjects);
+  const now = useHistoryClock();
   const [action, setAction] = useState<ProjectAction>();
 
   function actions(project: string) {
@@ -122,38 +122,62 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
       if (!inList) select(renamedTo || undefined);
     }} />;
 
-  if (!inList) return <ProjectDetail {...props} projectName={selected} now={now} back={() => select(undefined)}
+  const detail = !inList && <ProjectDetail {...props} projectName={selected} now={now} back={() => select(undefined)}
     actions={actions(selected)} onDelete={() => setAction({kind: 'delete', project: selected})}
     dialog={dialog} />;
 
-  return <VStack as="section" aria-label="Projects" className="standalone-projects" gap={3}>
-    <ListHeader title="Projects" count={projects.length} onRefresh={projectList.refresh} loading={loading}>
-      {client().host === 'desktop' && <Button label="New project" tooltip="New project" size="sm" variant="ghost" isIconOnly
-        icon={<Icon icon={PlusIcon} size="sm" />} onClick={props.onNewProject} />}
-      <CloseProjects onClose={props.onClose} />
-    </ListHeader>
-    <HistoryList {...search} title="Projects" placeholder="Filter projects by name or folder…"
-      autoFocus={!!props.onClose}
-      onEnter={() => { if (filtered[0]) select(filtered[0].name); }}
-      loading={loading && projects.length === 0}
-      error={error && `Can't list projects: ${error}`}
-      onRetry={projectList.refresh}>
-      {filtered.map(project => {
-        const {name} = project;
-        return <ListItem key={name} className="project-summary-row" description={formatProjectSummaryMeta(project, now)}
-          label={<HStack gap={2} align="center">
-            <Text weight="semibold">{name}</Text>
-            {projectPins?.has(name) && <Text type="supporting">Pinned</Text>}
-          </HStack>}
-          endContent={<HStack gap={1} align="center" wrap="wrap">
-            <Button label="Open" size="sm" onClick={() => select(name)} />
-            {actions(name)}
-            <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', project: name})} />
-          </HStack>} />;
-      })}
-    </HistoryList>
-    {dialog}
-  </VStack>;
+  const rows = new Map<ProjectSummary, ReactNode>();
+  if (inList) for (const project of projects) {
+    rows.set(project, <ProjectRow key={project.name} project={project} now={now} projectPins={projectPins}
+      select={select} actions={actions} setAction={setAction} />);
+  }
+
+  const header = inList && <ListHeader title="Projects" count={projects.length} onRefresh={projectList.refresh} loading={loading}>
+    {client().host === 'desktop' && <Button label="New project" tooltip="New project" size="sm" variant="ghost" isIconOnly
+      icon={<Icon icon={PlusIcon} size="sm" />} onClick={props.onNewProject} />}
+    <CloseProjects onClose={props.onClose} />
+  </ListHeader>;
+
+  return <ProjectResults projects={projects} projectPins={projectPins}>
+    {(filtered, search) => detail || <VStack as="section" aria-label="Projects" className="standalone-projects" gap={3}>
+      {header}
+      <HistoryList {...search} title="Projects" placeholder="Filter projects by name or folder…"
+        autoFocus={!!props.onClose}
+        onEnter={() => { if (filtered[0]) select(filtered[0].name); }}
+        loading={loading && projects.length === 0}
+        error={error && `Can't list projects: ${error}`}
+        onRetry={projectList.refresh}>
+        {filtered.map(project => rows.get(project))}
+      </HistoryList>
+      {dialog}
+    </VStack>}
+  </ProjectResults>;
+}
+
+function ProjectResults({projects, projectPins, children}: {
+  projects: ProjectSummary[]; projectPins: ProjectsScreenProps['projectPins'];
+  children: (filtered: ProjectSummary[], search: {query: string; setQuery: (query: string) => void}) => ReactNode;
+}) {
+  const [query, setQuery] = useState('');
+  const filtered = useMemo(() => filterProjects(projects, query, projectPins), [projects, query, projectPins]);
+  return children(filtered, {query, setQuery});
+}
+
+function ProjectRow({project, now, projectPins, select, actions, setAction}: {
+  project: ProjectSummary; now: number; projectPins: ProjectsScreenProps['projectPins'];
+  select: (name: string) => void; actions: (name: string) => ReactNode; setAction: (action: ProjectAction) => void;
+}) {
+  const {name} = project;
+  return <ListItem className="project-summary-row" description={formatProjectSummaryMeta(project, now)}
+    label={<HStack gap={2} align="center">
+      <Text weight="semibold">{name}</Text>
+      {projectPins?.has(name) && <Text type="supporting">Pinned</Text>}
+    </HStack>}
+    endContent={<HStack gap={1} align="center" wrap="wrap">
+      <Button label="Open" size="sm" onClick={() => select(name)} />
+      {actions(name)}
+      <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', project: name})} />
+    </HStack>} />;
 }
 
 type NewProjectDraft = {host: HTMLElement | null; folder: ChosenProjectFolder | null; error?: string};
