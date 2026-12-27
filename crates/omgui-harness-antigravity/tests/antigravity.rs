@@ -452,16 +452,16 @@ struct RateCase {
 }
 
 impl RateCase {
-    fn new(script: &str, gap_secs: u64) -> Self {
+    fn new(script: &str) -> Self {
         let fake = FakeProcess::scripted(script);
         let state = fake.dir().join("agy-rate");
-        let guard = antigravity::RateGuard::with_timing(&state, Duration::from_secs(gap_secs), Duration::from_secs(900));
+        let guard = antigravity::RateGuard::new(&state);
         let adapter = EngineAdapter::new(&antigravity::DIALECT, fake.executable()).with_guard(Arc::new(guard));
         Self { state, fake, adapter }
     }
 
     fn stopped() -> Self {
-        let case = Self::new(&run_script(), 1);
+        let case = Self::new(&run_script());
         std::fs::create_dir_all(&case.state).unwrap();
         std::fs::write(case.state.join("STOP"), "2026-01-01").unwrap();
         case
@@ -509,7 +509,7 @@ async fn a_stopped_account_refuses_a_delegated_launch_too() {
 
 #[tokio::test]
 async fn a_future_cooldown_refuses_and_a_past_one_launches() {
-    let case = RateCase::new(&run_script(), 1);
+    let case = RateCase::new(&run_script());
     std::fs::create_dir_all(&case.state).unwrap();
     let future = omgui_util_api::time::now_secs() + 600;
     std::fs::write(case.state.join("cooldown"), future.to_string()).unwrap();
@@ -525,7 +525,7 @@ async fn a_future_cooldown_refuses_and_a_past_one_launches() {
 #[tokio::test]
 async fn ordinary_stderr_echoes_never_write_stop() {
     let script = format!("stderr the README says the terms of service were updated\n{}", run_script());
-    let case = RateCase::new(&script, 1);
+    let case = RateCase::new(&script);
     let session = case.start().await.unwrap();
     let stderr_seen = std::time::Instant::now();
     poll_until(20, || case.state.join("runs.log").exists() && stderr_seen.elapsed() >= Duration::from_millis(300)).await;
@@ -537,7 +537,7 @@ async fn ordinary_stderr_echoes_never_write_stop() {
 #[tokio::test]
 async fn a_stop_cleared_during_a_session_stays_cleared() {
     let script = run_script() + "stderr ERROR: account is suspended\n";
-    let case = RateCase::new(&script, 1);
+    let case = RateCase::new(&script);
     let session = case.start().await.unwrap();
     std::fs::write(case.state.join("STOP"), "written by the wrapper").unwrap();
     std::fs::remove_file(case.state.join("STOP")).unwrap();
@@ -548,7 +548,7 @@ async fn a_stop_cleared_during_a_session_stays_cleared() {
 #[tokio::test]
 async fn an_account_problem_before_setup_finishes_writes_stop() {
     let script = "stderr ERROR: your account is suspended\nexit 1\n";
-    let case = RateCase::new(script, 1);
+    let case = RateCase::new(script);
     let error = case.start().await.err().expect("the process exits before setup");
     assert!(matches!(error.code, Errc::Closed | Errc::Rejected), "{error:?}");
     wait_for_file(&case.state.join("STOP"), "STOP after a startup account problem").await;
@@ -557,7 +557,7 @@ async fn an_account_problem_before_setup_finishes_writes_stop() {
 
 #[tokio::test]
 async fn a_later_startup_crash_still_writes_stop_on_the_same_adapter() {
-    let case = RateCase::new(&run_script(), 1);
+    let case = RateCase::new(&run_script());
     case.start().await.unwrap().shutdown().await.unwrap();
     assert!(!case.state.join("STOP").exists(), "a successful session writes no STOP");
 
@@ -572,7 +572,7 @@ async fn json_rpc_errors_write_the_shared_state() {
     let script = initialize("1.5.1") + r#"< session/new new
 > {"jsonrpc":"2.0","id":{{new}},"error":{"code":429,"message":"quota exceeded"}}
 "#;
-    let case = RateCase::new(&script, 1);
+    let case = RateCase::new(&script);
     case.start().await.err().expect("session/new fails");
     wait_for_file(&case.state.join("cooldown"), "a cooldown after a 429 response").await;
     let cooldown: u64 = std::fs::read_to_string(case.state.join("cooldown")).unwrap().trim().parse().unwrap();
@@ -585,7 +585,7 @@ async fn json_rpc_errors_write_the_shared_state() {
         (r#"{"code":-32002,"message":"resource has been exhausted"}"#, false),
     ] {
         let script = script.replace(r#"{"code":429,"message":"quota exceeded"}"#, error);
-        let case = RateCase::new(&script, 1);
+        let case = RateCase::new(&script);
         case.start().await.err().expect("session/new fails");
         let written = case.state.join(if stop { "STOP" } else { "cooldown" });
         wait_for_file(&written, "the shared state write").await;
@@ -606,65 +606,53 @@ async fn a_probe_with_stop_present_writes_nothing() {
 }
 
 #[tokio::test]
-async fn each_launch_is_logged_and_a_quick_second_launch_waits() {
-    let case = RateCase::new(&run_script(), 3);
-    let before = omgui_util_api::time::now_secs() as i64;
-    case.start().await.unwrap().shutdown().await.unwrap();
-    let first = log_lines(&case.state);
-    assert_eq!(first.len(), 1, "{first:?}");
-    let epoch: i64 = first[0].split_whitespace().next().unwrap().parse().unwrap();
-    assert!(first[0].ends_with(" omgui"));
-    assert!((before..=before + 30).contains(&epoch), "the log keeps the wrapper's epoch-seconds format: {first:?}");
-
-    case.start().await.unwrap().shutdown().await.unwrap();
+async fn simultaneous_launches_are_all_logged_without_a_gap() {
+    let case = RateCase::new(&run_script());
+    let before = omgui_util_api::time::now_secs();
+    let sessions = tokio::join!(case.start(), case.start(), case.start(), case.start());
     let lines = log_lines(&case.state);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    let second: i64 = lines[1].split_whitespace().next().unwrap().parse().unwrap();
-    assert!(second >= epoch + 3, "the second start is at least one gap after the first: {lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in &lines {
+        let (epoch, by) = line.split_once(' ').unwrap();
+        assert_eq!(by, "omgui");
+        assert!((before..=before + 9).contains(&epoch.parse().unwrap()), "the log keeps the wrapper's epoch-seconds format: {lines:?}");
+    }
+    assert!(!case.state.join("lock").exists(), "the lock is released");
+    for session in <[_; 4]>::from(sessions) { session.unwrap().shutdown().await.unwrap(); }
+}
+
+fn hold_state_lock(state: &Path) -> PathBuf {
+    let lock = state.join("lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::write(lock.join("token"), "the wrapper\n").unwrap();
+    lock
 }
 
 #[tokio::test]
-async fn two_launches_are_serialized_by_the_state_lock() {
-    let case = RateCase::new(&run_script(), 2);
-    let (first, second) = tokio::join!(case.start(), case.start());
-    let (first, second) = (first.unwrap(), second.unwrap());
-    let lines = log_lines(&case.state);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    let epochs: Vec<i64> = lines.iter().map(|line| line.split_whitespace().next().unwrap().parse().unwrap()).collect();
-    assert!(epochs[1] >= epochs[0] + 2, "the second launch waits for the gap: {lines:?}");
-    assert!(!case.state.join("lock").exists(), "the lock is released");
-    first.shutdown().await.unwrap();
-    second.shutdown().await.unwrap();
-}
-
-fn seed_recent_start(state: &Path) {
-    std::fs::create_dir_all(state).unwrap();
-    std::fs::write(state.join("runs.log"), format!("{} omgui\n", omgui_util_api::time::now_secs())).unwrap();
-}
-
-#[tokio::test]
-async fn a_stop_created_during_the_wait_blocks_the_launch() {
-    let case = RateCase::new(&run_script(), 2);
-    seed_recent_start(&case.state);
-    let write_stop = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        std::fs::write(case.state.join("STOP"), "written while waiting").unwrap();
-    };
-    let (waited, ()) = tokio::join!(case.start(), write_stop);
-    let error = waited.err().expect("STOP written during the wait blocks the launch");
-    assert_eq!(error.code, Errc::Rejected);
-    assert_eq!(log_lines(&case.state).len(), 1, "the blocked launch is not logged");
-    assert!(!case.state.join("lock").exists(), "the lock is released");
+async fn a_marker_written_while_a_launch_waits_for_the_lock_blocks_it() {
+    let later = (omgui_util_api::time::now_secs() + 600).to_string();
+    for (marker, value, code) in [("STOP", "written while waiting", Errc::Rejected), ("cooldown", later.as_str(), Errc::Busy)] {
+        let case = RateCase::new(&run_script());
+        let lock = hold_state_lock(&case.state);
+        let write_marker = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(case.state.join(marker), value).unwrap();
+            std::fs::remove_dir_all(&lock).unwrap();
+        };
+        let (error, ()) = tokio::join!(case.refused(case.fake.config("app-1"), code), write_marker);
+        assert!(error.message.contains("Antigravity is"), "{marker}: {}", error.message);
+        assert!(!lock.exists(), "the lock is released");
+    }
 }
 
 #[tokio::test]
 async fn a_cancelled_waiter_appends_nothing() {
-    let case = RateCase::new(&run_script(), 2);
-    seed_recent_start(&case.state);
+    let case = RateCase::new(&run_script());
+    let lock = hold_state_lock(&case.state);
     let waited = tokio::time::timeout(Duration::from_millis(400), case.start()).await;
-    assert!(waited.is_err(), "the waiting launch never finishes before the timeout drops it");
-    assert_eq!(log_lines(&case.state).len(), 1, "a cancelled waiter writes no run line");
-    assert!(!case.state.join("lock").exists(), "cancelling releases the lock");
+    assert!(waited.is_err(), "the launch waits for the lock");
+    assert!(log_lines(&case.state).is_empty(), "a cancelled waiter writes no run line");
+    assert!(lock.join("token").exists(), "a cancelled waiter leaves another owner's lock alone");
 }
 
 const POLICY_TURN: &str = r#"< session/prompt prompt

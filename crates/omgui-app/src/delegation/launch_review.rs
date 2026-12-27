@@ -75,10 +75,8 @@ pub(crate) fn settle(app: &mut Runtime, id: &str) {
 pub(super) fn resume(app: &mut Runtime, id: &str) -> Result<Attempt, &'static str> {
     let Some(review) = app.state.interop.launches.get(id) else { return Ok(Attempt::Done) };
     let graph = review.graph;
-    if app.state.interop.starting.is_some() || graph && app.state.interop.extensions.paused(id) {
-        return Ok(Attempt::Retry);
-    }
-    app.state.admission.session_room()?;
+    if graph && app.state.interop.extensions.paused(id) { return Ok(Attempt::Retry); }
+    app.session_room()?;
     let pending = &review.spawn;
     let child = app.state.interop.live_child(&pending.parent, &pending.config.session_id).ok_or("parent_not_active")?;
     let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;

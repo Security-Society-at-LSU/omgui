@@ -157,8 +157,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
     handled.current = viewRequest;
   }, [viewRequest]);
   const {snapshot, error, busy, notice, command} = usePeers(managing);
-  const [filter, setFilter] = useState('');
-  const [sort, setSort] = useState<PeerSort>('name');
   const [addKey, setAddKey, clearAddKey] = useDraft('');
   const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
   const [selectedPeer, setSelectedPeer] = useState<string>();
@@ -170,8 +168,6 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 
   const node = snapshot?.node;
   const own = node?.running ? node.key : undefined;
-  const peers = useMemo(() => arrangeContacts(snapshot?.peers ?? [], filter, sort), [snapshot?.peers, filter, sort]);
-  const nearby = useMemo(() => filterContacts(snapshot?.nearby ?? [], filter), [snapshot?.nearby, filter]);
 
   const selected = snapshot?.peers.find(peer => peer.key === selectedPeer);
   useEffect(() => {
@@ -298,27 +294,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
       </VStack>
       <TailscaleForm tailscale={snapshot.tailscale} busy={busy} command={command} />
 
-      <Section title="Saved peers">
-        <HStack {...wrapRow} vAlign="center">
-          <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
-            <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
-          </VStack>
-          <Selector label="Sort" isLabelHidden size="sm" value={sort}
-            options={[...PEER_SORTS]}
-            onChange={value => setSort((value ?? 'name') as PeerSort)} />
-        </HStack>
-        {peers.length === 0
-          ? <Text color="secondary">{filter.trim() ? 'No peers match this filter.' : 'No peers yet. Add one by its public key.'}</Text>
-          : peers.map(peerCard)}
-      </Section>
-
-      <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
-        {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
-          detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
-          {actionButton('Copy key', 'ghost', copyKey(row.key))}
-          {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
-        </ItemCard>)}
-      </Section>
+      <PeerContacts snapshot={snapshot} busy={busy} command={command} peerCard={peerCard} copyKey={copyKey} />
 
       <Section title="Add by public key">
         <TextInput label="Public key" value={addKey} onChange={setAddKey} placeholder="ed25519/…" width="100%" />
@@ -406,6 +382,40 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 }
 
 type Controls = {busy: boolean; command: Command};
+
+function PeerContacts({snapshot, busy, command, peerCard, copyKey}: Controls & {
+  snapshot: PeersSnapshot; peerCard: (peer: PeerRow) => ReactNode; copyKey: (key: string) => () => void;
+}) {
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<PeerSort>('name');
+  const peers = useMemo(() => arrangeContacts(snapshot.peers, filter, sort), [snapshot.peers, filter, sort]);
+  const nearby = useMemo(() => filterContacts(snapshot.nearby, filter), [snapshot.nearby, filter]);
+
+  return <>
+    <Section title="Saved peers">
+      <HStack {...wrapRow} vAlign="center">
+        <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
+          <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
+        </VStack>
+        <Selector label="Sort" isLabelHidden size="sm" value={sort}
+          options={[...PEER_SORTS]}
+          onChange={value => setSort((value ?? 'name') as PeerSort)} />
+      </HStack>
+      {peers.length === 0
+        ? <Text color="secondary">{filter.trim() ? 'No peers match this filter.' : 'No peers yet. Add one by its public key.'}</Text>
+        : peers.map(peerCard)}
+    </Section>
+
+    <Section title="Discovered nearby" empty={filter.trim() ? 'No nearby nodes match this filter.' : 'No other nodes seen on the LAN or tailnet yet.'}>
+      {nearby.map(row => <ItemCard key={row.key} title={<Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>}
+        detail={`${row.source}, ${row.lastSeen}, ${row.appVersion || 'version unknown'} (${row.relation})`}>
+        {actionButton('Copy key', 'ghost', copyKey(row.key))}
+        {actionButton('Add', 'secondary', command(() => client().peersAddNearby(row.key), 'Peer added'), busy)}
+      </ItemCard>)}
+    </Section>
+  </>;
+}
+
 type Folder = Extract<PeersScreen, {kind: 'folder'}>;
 type Session = Extract<PeersScreen, {kind: 'remote'}>;
 
@@ -508,11 +518,8 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
   const {MessageContent, DecisionCards} = useSlots();
   const [transcript, setTranscript] = useState<Transcript>();
   const [readError, setReadError] = useState<string>();
-  const [draft, setDraft, clearDraft] = useDraft('');
   useEffect(() => remoteFeed(() => client().peersRemoteTranscript(screen.id), REMOTE_SESSION_REFRESH_MS)
     .subscribe(setTranscript, setReadError), [screen.id]);
-
-  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined, clearDraft) : undefined;
 
   return <>
     {alertText(readError)}
@@ -530,15 +537,22 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
             <DecisionCards decisions={transcript.decisions}
               onAnswer={(decision, values, reason) => client().peersAnswerRemoteDecision(screen.id, decision, values, reason)} />
           </VStack>}
-        <Card>
-          <VStack gap={2}>
-            <TextArea label="Message" value={draft} onChange={setDraft} rows={3} width="100%"
-              isDisabled={!screen.canDrive || busy} />
-            {submit('Send', send, !screen.canDrive || busy)}
-          </VStack>
-        </Card>
+        <RemotePrompt screen={screen} busy={busy} command={command} />
       </>}
   </>;
+}
+
+function RemotePrompt({screen, busy, command}: Controls & {screen: Session}) {
+  const [draft, setDraft, clearDraft] = useDraft('');
+  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined, clearDraft) : undefined;
+  const disabled = !screen.canDrive || busy;
+
+  return <Card>
+    <VStack gap={2}>
+      <TextArea label="Message" value={draft} onChange={setDraft} rows={3} width="100%" isDisabled={disabled} />
+      {submit('Send', send, disabled)}
+    </VStack>
+  </Card>;
 }
 
 function TailscaleForm({tailscale, busy, command}: Controls & {tailscale: PeersSnapshot['tailscale']}) {

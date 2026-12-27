@@ -380,7 +380,7 @@
     background-image: var(--omgui-glass-sheen);
     backdrop-filter: var(--omgui-glass-frost);
   }
-  .chat-layout > :has(.composer-area) > :has(> .astryx-chat-layout-scroll-button) + * {
+  .chat-layout[data-docked-composer] > * > :has(> .astryx-chat-layout-scroll-button) + * {
     height: 100%;
     z-index: -1;
     backdrop-filter: var(--omgui-glass-frost);

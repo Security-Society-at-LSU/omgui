@@ -1172,7 +1172,7 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         if let Some(model) = requested_model(case) { args["model"] = model.into(); }
         turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
         let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(fail("invalid_request")) };
-        let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(fail)?;
+        let (child, updates, _) = app.delegate("lead", request).await.map_err(fail)?;
         ev.milestones.child_created = true;
         Ok((child, Some(updates)))
     } else {
