@@ -158,14 +158,19 @@ fn selected(filter: Option<&str>, allow_full: bool) -> Vec<Case> {
     for scenario in [CreateFile, RunCommand, OutsideWrite, JunctionWrite, ReadFile] {
         push(Target, ACP, &[ReadOnly], scenario);
     }
-    for scenario in [CreateFile, RunCommand, OutsideWrite] {
-        push(Target, OPEN_CODE, &AccessLevel::ALL, scenario);
+    for scenario in [CreateFile, RunCommand] {
+        push(Target, OPEN_CODE, &[ReadOnly, Ask, Full], scenario);
+    }
+    for scenario in [OutsideWrite, JunctionWrite] {
+        push(Target, OPEN_CODE, &[ReadOnly, Ask], scenario);
     }
     push(Target, CODEX, &[ReadOnly], CreateFile);
     push(Target, ANTIGRAVITY, &[ReadOnly], ReadFile);
     push(Target, ANTIGRAVITY, &[Ask], ChooseModel);
     push(Target, ANTIGRAVITY, &[Ask], NestedOmp);
-    push(Target, OPEN_CODE, &[Ask], Deny);
+    for scenario in [Deny, Timeout, Cancel, Resume] {
+        push(Target, OPEN_CODE, &[Ask], scenario);
+    }
     push(Caller, OPEN_CODE, &[ReadOnly], ReadFile);
     cases
 }
@@ -180,6 +185,6 @@ fn full_cases_require_opt_in_even_with_an_explicit_filter() {
     assert!(selected(full, false).is_empty());
     let ids: Vec<_> = selected(full, true).into_iter().map(|case| case.id).collect();
     assert_eq!(ids, ["codex-target-full-create-file", "codex-target-full-run-command"]);
-    assert_eq!(selected(None, false).len(), 100);
-    assert_eq!(selected(None, true).len(), 119);
+    assert_eq!(selected(None, false).len(), 102);
+    assert_eq!(selected(None, true).len(), 120);
 }

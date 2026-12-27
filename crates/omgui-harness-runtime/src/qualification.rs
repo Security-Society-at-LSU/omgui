@@ -47,6 +47,7 @@ impl Qualification {
 
 pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
 pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
+pub const OPENCODE_TARGET: &[AccessLevel] = CODEX_TARGET;
 
 static SHIPPED: &[Profile] = &[
     Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.346 (Claude Code)")), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
@@ -60,6 +61,8 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
+    Profile { harness: "opencode", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.19.6")), target: OPENCODE_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1295 (Windows)" },
+    Profile { harness: "acp", agent: Some("opencode"), os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.19.6")), target: &[AccessLevel::ReadOnly], caller: false, auto_approval: false, usage: false, evidence: "#1293 (Windows)" },
 ];
 
 fn display_harness(harness: &str) -> &str {
@@ -246,6 +249,21 @@ mod tests {
             assert_eq!(qualify_on(os, "antigravity", None, "1.6.4").available().map(|profile| profile.target), Some(ALL), "{os:?}");
             assert!(qualify_on(os, "antigravity", None, "1.6.1").available().is_none(), "1.6.1 is Windows-only, not {os:?}");
         }
+    }
+
+    #[test]
+    fn opencode_rows_cover_one_version_and_never_qualify_callers_or_other_agents() {
+        let row = |os, harness, agent, version| qualify_on(os, harness, agent, version).available().map(|profile| (profile.target, profile.caller));
+        assert_eq!(row(Os::Windows, "opencode", None, "1.19.6"), Some((OPENCODE_TARGET, false)));
+        assert!(!OPENCODE_TARGET.contains(&AccessLevel::Edits), "Edits can create files through a link that leaves the project");
+        assert_eq!(row(Os::Windows, "acp", Some("opencode"), "1.19.6"), Some((&[AccessLevel::ReadOnly][..], false)));
+        for (harness, agent) in [("acp", None), ("acp", Some("gemini")), ("opencode", Some("opencode"))] {
+            assert_eq!(row(Os::Windows, harness, agent, "1.19.6"), None, "{harness} {agent:?}");
+        }
+        for version in ["1.19.5", "1.19.7", "1.19.6-beta", "v1.19.6", ""] {
+            assert_eq!(row(Os::Windows, "opencode", None, version), None, "{version:?}");
+        }
+        assert_eq!(row(Os::Macos, "opencode", None, "1.19.6"), None);
     }
 
     #[test]

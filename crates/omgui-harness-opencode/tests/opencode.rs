@@ -190,6 +190,7 @@ mod owned_server {
 
     const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
     const VERSION: &str = "1.19.6";
+    const UNLISTED: &str = "1.19.7";
     const ACCESS: &[AccessLevel] = &AccessLevel::ALL;
 
     const FAKE_SERVER: &str = r#"
@@ -414,7 +415,7 @@ server.serve_forever()
         assert_eq!(env["OPENCODE_PURE"], "1");
         assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
         assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "true");
-        for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"] {
+        for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR", "OPENCODE_TEST_HOME"] {
             assert!(env[key].as_str().unwrap().contains("private-child"), "{key}={}", env[key]);
         }
         let permission: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
@@ -483,7 +484,10 @@ server.serve_forever()
         let dom = sink.dom();
         session.shutdown().await.unwrap();
         assert!(config.private_dir.as_ref().unwrap().join("opencode/data").exists(), "history is kept across restarts");
+        let planted = config.private_dir.as_ref().unwrap().join("opencode/home/.opencode");
+        std::fs::create_dir_all(&planted).unwrap();
         let resumed = adapter.resume(config.clone(), &dom, sink.clone()).await.unwrap();
+        assert!(!planted.exists(), "a session cannot leave OpenCode settings for its next launch");
         let log = entries(dir);
         let (starts, _) = launches::<2>(&log);
         assert_ne!(starts[0]["env"]["OPENCODE_SERVER_PASSWORD_SHA256"], starts[1]["env"]["OPENCODE_SERVER_PASSWORD_SHA256"]);
@@ -573,7 +577,7 @@ server.serve_forever()
             assert_eq!(support.admit(AccessLevel::Full, false), Ok(None));
         }
         let _lock = CANDIDATE_LOCK.lock().await;
-        let adapter = OpenCodeAdapter::with_executable(fake_cli_reporting(dir.path(), VERSION));
+        let adapter = OpenCodeAdapter::with_executable(fake_cli_reporting(dir.path(), UNLISTED));
         assert!(adapter.delegation_support().allowed(true).is_empty(), "unprobed owned OpenCode advertises nothing");
         adapter.ensure_capabilities().await;
         let support = adapter.delegation_support();
@@ -601,7 +605,7 @@ server.serve_forever()
     #[tokio::test]
     async fn unverified_owned_delegation_requires_opt_in_and_matching_caveat() {
         let _lock = CANDIDATE_LOCK.lock().await;
-        let (dir, adapter, _) = cli(VERSION);
+        let (dir, adapter, _) = cli(UNLISTED);
         let mut config = private_config(dir.path(), "unverified", AccessLevel::ReadOnly);
         unsupported(&adapter, config.clone(), "target_access_unsupported").await;
         config.allow_unverified = true;
