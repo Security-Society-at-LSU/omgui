@@ -1509,9 +1509,11 @@ pub(crate) fn task_status(app: &mut Runtime, parent: &str, id: &str, access: Acc
         let status = child.status.borrow();
         return Ok(if status["status"] == "queued" { status.clone() } else { child_decisions::status(app, id, Some(access)) });
     }
-    let status = acknowledge_opening_result(app, &writer, id)?;
-    if status["status"] == "detached" { return Ok(status); }
-    Ok(app.state.interop.idle.get(id).filter(|child| child.follow_up && child.parent.id() == parent).map_or(status, |child| child.status.borrow().clone()))
+    if let Some(child) = app.state.interop.idle.get(id).filter(|child| child.follow_up && child.parent.id() == parent) {
+        app.state.interop.attached_job(&writer, id)?;
+        return Ok(child.status.borrow().clone());
+    }
+    acknowledge_opening_result(app, &writer, id)
 }
 
 pub(crate) fn observe(app: &mut Runtime, parent: &str, id: &str) -> Result<Observation, &'static str> {
@@ -1535,7 +1537,7 @@ pub(crate) fn acknowledge_result(app: &mut Runtime, parent: &str, id: &str, snap
     let Some(writer) = app.writer(parent) else { return };
     let interop = &app.state.interop;
     let child = interop.child(id);
-    if child.is_some_and(|child| child.parent.id() != parent || !Arc::ptr_eq(&child.delivery, delivery)) { return; }
+    if child.is_some_and(|child| child.follow_up || child.parent.id() != parent || !Arc::ptr_eq(&child.delivery, delivery)) { return; }
     if child.is_none() && *delivery.locked() != Delivery::Waiting
         && interop.pending_result(parent, id)
             .is_some_and(|result| !Arc::ptr_eq(&result.delivery, delivery)) { return; }
@@ -1683,8 +1685,10 @@ pub(crate) fn task_cancel(app: &mut Runtime, parent: &str, id: &str, caller_acce
         tasks.extend(active_children(app, &child).into_iter().map(|id| (child.clone(), id)));
     }
     let status = if let Some(child) = app.state.interop.live.get(id) {
-        child.parent.commit(Draft::set(child.job, attr::RESULT_ACKNOWLEDGED, true)).map_err(|_| "parent_journal_unavailable")?;
-        *child.delivery.locked() = Delivery::Acknowledged;
+        if !child.follow_up {
+            child.parent.commit(Draft::set(child.job, attr::RESULT_ACKNOWLEDGED, true)).map_err(|_| "parent_journal_unavailable")?;
+            *child.delivery.locked() = Delivery::Acknowledged;
+        }
         result(id, JobStatus::Cancelled, "", false, child_denied(app, id, app.writer(id).as_deref()))
     } else {
         task_status(app, parent, id, caller_access)?

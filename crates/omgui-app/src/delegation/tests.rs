@@ -244,6 +244,65 @@ async fn denied_actions_are_bounded_on_character_boundaries() {
     app.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn reading_or_cancelling_a_follow_up_keeps_an_unread_first_result() {
+    for read_first in [false, true] {
+        for tool in ["task_status", "task_wait", "task_cancel"] {
+            let (_dir, app, harness) = scripted(&["parent", "child"]).await;
+            let parent = app.library().live("parent").unwrap().writer;
+            let child = app.library().live("child").unwrap().writer;
+            let root = child.with_dom(|dom| dom.root().unwrap().id);
+            for (name, value) in [(attr::DELEGATED_ACCESS, "read-only"), (attr::PARENT_SESSION, "parent")] {
+                child.commit(Draft::set(root, name, value)).unwrap();
+            }
+            let answer = |text: &str| {
+                let turn = RunningTurn::new(&app, "child");
+                child.commit(Draft::insert(turn.id, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap();
+                child.commit(Draft::set(turn.id, attr::STATUS, "done")).unwrap();
+                turn.id
+            };
+            let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"async"})).unwrap();
+            app.track_orchestration_send("parent");
+            let job = app.with_orchestration(|runtime| job(runtime, &parent, "child", &args, false));
+            parent.commit(Draft::set(job, attr::CALL, job)).unwrap();
+            let first = answer("first answer");
+            app.with_orchestration(|runtime| {
+                finish_turn(runtime, "child", Some(first));
+                if read_first { assert_eq!(task_status(runtime, "parent", "child", ReadOnly).unwrap()["text"], "first answer"); }
+                reserve_turn(runtime, "child").unwrap();
+            });
+            if tool != "task_cancel" {
+                let second = answer("second answer");
+                app.with_orchestration(|runtime| finish_turn(runtime, "child", Some(second)));
+            }
+            app.with_orchestration(|runtime| {
+                let result = match tool {
+                    "task_status" => task_status(runtime, "parent", "child", ReadOnly).unwrap(),
+                    "task_cancel" => task_cancel(runtime, "parent", "child", ReadOnly).unwrap(),
+                    _ => {
+                        let (status, delivery) = observe(runtime, "parent", "child").unwrap();
+                        let snapshot = status.borrow().clone();
+                        acknowledge_result(runtime, "parent", "child", &snapshot, &status, &delivery);
+                        snapshot
+                    }
+                };
+                let expected = if tool == "task_cancel" { ("cancelled", "") } else { ("done", "second answer") };
+                assert_eq!((result["status"].as_str().unwrap(), result["text"].as_str().unwrap()), expected);
+                assert_eq!(runtime.state.interop.pending.contains_key("parent"), !read_first, "{tool}");
+                assert_eq!(parent.with_dom(|dom| task_job(dom, "child").unwrap().bool_attr(attr::RESULT_ACKNOWLEDGED)), read_first.then_some(true), "{tool}");
+            });
+            app.clear_orchestration_send("parent");
+            if !read_first {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while harness.seen().prompts.is_empty() { tokio::task::yield_now().await; }
+                }).await.unwrap_or_else(|_| panic!("{tool} lost the first result"));
+                assert!(harness.seen().prompts[0].contains("first answer"), "{tool}");
+            }
+            app.shutdown().await.unwrap();
+        }
+    }
+}
+
 async fn delegate_with_wrapper(server: &str) -> Outcome {
     let (_dir, app) = crate::Application::test_local("local");
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
