@@ -30,6 +30,11 @@
   min-block-size: 0;
 }
 
+@property --tile-first { syntax: '*'; inherits: false; }
+@property --tile-second { syntax: '*'; inherits: false; }
+@property --tile-first-preview { syntax: '*'; inherits: false; }
+@property --tile-second-preview { syntax: '*'; inherits: false; }
+
 .tile-split {
   display: grid;
   --tile-track-min: min(var(--tile-pane-min), calc((100% - var(--tile-divider)) / 2));

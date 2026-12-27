@@ -139,14 +139,19 @@ function PaneMenu({id, filter, quickAdd, split, children}: {
     } catch { setMode(null); }
   }, [mode, quickAdd, isOpen, id]);
 
+  function syncOpen(open: boolean) {
+    setOpen(open);
+    if (!open && !quickAdd) setMode(null);
+  }
+
   const selecting = mode && mode !== 'move' && mode !== 'swap' && mode !== 'restore';
   return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label={quickAdd ? 'Add tile' : 'Arrange layout'}
-    onBeforeToggle={resetMenuScroll} onToggle={event => {
-      setOpen(event.newState === 'open');
-      if (!quickAdd && event.newState === 'closed') setMode(null);
-    }}>
+    onBeforeToggle={resetMenuScroll} onToggle={event => syncOpen(event.newState === 'open')}>
     {isOpen && <MenuContents key={mode} filter={selecting && filter}>
-      {children(mode, setMode, () => popover.current?.hidePopover())}
+      {children(mode, setMode, () => {
+        popover.current!.hidePopover();
+        syncOpen(false);
+      })}
     </MenuContents>}
   </section>;
 }
@@ -427,7 +432,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,
   openTemplates, commandsRef, onLayoutRecovery}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
-  const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
+  useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
   const {snapshot, recovery, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
   useEffect(() => {
     if (recovery) onLayoutRecovery?.(recovery);
@@ -578,26 +583,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     return () => listeners.abort();
   }, [allPanes, compact, dispatch, locked]);
 
-  const available = useMemo(() => {
-    const list: TileChoice[] = [];
-    for (const kind of builtinTiles()) {
-      if (kind === 'blank' || !isCoreTile(kind) && !extensionRegistry.isEnabled(extensionRegistry.tile(kind)!.owner)) continue;
-      const tile = nextBuiltinInstance(kind, placed);
-      if (!tile) continue;
-      const {title, icon} = tileMetadata(kind);
-      list.push({key: tile, label: title, icon, value: tile});
-    }
-    if (author.status === 'ready') {
-      const usedDefinitionIds = new Set(instanceIds.values());
-      for (const definition of definitions) {
-        if (definition.multiple || !usedDefinitionIds.has(definition.id)) {
-          list.push({key: `definition:${definition.id}`, label: definition.title, icon: 'script', value: definition});
-        }
-      }
-    }
-    return list;
-  }, [author.status, definitions, instanceIds, placed, revision]);
-  const canSplit = (canAdd && available.length > 0) || hidden.length > 0 || canClose;
+  const canSplit = canAdd || hidden.length > 0 || canClose;
   const apply = useCallback((action: LayoutAction) => {
     dispatch(action);
     refocusTab();
@@ -845,6 +831,22 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
   }
 
   function addChoices(origin: Tile, hide: boolean): TileChoice[] {
+    const available: TileChoice[] = [];
+    for (const kind of builtinTiles()) {
+      if (kind === 'blank' || !isCoreTile(kind) && !extensionRegistry.isEnabled(extensionRegistry.tile(kind)!.owner)) continue;
+      const tile = nextBuiltinInstance(kind, placed);
+      if (!tile) continue;
+      const {title, icon} = tileMetadata(kind);
+      available.push({key: tile, label: title, icon, value: tile});
+    }
+    if (author.status === 'ready') {
+      const usedDefinitionIds = new Set(instanceIds.values());
+      for (const definition of definitions) {
+        if (definition.multiple || !usedDefinitionIds.has(definition.id)) {
+          available.push({key: `definition:${definition.id}`, label: definition.title, icon: 'script', value: definition});
+        }
+      }
+    }
     return tileChoices(available, placed, origin, hide).map(({choice, target}) => {
       if (!target) return choice;
       return {...choice, switchTo: {title: titleFor(target), run: () => switchTo(target)}};
@@ -893,7 +895,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
         const index = tabs.indexOf(active);
         const moveTab = (before: Tile | undefined): LayoutAction => ({type: 'move', pane: id, tile: active, zone: 'center', before});
         const edit = !isBuiltinInstance(active) && author.status === 'ready' && definitionsById.get(instanceIds.get(active)!)?.id;
-        const canAddOrReveal = hideOpen || (canAdd && available.length > 0) || docked.some(reveal);
+        const canAddOrReveal = hideOpen || canAdd || docked.some(reveal);
         return <>
           {locked ? unlock : <>
             <section className="tile-arrange-small">
@@ -907,7 +909,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
             {item('Move tile here', 'move', !hasOthers)}
             {index > 0 && item('Move active tab earlier', moveTab(tabs[index - 1]))}
             {index + 1 < tabs.length && item('Move active tab later', moveTab(tabs[index + 2]))}
-            {item('Replace tile', 'replace', !hideOpen && !available.length && !hidden.length)}
+            {item('Replace tile', 'replace')}
             {item('Swap pane', 'swap', !hasOthers)}
             {item('Hide pane', {type: 'hide', pane: id}, !hasOthers)}
             {hidden.length > 0 && item('Restore hidden pane', 'restore')}
