@@ -265,7 +265,8 @@ async function snapshotWorktree(source: SourceTree, worktree: string, git: Git, 
   let level = [{path: '', scratch: ''}];
   const untracked: string[] = [];
   while (level.length) {
-    const candidates: {path: string; scratch: string; directory: boolean}[] = [];
+    const candidates: {path: string; scratch: string; directory: boolean; query?: string}[] = [];
+    const queries: string[] = [];
     for (const dir of level) {
       const seen = new Set<string>();
       const exact = new Set<string>();
@@ -282,18 +283,21 @@ async function snapshotWorktree(source: SourceTree, worktree: string, git: Git, 
           if (item.name === control || indexed?.name.slice(indexed.name.lastIndexOf('/') + 1) === control) exact.add(control);
           else if (item.isFile()) variants.add(control);
         }
-        const scratch = indexed?.name ?? ancestors.get(pathKey) ?? child(dir.scratch, gitName(item.name));
-        if (item.isDirectory()) {
-          if (!indexed?.gitlink) candidates.push({path, scratch, directory: true});
-        } else if (indexed !== undefined || item.name === '.gitattributes' || item.name === '.gitignore') {
+        const directory = item.isDirectory();
+        if (directory && indexed?.gitlink) continue;
+        const ancestor = directory || !indexed ? ancestors.get(pathKey) : undefined;
+        const scratch = indexed?.name ?? ancestor ?? child(dir.scratch, gitName(item.name));
+        if (!directory && (indexed !== undefined || item.name === '.gitattributes' || item.name === '.gitignore')) {
           if (item.isFile()) {
             if (await source.snapshot(path, join(worktree, scratch), budget)) created.add(scratch);
           } else if (item.isSymbolicLink() && indexed !== undefined) {
             throw new Error('The diff viewer cannot mirror a tracked symbolic link.');
           }
         }
-        if (!item.isDirectory() && indexed === undefined && (item.isFile() || item.isSymbolicLink())) {
-          candidates.push({path, scratch, directory: false});
+        if (directory || (indexed === undefined && (item.isFile() || item.isSymbolicLink()))) {
+          const query = directory && ancestor !== undefined ? undefined : `./${scratch}${directory ? '/' : ''}`;
+          if (query) queries.push(query);
+          candidates.push({path, scratch, directory, query});
         }
       }
       for (const name of variants) {
@@ -309,13 +313,13 @@ async function snapshotWorktree(source: SourceTree, worktree: string, git: Git, 
       }
     }
     if (!candidates.length) break;
-    const queries = candidates.map(item => `./${item.scratch}${item.directory ? '/' : ''}`);
-    const output = await git(['check-ignore', '--no-index', '-z', '--stdin'], Buffer.from(`${queries.join('\0')}\0`), true);
-    const ignored = new Set(output.split('\0'));
+    const output = queries.length
+      ? await git(['check-ignore', '--no-index', '-z', '--stdin'], Buffer.from(`${queries.join('\0')}\0`), true)
+      : '';
+    const ignored = output ? new Set(output.split('\0')) : undefined;
     level = [];
-    for (let i = 0; i < candidates.length; i++) {
-      const {path, scratch, directory} = candidates[i];
-      if (ignored.has(queries[i]) && !(directory && ancestors.has(key(path)))) continue;
+    for (const {path, scratch, directory, query} of candidates) {
+      if (query && ignored?.has(query)) continue;
       if (directory) {
         await mkdir(join(worktree, scratch)).catch((error: NodeJS.ErrnoException) => {
           throw error.code === 'EEXIST' ? new Error(unrepresentable) : error;

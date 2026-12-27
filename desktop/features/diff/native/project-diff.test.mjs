@@ -80,6 +80,24 @@ test('compares HEAD, index and working files separately without changing the che
   assert.deepEqual(result.untracked, ['new file.txt']);
 });
 
+test('mirrors tracked descendants of ignored folders while filtering new siblings and children', async t => {
+  const {project} = await fixture(t);
+  await mkdir(join(project, 'build'));
+  await tracked(project, 'build/schedule.txt');
+  await writeFile(join(project, '.git', 'info', 'exclude'), 'build/\n*.tmp\n');
+  await writeFile(join(project, 'build', 'schedule.txt'), 'Dock at 09:00\n');
+  await writeFile(join(project, 'build', 'hidden.txt'), 'ignored\n');
+  await writeFile(join(project, 'hidden.tmp'), 'ignored\n');
+  await mkdir(join(project, 'notes'));
+  await writeFile(join(project, 'notes', '.gitignore'), '!keep.tmp\n');
+  await writeFile(join(project, 'notes', 'keep.tmp'), 'visible\n');
+  await writeFile(join(project, 'notes', 'drop.tmp'), 'ignored\n');
+
+  const diff = await readProjectDiff(project);
+  assert.match(diff.unstaged.patch, /-Dock at 07:30\n\+Dock at 09:00\n/);
+  assert.deepEqual(diff.untracked.sort(), ['notes/.gitignore', 'notes/keep.tmp']);
+});
+
 test('reports rename paths, binary status and a recreated untracked path independently', async t => {
   const {project} = await fixture(t);
   const previousPath = isWindows ? 'original name.txt' : 'original\tname\n.txt';
