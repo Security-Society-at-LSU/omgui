@@ -1,7 +1,7 @@
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {basename, join} from 'node:path';
 import {toolchains} from '../doctor/index.ts';
 import {readPins} from '../doctor/install.ts';
 import {models} from './models.ts';
@@ -11,8 +11,8 @@ export function formal(root: string) {
   const tools = toolchains(readPins(root), ['lean', 'java', 'tla'], false);
   for (const tool of tools) if (!tool.ok) throw new Error(`${tool.name}: ${tool.problem}`);
   const [lean, java, tla] = tools;
-  const run = (id: string, command: string, args: string[], success?: string) => {
-    const result = spawnSync(command, args, {cwd: root, encoding: 'utf8'});
+  const run = (id: string, command: string, args: string[], success?: string, cwd = root) => {
+    const result = spawnSync(command, args, {cwd, encoding: 'utf8'});
     if (result.error) throw result.error;
     const output = result.stdout + result.stderr;
     const passed = result.status === 0 && (!success || output.includes(success));
@@ -22,7 +22,7 @@ export function formal(root: string) {
   try {
     const results = inputs.map(({id, file, config}) => config
       ? run(id, java.path, ['-cp', tla.path, 'tlc2.TLC', '-workers', '2', '-metadir', join(dir, id),
-        '-noGenerateSpecTE', '-config', config, file], 'No error has been found')
+        '-config', basename(config), basename(file)], 'No error has been found', join(root, 'formal'))
       : run(id, lean.path, [file]));
     return {ok: results.every(result => result.status === 'passed'), results};
   } finally {

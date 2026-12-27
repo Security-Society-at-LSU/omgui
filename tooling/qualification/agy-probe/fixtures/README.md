@@ -14,9 +14,10 @@ Both scripts append categorical lines only; they never log RPC payloads, paths, 
 
 ## Probe arguments and checks
 
-- Arguments are strict: one scenario (`init`, `session-only`, `permissions`, `startup`, `startup-clean`, `prompt-only`) and, for `init`/`session-only` only, `--modes`. Unknown options, extra positionals and other combinations exit non-zero.
+- Arguments are strict: one scenario (`init`, `session-only`, `permissions`, `startup`, `startup-clean`, `prompt-only`, `models`) and, for `init`/`session-only` only, `--modes`. Unknown options, extra positionals and other combinations exit non-zero.
 - `startup-clean` installs no fixtures and fails if either fixture log appears.
 - `permissions` fails unless the agent actually issued at least one `session/request_permission`; an unavailable `PERM_ANSWER` outcome is cancelled, never mapped to the first offered option.
+- `models` sends no prompt. It selects every model the release offers, reloads the session and requires `agy` to report that model, then requires an unknown model to be refused without changing the selection.
 - Any incomplete prompt or non-zero child exit fails the probe.
 - Other environment: `AGY_BIN`, `PROBE_ROOT` (required, must not exist yet and must be outside the current directory), `PROBE_WS`/`PROBE_PRIVATE`/`PROBE_OUTSIDE` (must be new folders under `PROBE_ROOT`), `PERM_ANSWER`, `PROMPT`.
-- Output lines are allowlisted and path-free: `SCENARIO`, `OS`, `LAUNCH`, `INIT`, `SESSION`, `EVENT`, `CLIENT_REFUSED`, `PERMISSION`, `SET_MODE`, `PROMPT_RESULT`, `EXIT`, `PROBE_RESULT`.
+- Output lines are allowlisted and path-free: `SCENARIO`, `OS`, `LAUNCH`, `INIT`, `SESSION`, `EVENT`, `CLIENT_REFUSED`, `PERMISSION`, `SET_MODE`, `MODEL`, `PROMPT_RESULT`, `EXIT`, `PROBE_RESULT`.

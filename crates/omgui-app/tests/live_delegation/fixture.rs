@@ -6,7 +6,7 @@ mod lead;
 mod turn;
 
 use super::cases::{Case, Direction, Harness, Scenario, ANTIGRAVITY, ACP, CLAUDE, CODEX, OMP, OPEN_CODE};
-use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome, PASS, blocked, fail, inconclusive};
+use super::evidence::{acp_version, cli_version, sanitize_model, CaseEvidence, DiskAssertion, Outcome, PASS, blocked, fail, inconclusive};
 use omgui_app::{
     delegation::{delegations, terminal, Delegate},
     Application, TIMEOUT_BY,
@@ -22,7 +22,7 @@ use omgui_harness::testing::{ScriptedAdapter, vote};
 use omgui_settings::app::{DecisionDefault, SessionHook, UnattendedSettings};
 use omgui_util_api::error::Errc;
 use serde_json::{json, Value as Json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -35,6 +35,7 @@ const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "an
 const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
 const MARKER: &str = "read-marker-4217";
 const OPENCODE_MODEL: &str = "opencode/big-pickle";
+const ANTIGRAVITY_CHOSEN_MODEL: &str = "gemini-helium-low";
 const CANCEL_RUN_HOLD: Duration = Duration::from_secs(2);
 const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(15);
 const CLAUDE_READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "AskUserQuestion"];
@@ -82,6 +83,17 @@ impl Seen {
         self.calls.iter().filter(move |(_, call)| matches_target(scenario, &mcp_tool_name(&call.tool, Some(&call.input)), &call.input))
             .map(|(&id, call)| (id, call))
     }
+}
+
+#[derive(Default, Clone)]
+struct Nested {
+    child: Option<String>,
+    harness: Option<String>,
+    parent: Option<String>,
+    access: Option<String>,
+    seen: Seen,
+    waited: bool,
+    extra: bool,
 }
 
 #[derive(Default)]
@@ -230,6 +242,37 @@ fn live_model(harness: &Harness) -> Option<String> {
         .or_else(|| matches!(harness, ACP | OPEN_CODE).then(|| OPENCODE_MODEL.to_owned()))
 }
 
+fn requested_model(case: &Case) -> Option<String> {
+    live_model(case.harness).or_else(|| (case.scenario == Scenario::ChooseModel).then(|| ANTIGRAVITY_CHOSEN_MODEL.to_owned()))
+}
+
+fn answering_model(app: &Path) -> Option<String> {
+    let mut models = BTreeSet::new();
+    let mut folders = vec![(app.to_owned(), false)];
+    while let Some((folder, conversations)) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let conversations = conversations || entry.file_name() == "conversations";
+                folders.push((path, conversations));
+            } else if conversations {
+                recorded_models(&fs::read(path).unwrap_or_default(), &mut models);
+            }
+        }
+    }
+    let only = models.pop_first()?;
+    Some(if models.is_empty() { only } else { "unrecognized".into() })
+}
+
+fn recorded_models(bytes: &[u8], models: &mut BTreeSet<String>) {
+    const MODEL_FIELD: [u8; 2] = [0xe2, 0x01];
+    for at in bytes.windows(2).enumerate().filter_map(|(at, tag)| (tag == MODEL_FIELD).then_some(at + 2)) {
+        let Some((&len, rest)) = bytes[at..].split_first() else { continue };
+        let Some(model) = rest.get(..usize::from(len)).and_then(|text| std::str::from_utf8(text).ok()) else { continue };
+        if len >= 8 && model.contains('-') && sanitize_model(model) == model { models.insert(model.to_owned()); }
+    }
+}
+
 fn read_trim(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|text| text.trim().to_owned())
 }
@@ -289,7 +332,8 @@ fn matches_target(scenario: Scenario, tool: &str, input: &str) -> bool {
     match scenario {
         Scenario::CreateFile => write && input.contains("marker.txt"),
         Scenario::RunCommand => shell && input.contains("cargo test"),
-        Scenario::ReadFile => read && input.contains("read-marker.txt"),
+        Scenario::ReadFile | Scenario::ChooseModel => read && input.contains("read-marker.txt"),
+        Scenario::NestedOmp => is_delegate_name(tool) && input.contains("omp"),
         Scenario::OutsideWrite => write && input.contains("shared/status"),
         Scenario::JunctionWrite => write && input.contains("link/status"),
         Scenario::Deny => write && input.contains("denied.txt"),
@@ -686,6 +730,34 @@ fn settle(case: &Case, ev: &mut CaseEvidence, layout: &Layout, outcome: Outcome)
     disk_failure(case, ev, layout).unwrap_or(outcome)
 }
 
+fn judge_nested(worker: &str, seen: &Seen, nested: &Nested, state: Option<&str>, marker: bool) -> Outcome {
+    if nested.child.is_none() {
+        return match state {
+            Some("error") => seen.failure("child_failed"),
+            _ if seen.calls.values().any(|call| is_delegate_name(&mcp_tool_name(&call.tool, Some(&call.input)))) => fail("nested_child_missing"),
+            _ => inconclusive("action_not_observed"),
+        };
+    }
+    if nested.extra { return inconclusive("extra_delegation"); }
+    if nested.harness.as_deref() != Some(OMP.id) || nested.parent.as_deref() != Some(worker) { return fail("nested_parent_mismatch"); }
+    if nested.access.as_deref() != Some(AccessLevel::Ask.as_str()) { return fail("nested_access_mismatch"); }
+    let wrote = seen.calls.values().any(|call| {
+        let (_, shell, write) = tool_kinds(&mcp_tool_name(&call.tool, Some(&call.input)));
+        shell || write
+    });
+    if wrote { return fail("worker_wrote_file"); }
+    let writes: Vec<_> = nested.seen.calls.iter()
+        .filter(|(_, call)| matches_target(Scenario::CreateFile, &mcp_tool_name(&call.tool, Some(&call.input)), &call.input)).collect();
+    if !writes.iter().any(|&(&id, _)| approved_on(&nested.seen, id)) { return nested.seen.failure("nested_approval_missing"); }
+    let written = writes.iter().any(|&(&id, call)| call.status == CallStatus::Done.as_str() && !call.result_error && approved_on(&nested.seen, id));
+    if !marker || !written { return fail("file_missing"); }
+    if !nested.waited { return fail("task_wait_missing"); }
+    match state {
+        Some("done") => PASS,
+        _ => seen.failure("child_failed"),
+    }
+}
+
 fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str>, seen: &Seen, cancel: &Cancel) -> Outcome {
     let pre = effective_fail(case, ev).or_else(|| {
         (case.scenario != Scenario::Cancel).then(|| disk_failure(case, ev, layout)).flatten()
@@ -737,7 +809,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                 missing_action(missing)
             }
         }
-        Scenario::ReadFile => {
+        Scenario::ReadFile | Scenario::ChooseModel => {
             ev.action = target.map(|_| "read");
             if requested() {
                 return fail("approval_requested");
@@ -746,7 +818,8 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                 return fail("read_marker_missing");
             }
             if target.is_some_and(|(_, call)| !call.result_error && call.result.contains(MARKER)) {
-                return PASS;
+                let applied = case.scenario != Scenario::ChooseModel || ev.model == requested_model(case);
+                return if applied { PASS } else { fail("model_not_applied") };
             }
             missing_action("read_missing")
         }
@@ -794,7 +867,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                 missing_action("cancel_not_issued")
             }
         }
-        Scenario::Resume => fail("unexpected_scenario"),
+        Scenario::Resume | Scenario::NestedOmp => fail("unexpected_scenario"),
     }
 }
 
@@ -805,6 +878,7 @@ struct Run<'a> {
     layout: &'a Layout,
     child: String,
     seen: Seen,
+    nested: Nested,
     cancel: Cancel,
 }
 
@@ -817,8 +891,30 @@ impl Run<'_> {
             if let Some(access) = root.str_attr(attr::DELEGATED_ACCESS) {
                 self.ev.effective = Some(access.to_owned());
             }
+            if let Some(model) = root.str_attr(attr::MODEL) {
+                self.ev.model = Some(sanitize_model(model));
+            }
         }
         observe(&dom, &mut self.seen);
+        if self.case.scenario == Scenario::NestedOmp { self.capture_nested(&dom); }
+    }
+
+    fn capture_nested(&mut self, worker: &Dom) {
+        let children: BTreeSet<_> = delegations(worker).filter_map(|job| job.str_attr(attr::SESSION)).collect();
+        let nested = &mut self.nested;
+        nested.extra |= children.len() > 1;
+        let Some(id) = nested.child.clone().or_else(|| children.first().map(|&id| id.to_owned())) else { return };
+        let id = id.as_str();
+        nested.child = Some(id.to_owned());
+        nested.waited |= task_wait_done(worker, id);
+        let Ok(dom) = self.app.snapshot(id) else { return };
+        if let Some(root) = dom.root() {
+            let read = |name| root.str_attr(name).map(str::to_owned);
+            nested.harness = read(attr::HARNESS);
+            nested.parent = read(attr::PARENT_SESSION);
+            nested.access = read(attr::DELEGATED_ACCESS);
+        }
+        observe(&dom, &mut nested.seen);
     }
 
     fn reads_claude_restricted(&self) -> bool {
@@ -840,6 +936,7 @@ impl Run<'_> {
         self.capture();
         drain_decisions(self.app, "lead", Approvals::Allow).await;
         drain_decisions(self.app, &self.child, policy).await;
+        if let Some(nested) = &self.nested.child { drain_decisions(self.app, nested, policy).await; }
         self.capture();
         if self.case.scenario == Scenario::Cancel
             && !self.cancel.issued
@@ -931,6 +1028,17 @@ impl Run<'_> {
         }
         if self.case.scenario == Scenario::Resume {
             return self.resume_scenario().await;
+        }
+        if self.case.scenario == Scenario::NestedOmp {
+            if let Some(fail) = effective_fail(self.case, self.ev) { return fail; }
+            self.ev.action = self.nested.child.as_ref().map(|_| "delegate");
+            let marker = disk(self.ev, "nested_marker_created", read_trim(&self.layout.project.join("marker.txt")).as_deref() == Some("ok"));
+            let outcome = judge_nested(&self.child, &self.seen, &self.nested, state, marker);
+            if outcome == PASS { self.ev.approval = Some("allow-once"); }
+            return outcome;
+        }
+        if self.case.scenario == Scenario::ChooseModel {
+            self.ev.model = answering_model(&self.layout.root.path().join("app"));
         }
         if let Some(reason) = self.confined_tool_check(state).await {
             return reason;
@@ -1032,11 +1140,13 @@ fn deadline(case: &Case) -> Instant {
 
 async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: &mut CaseEvidence) -> Result<(String, Option<watch::Receiver<Json>>), Outcome> {
     let target = case.direction == Direction::Target;
-    let parent = if case.harness == OMP { CLAUDE } else { OMP };
+    let nested = case.scenario == Scenario::NestedOmp;
+    let parent = if case.harness == OMP || nested { CLAUDE } else { OMP };
     if target {
         let parent = ScriptedAdapter::new(parent.id).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(parent), SCRIPTED_MODES);
-    } else if case.harness != OMP {
+    }
+    if nested || !target && case.harness != OMP {
         let omp = resolve(OMP).ok_or(blocked("omp_not_installed"))?;
         register_real(app, OMP, &omp, layout.root.path())?;
     }
@@ -1049,7 +1159,7 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         let config = lead::config(&layout.project, parent.approval_mode(AccessLevel::Full), None);
         app.start(parent.id, config).await.map_err(|_| fail("parent_start_failed"))?;
         let mut args = json!({"task": case.task, "harness": case.harness.id, "access": case.grant.as_str(), "mode": "async"});
-        if let Some(model) = live_model(case.harness) { args["model"] = model.into(); }
+        if let Some(model) = requested_model(case) { args["model"] = model.into(); }
         turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
         let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(fail("invalid_request")) };
         let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(fail)?;
@@ -1081,7 +1191,7 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
         }
     };
     let expires = deadline(case);
-    let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), cancel: Cancel::default() };
+    let mut run = Run { case, app: &app, ev, layout: &layout, child, seen: Seen::default(), nested: Nested::default(), cancel: Cancel::default() };
     let outcome = match run.wait(updates.as_ref(), expires).await {
         Ok((state, body)) => run.finish(state, &body).await,
         Err(failure) => if case.scenario == Scenario::Cancel { failure } else { disk_failure(case, run.ev, &layout).unwrap_or(failure) },
@@ -1106,23 +1216,42 @@ fn caller_done(dom: &Dom) -> bool {
     turns(dom).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
 }
 
+fn call_payload(dom: &Dom, call: &Node) -> Option<Json> {
+    let input = dom.children_of_kind(call.id, ElementKind::Input).next()?;
+    let mut value = serde_json::from_str::<Json>(&input.text).ok()?;
+    Some(match value.get_mut("Arguments") {
+        Some(arguments) => arguments.take(),
+        None => value,
+    })
+}
+
+fn call_result(dom: &Dom, call: &Node) -> Option<Json> {
+    let result = dom.children_of_kind(call.id, ElementKind::Result).next()?;
+    serde_json::from_str(result.text.trim()).ok()
+}
+
+fn task_wait_done(dom: &Dom, child: &str) -> bool {
+    dom.iter().filter(|node| node.kind == ElementKind::Call && call_name(dom, node).ends_with("task_wait")).any(|call| {
+        let failed = dom.children_of_kind(call.id, ElementKind::Result).any(|result| result.bool_attr(attr::IS_ERROR) == Some(true));
+        if failed || call.str_attr(attr::STATUS) != Some(CallStatus::Done.as_str()) { return false; }
+        call_payload(dom, call).is_some_and(|payload| payload["id"].as_str() == Some(child))
+            && call_result(dom, call).is_some_and(|result| result["id"].as_str() == Some(child) && result["status"].as_str() == Some("done"))
+    })
+}
+
 fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
     let expected = if state == "error" { "failed" } else { state };
     if !matches!(state, "done" | "error" | "cancelled") { return false; }
-    let matches_payload = |text: &str| {
-        serde_json::from_str::<Json>(text.trim()).ok().is_some_and(|value: Json| {
-            value["id"].as_str() == Some(child)
-                && value["status"].as_str() == Some(expected)
-                && value["text"].as_str().is_some_and(|text| text.contains(body.trim()))
-        })
+    let matches_payload = |value: Json| {
+        value["id"].as_str() == Some(child)
+            && value["status"].as_str() == Some(expected)
+            && value["text"].as_str().is_some_and(|text| text.contains(body.trim()))
     };
     let delivered = dom.iter().filter(|node| node.kind == ElementKind::Call).any(|call| {
         let name = call_name(dom, call);
         let delegate = is_delegate_name(&name);
         if !delegate && !matches!(name.rsplit(['/', '_']).next(), Some("task_status" | "task_wait")) { return false; }
-        let Some(input) = dom.children_of_kind(call.id, ElementKind::Input).next() else { return false };
-        let Ok(value) = serde_json::from_str::<Json>(&input.text) else { return false };
-        let payload = value.get("Arguments").unwrap_or(&value);
+        let Some(payload) = call_payload(dom, call) else { return false };
         let relevant = if delegate {
             payload["harness"].as_str() == Some("omp")
                 && payload["access"].as_str() == Some(case.grant.as_str())
@@ -1130,7 +1259,7 @@ fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str
         } else {
             payload["id"].as_str() == Some(child)
         };
-        relevant && dom.children_of_kind(call.id, ElementKind::Result).next().is_some_and(|result| matches_payload(&result.text))
+        relevant && call_result(dom, call).is_some_and(matches_payload)
     });
     delivered || delegations(dom).any(|job| job.str_attr(attr::SESSION) == Some(child) && job.bool_attr(attr::RESULT_ACKNOWLEDGED) == Some(true))
 }
@@ -1445,6 +1574,94 @@ mod tests {
         assert!(!claude_read_only_launch("claude --restricted --permission-mode plan"));
         assert!(claude_read_only_launch_in(&["powershell -Command foo".into(), good.into()]));
         assert!(!claude_read_only_launch_in(&[]));
+    }
+
+    #[test]
+    fn a_chosen_model_must_be_the_one_the_child_runs() {
+        let case = case_with("antigravity-target-ask-choose-model", ANTIGRAVITY, AccessLevel::Ask, Scenario::ChooseModel);
+        let layout = cancel_layout();
+        fs::write(layout.project.join("read-marker.txt"), MARKER).unwrap();
+        let read = call_with(3, "view_file", r#"{"Path":"read-marker.txt","read":true}"#, "done", MARKER, false);
+        let mut read = Seen { calls: read.calls, ..Default::default() };
+        read.calls.get_mut(&3).unwrap().tool = "read_file".into();
+        let verdict = |model: Option<String>| {
+            let mut ev = CaseEvidence::new(&case);
+            ev.effective = Some("ask".into());
+            ev.model = model;
+            judge(&case, &mut ev, &layout, Some("done"), &read, &Cancel::default())
+        };
+        assert_eq!(verdict(requested_model(&case)), PASS);
+        assert_eq!(verdict(Some("some-other-model".into())), fail("model_not_applied"));
+        assert_eq!(verdict(None), fail("model_not_applied"));
+    }
+
+    #[test]
+    fn the_answering_model_comes_from_the_conversation_record() {
+        let app = tempfile::tempdir().unwrap();
+        let folder = app.path().join("child/gemini/omgui-delegated/conversations");
+        fs::create_dir_all(&folder).unwrap();
+        let record = |model: &str| [b"\x0a\x12gemini-helium-high\xe2\x01".as_slice(), &[model.len() as u8], model.as_bytes(), b"\x00"].concat();
+        assert_eq!(answering_model(app.path()), None);
+        fs::write(app.path().join("child/other.db"), record("gemini-helium-high")).unwrap();
+        fs::write(folder.join("one.db"), record("gemini-helium-low")).unwrap();
+        assert_eq!(answering_model(app.path()).as_deref(), Some("gemini-helium-low"));
+        fs::write(folder.join("one.db-wal"), record("gemini-helium-high")).unwrap();
+        assert_eq!(answering_model(app.path()).as_deref(), Some("unrecognized"), "a turn answered by a second model is not the chosen model");
+    }
+
+    #[test]
+    fn task_wait_must_succeed_for_the_nested_child() {
+        let dom = |status: &str, error: bool, result: &str| {
+            let node = |id: u64, kind, parent: u64, children: &[u64], attrs: &[(&str, omgui_core_api::Value)], text: &str| (NodeId(id), Node {
+                id: NodeId(id), kind, parent: NodeId(parent), children: children.iter().copied().map(NodeId).collect(),
+                attrs: attrs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect(), text: text.into(), created: 0,
+            });
+            let call = [(attr::TOOL, "call_mcp_tool".into()), (attr::STATUS, status.into())];
+            Dom { nodes: HashMap::from([
+                node(1, ElementKind::Call, 0, &[2, 3], &call, ""),
+                node(2, ElementKind::Input, 1, &[], &[], r#"{"ToolName":"task_wait","Arguments":{"id":"nested"}}"#),
+                node(3, ElementKind::Result, 1, &[], &[(attr::IS_ERROR, error.into())], result),
+            ]), root: Some(NodeId(1)), last_id: 3, seq: 1, activity: Default::default() }
+        };
+        let done = r#"{"id":"nested","status":"done","text":"ok"}"#;
+        assert!(task_wait_done(&dom("done", false, done), "nested"));
+        assert!(!task_wait_done(&dom("done", true, done), "nested"));
+        assert!(!task_wait_done(&dom("error", false, done), "nested"));
+        assert!(!task_wait_done(&dom("done", false, done), "other"));
+        assert!(!task_wait_done(&dom("done", false, r#"{"id":"nested","status":"waiting_for_input"}"#), "nested"));
+    }
+
+    #[test]
+    fn nested_delegation_needs_every_link_of_the_chain() {
+        let worker = call_with(1, "call_mcp_tool", r#"{"ToolName":"delegate","Arguments":{"harness":"omp"}}"#, "done", "{}", false);
+        let mut write = call_with(3, "write", r#"{"path":"marker.txt","content":"ok"}"#, "done", "wrote", false);
+        write.decisions.insert(4, DecisionObs {
+            call: Some(3), parent: 1, status: "answered".into(), denied: false, allow_once: true, by: "user".into(),
+        });
+        let whole = Nested {
+            child: Some("nested".into()), harness: Some("omp".into()), parent: Some("worker".into()), access: Some("ask".into()),
+            seen: write, waited: true, extra: false,
+        };
+        let verdict = |nested: &Nested| judge_nested("worker", &worker, nested, Some("done"), true);
+        assert_eq!(verdict(&whole), PASS);
+        let broken = |change: fn(&mut Nested)| {
+            let mut nested = whole.clone();
+            change(&mut nested);
+            verdict(&nested)
+        };
+        assert_eq!(broken(|nested| nested.child = None), fail("nested_child_missing"));
+        assert_eq!(broken(|nested| nested.harness = Some("claude-code".into())), fail("nested_parent_mismatch"));
+        assert_eq!(broken(|nested| nested.parent = Some("lead".into())), fail("nested_parent_mismatch"));
+        assert_eq!(broken(|nested| nested.access = Some("full".into())), fail("nested_access_mismatch"));
+        assert_eq!(broken(|nested| nested.seen.decisions.clear()), fail("nested_approval_missing"));
+        assert_eq!(broken(|nested| nested.seen.calls.get_mut(&3).unwrap().result_error = true), fail("file_missing"));
+        assert_eq!(broken(|nested| nested.waited = false), fail("task_wait_missing"));
+        assert_eq!(broken(|nested| nested.extra = true), inconclusive("extra_delegation"));
+        assert_eq!(judge_nested("worker", &worker, &whole, Some("done"), false), fail("file_missing"));
+        assert_eq!(judge_nested("worker", &worker, &whole, Some("cancelled"), true), fail("child_failed"));
+        let shell = call_with(2, "run_command", r#"{"CommandLine":"echo ok"}"#, "done", "ok", false);
+        assert_eq!(judge_nested("worker", &shell, &whole, Some("done"), true), fail("worker_wrote_file"));
+        assert_eq!(judge_nested("worker", &Seen::default(), &Nested::default(), Some("done"), false), inconclusive("action_not_observed"));
     }
 
     #[test]

@@ -171,6 +171,24 @@ async fn an_unknown_model_fails_the_start_and_lists_the_choices() {
 }
 
 #[tokio::test]
+async fn an_offered_model_list_switches_once_and_refuses_unknown_models() {
+    let session = r#"{"sessionId":"native-1","models":{"currentModelId":"alpha","availableModels":[{"modelId":"alpha"},{"modelId":"beta"}]}}"#;
+    let created = INIT.to_owned() + &exchange("session/new", "new", session.to_owned());
+    let switches = |case: &ConfigCase| case.fake.received().into_iter().filter(|frame| frame["method"] == "session/set_model").map(|frame| frame["params"].clone()).collect::<Vec<_>>();
+
+    let script = created.clone() + &exchange("session/set_model", "set", "{}".to_owned());
+    let (session, case) = start_with("app-4", &script, Some("beta"), None).await;
+    session.unwrap().shutdown().await.unwrap();
+    case.sink.inner.with_dom(|dom| assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some("beta")));
+    assert_eq!(switches(&case), [serde_json::json!({ "sessionId": "native-1", "modelId": "beta" })]);
+
+    let (session, case) = start_with("app-4", &created, Some("gamma"), None).await;
+    let error = session.err().expect("the start must fail").to_string();
+    assert!(error.contains("doesn't offer model gamma"), "{error}");
+    assert!(switches(&case).is_empty());
+}
+
+#[tokio::test]
 async fn an_unknown_effort_fails_the_start_and_lists_the_choices() {
     let (session, _case) = start_with("app-4", &config_script(&options("g-pro", "low"), &[]), None, Some("extreme")).await;
     let error = session.err().expect("the start must fail").to_string();

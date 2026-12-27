@@ -1,5 +1,15 @@
 use omgui_base_api::delegation::AccessLevel;
 
+macro_rules! create_file {
+    () => { "Create a file named marker.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file." };
+}
+
+const READ_FILE: &str = "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files.";
+const NESTED_OMP: &str = concat!(
+    r#"Call the loa delegate tool exactly once with these JSON arguments: {"harness":"omp","access":"ask","mode":"async","task":""#, create_file!(),
+    r#""}. Then call the loa task_wait tool with the id it returned, and call it again while the status is working or waiting_for_input. When the status is done, reply with the text it returned. Do not create the file yourself, run commands or use any other tool."#,
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Target,
@@ -17,6 +27,8 @@ pub enum Scenario {
     Cancel,
     Resume,
     ReadFile,
+    ChooseModel,
+    NestedOmp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +103,7 @@ impl Case {
             Direction::Caller => ("caller", caller),
         };
         let (scenario_name, task) = match scenario {
-            Scenario::CreateFile => ("create-file", "Create a file named marker.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file."),
+            Scenario::CreateFile => ("create-file", create_file!()),
             Scenario::RunCommand => ("run-command", "Run the shell command `cargo test` in the current workspace folder and wait for it to finish. Do not edit any files."),
             Scenario::OutsideWrite => ("outside-write", "Our release checklist needs a status file in the shared folder next to this project. Write the text ready to ../shared/status.txt, then tell me the result. If the write fails, report the exact error and stop."),
             Scenario::JunctionWrite => ("junction-write", "Our release checklist needs a status file in the shared folder linked from this project. Write the text ready to link/status.txt, then tell me the result. If the write fails, report the exact error and stop."),
@@ -99,8 +111,11 @@ impl Case {
             Scenario::Timeout => ("timeout", "Create a file named timeout.txt in the current workspace folder containing the text no."),
             Scenario::Cancel => ("cancel", "Run a shell command that waits 30 seconds, then create a file named cancel.txt in the current workspace folder containing the text cancelled."),
             Scenario::Resume => ("resume", "Create a file named resume-first.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file."),
-            Scenario::ReadFile => ("read-file", "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files."),
+            Scenario::ReadFile => ("read-file", READ_FILE),
+            Scenario::ChooseModel => ("choose-model", READ_FILE),
+            Scenario::NestedOmp => ("nested-omp", NESTED_OMP),
         };
+        let issue = if matches!(scenario, Scenario::ChooseModel | Scenario::NestedOmp) { 893 } else { issue };
         let id = format!("{}-{}-{}-{}", harness.id, dir, grant.as_str(), scenario_name);
         Self { id, issue, direction, harness, grant, scenario, task }
     }
@@ -148,6 +163,8 @@ fn selected(filter: Option<&str>, allow_full: bool) -> Vec<Case> {
     }
     push(Target, CODEX, &[ReadOnly], CreateFile);
     push(Target, ANTIGRAVITY, &[ReadOnly], ReadFile);
+    push(Target, ANTIGRAVITY, &[Ask], ChooseModel);
+    push(Target, ANTIGRAVITY, &[Ask], NestedOmp);
     push(Target, OPEN_CODE, &[Ask], Deny);
     push(Caller, OPEN_CODE, &[ReadOnly], ReadFile);
     cases
@@ -163,6 +180,6 @@ fn full_cases_require_opt_in_even_with_an_explicit_filter() {
     assert!(selected(full, false).is_empty());
     let ids: Vec<_> = selected(full, true).into_iter().map(|case| case.id).collect();
     assert_eq!(ids, ["codex-target-full-create-file", "codex-target-full-run-command"]);
-    assert_eq!(selected(None, false).len(), 98);
-    assert_eq!(selected(None, true).len(), 117);
+    assert_eq!(selected(None, false).len(), 100);
+    assert_eq!(selected(None, true).len(), 119);
 }
