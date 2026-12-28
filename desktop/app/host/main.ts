@@ -27,7 +27,7 @@ import type {Tile} from '../../features/tiling/shared/api';
 import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
 import type {MermaidPreview} from '../../features/mermaid/shared/api';
-import type {ActionPolicy, ClientHandle, DesktopHandle} from './api';
+import {watchMainRenderer, type ActionPolicy, type ClientHandle, type DesktopHandle} from './api';
 import {
   assertRendererSender, MAX_LAYOUT_BYTES, parseStoredLayout,
   bridgeRequests, HARNESSES_CHANGED_CHANNEL, RENDERER_URL_ARG, requests,
@@ -526,13 +526,13 @@ async function start(): Promise<void> {
       }
     });
   }
-  registerAccounts(handle, native, dataDir, {
+  const releaseAccounts = registerAccounts(handle, native, dataDir, {
     openExternal: url => shell.openExternal(url),
     writeClipboard: text => clipboard.writeText(text),
   });
   registerSessionControls(handle, native, dataDir);
   registerSessionActivity(handle, native, dataDir, chooseExecutable);
-  const {takeMicrophone, release: releaseVoice} = registerVoice(handle, native, dataDir);
+  const {takeMicrophone, release: releaseVoice, releaseWindow: releaseCapture} = registerVoice(handle, native, dataDir);
   rendererSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(permission === 'media' && contents === mainWindow?.webContents &&
       details.isMainFrame && details.requestingUrl === expectedURL && 'mediaTypes' in details &&
@@ -556,7 +556,7 @@ async function start(): Promise<void> {
   registerUsage(handle, native, dataDir);
   const preferencesProject = registerPreferences(handle, native, dataDir);
   registerDomainScreens(handle, native, dataDir, preferencesProject, (window, options) => dialog.showMessageBox(window, options));
-  const profiles = registerProfiles(handle, native, dataDir, folder => shell.openPath(folder), {
+  const releaseProfiles = registerProfiles(handle, native, dataDir, folder => shell.openPath(folder), {
     showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
     showOpenDialog: (window, options) => dialog.showOpenDialog(window, options),
     showMessageBox: (window, options) => dialog.showMessageBox(window, options),
@@ -574,7 +574,7 @@ async function start(): Promise<void> {
   registerProjects(handle, native, dataDir, (window) => chooseFolder(window));
   registerFiles(handle, native, resolveRoot);
   registerDiff(handle, native, resolveRoot);
-  const bindTerminal = registerTerminal(handle, resolveRoot);
+  const releaseDesktopTerminal = registerTerminal(handle, resolveRoot);
   registerSurfaces(handle, native, dataDir, {
     chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
@@ -862,9 +862,10 @@ async function start(): Promise<void> {
     const contents = window.webContents;
     rendererContents.classify(contents.id, 'main');
     const mainPlacement = placement?.attachMainWindow(window, restoredMain);
-    profiles.watchWindow(window);
+    watchMainRenderer(window, {
+      accounts: releaseAccounts, profiles: releaseProfiles, terminal: releaseDesktopTerminal, voice: releaseCapture, notes: resetNotesClose,
+    });
     bindWindowTheme(window, false, {hasSavedPlacement: () => mainPlacement?.hasSavedOrModified() ?? false});
-    bindTerminal(window);
     let dismissed = false;
     window.on("show", () => { dismissed = false; });
     window.on("close", event => {
@@ -884,7 +885,6 @@ async function start(): Promise<void> {
       }
     });
     window.on("closed", () => {
-      resetNotesClose();
       closingApproved = false;
       releaseShells(window);
       releasePeers(window);
@@ -900,10 +900,6 @@ async function start(): Promise<void> {
         }
       });
     }
-    contents.on("render-process-gone", resetNotesClose);
-    contents.on("did-start-navigation", details => {
-      if (details.isMainFrame && !details.isSameDocument) resetNotesClose();
-    });
     const readiness = bridgeRequests.notesCloseReady;
     contents.ipc.on(readiness.channel, (event, ...args: unknown[]) => {
       let registered = false;

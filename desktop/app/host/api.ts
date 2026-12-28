@@ -59,3 +59,33 @@ export function browserActions(window: () => BrowserWindow, prepareSwitch: () =>
     },
   };
 }
+
+export function watchMainRenderer(window: BrowserWindow, release: {
+  accounts(window: BrowserWindow): void;
+  profiles(id: number): void;
+  terminal(window: BrowserWindow): void;
+  voice(window: BrowserWindow): void;
+  notes(): void;
+}) {
+  const contents = window.webContents;
+  const id = contents.id;
+  const destroyed = () => {
+    release.terminal(window);
+    release.voice(window);
+    release.accounts(window);
+  };
+  const closed = () => {
+    release.profiles(id);
+    release.notes();
+  };
+  const reset = () => { closed(); destroyed(); };
+  window.once('closed', closed);
+  contents.once('destroyed', destroyed);
+  contents.on('render-process-gone', reset);
+  contents.on('did-start-navigation', event => {
+    if (!event.isMainFrame) return;
+    if (!event.isSameDocument) return reset();
+    release.profiles(id);
+    release.accounts(window);
+  });
+}

@@ -10,7 +10,6 @@ interface Owner {
   admitted: Promise<void>;
   microphone: 'native' | 'pending' | 'ready' | 'used';
   stopping?: Promise<VoiceStatus | null>;
-  detach(): void;
 }
 
 interface BrowserVoice {
@@ -36,7 +35,6 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
   }
 
   function release(capture: Owner): void {
-    capture.detach();
     if (owner === capture) owner = undefined;
   }
 
@@ -52,27 +50,12 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
   handle(voiceRequests.voiceStart, async (window, session, token, offer?: string) => {
     if (!window.isFocused()) throw new Error('Focus the main desktop window before starting live voice');
     if (owner) throw new Error('The microphone is in use by another session');
-    const contents = window.webContents;
-    const cleanup = () => {
-      void stop(capture).catch(() => {});
-    };
-    const navigate = ({isMainFrame, isSameDocument}: {isMainFrame: boolean; isSameDocument: boolean}) => {
-      if (isMainFrame && !isSameDocument) cleanup();
-    };
     const capture: Owner = {
       window, session, token,
       microphone: offer ? 'pending' : 'native',
       admitted: Promise.resolve().then(() => native.voiceStart(dataDir, session, token, offer)),
-      detach() {
-        contents.removeListener('render-process-gone', cleanup);
-        contents.removeListener('destroyed', cleanup);
-        contents.removeListener('did-start-navigation', navigate);
-      },
     };
     owner = capture;
-    contents.once('render-process-gone', cleanup);
-    contents.once('destroyed', cleanup);
-    contents.on('did-start-navigation', navigate);
     try {
       await capture.admitted;
     } catch (error) {
@@ -136,6 +119,9 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
           !owner.window.isFocused()) return false;
       owner.microphone = 'used';
       return true;
+    },
+    releaseWindow(window: BrowserWindow) {
+      if (owner?.window === window) void stop(owner).catch(() => {});
     },
     release(client: object) {
       const capture = voices.get(client);

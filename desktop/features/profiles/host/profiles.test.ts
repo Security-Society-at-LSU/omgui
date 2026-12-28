@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
+import {watchMainRenderer} from '../../../app/host/api';
 import type {Request} from '../../../app/shared/request';
 import type {ProfileButton} from '../shared/api';
 import {registerProfiles, shownShellCommand, type ButtonPlanOptions, type ProfileDialogs, type ProfilesNative} from './profiles';
@@ -544,20 +545,28 @@ test('window close, renderer loss and main-frame navigation release every plan',
     return {win: win as unknown as BrowserWindow, events: {window: win, web}};
   }
 
-  for (const kind of ['closed', 'render-process-gone', 'navigation'] as const) {
+  for (const kind of ['closed', 'render-process-gone', 'navigation', 'same-document'] as const) {
     const profilesFinishButton = mock.fn(async () => {});
     const {callFrom, profiles} = setup({
       profilesPrepareButton: async () => shellPlan(),
       profilesFinishButton,
     });
     const fake = fakeWindow(20);
-    profiles.watchWindow(fake.win);
+    watchMainRenderer(fake.win, {profiles, accounts() {}, voice() {}, terminal() {}, notes() {}});
     await callFrom(fake.win, 'profilesPrepareButton', 'work', 'run', context);
+    fake.events.web.emit('did-start-navigation', {isMainFrame: false});
+    assert.equal(profilesFinishButton.mock.callCount(), 0);
     if (kind === 'closed') fake.events.window.emit('closed');
     else if (kind === 'render-process-gone') fake.events.web.emit('render-process-gone');
-    else fake.events.web.emit('did-start-navigation', {isMainFrame: true});
+    else fake.events.web.emit('did-start-navigation', {isMainFrame: true, isSameDocument: kind === 'same-document'});
     assert.equal(profilesFinishButton.mock.callCount(), 1, kind);
     await assert.rejects(callFrom(fake.win, 'profilesRunButtonShell', 'plan-1', 0), /Unknown button run/, kind);
+    if (kind === 'render-process-gone') {
+      await callFrom(fake.win, 'profilesPrepareButton', 'work', 'run', context);
+      fake.events.web.emit('render-process-gone');
+      assert.equal(profilesFinishButton.mock.callCount(), 2);
+      await assert.rejects(callFrom(fake.win, 'profilesRunButtonShell', 'plan-1', 0), /Unknown button run/);
+    }
   }
 });
 

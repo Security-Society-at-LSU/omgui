@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
 import {type VoiceStatus, voiceRequests as requests} from '../shared/api';
-import {browserActions, type DesktopHandle} from '../../../app/host/api';
+import {browserActions, watchMainRenderer, type DesktopHandle} from '../../../app/host/api';
 import {registerVoice} from './voice';
 import type {VoiceNative} from './api';
 
@@ -13,17 +13,17 @@ function harness(native: VoiceNative) {
   const handle: DesktopHandle = <Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
     handlers.set(request.channel, (window, ...args) => run(window, ...request.parse(args)));
   };
-  const {takeMicrophone} = registerVoice(handle, native, '/tmp/omgui-data');
+  const {takeMicrophone, releaseWindow} = registerVoice(handle, native, '/tmp/omgui-data');
   const call = (method: string, window: BrowserWindow, ...args: unknown[]) => {
     const handler = handlers.get(`omgui:${method}`);
     assert.ok(handler);
     return handler(window, ...args);
   };
-  return {call, takeMicrophone};
+  return {call, takeMicrophone, releaseWindow};
 }
 
 function focusedWindow(): BrowserWindow {
-  return {isFocused: () => true, webContents: new EventEmitter()} as unknown as BrowserWindow;
+  return Object.assign(new EventEmitter(), {isFocused: () => true, webContents: new EventEmitter()}) as unknown as BrowserWindow;
 }
 
 const session = 'orchard';
@@ -111,4 +111,43 @@ test('browser voice uses the caller identity for every operation and releases a 
   release(second);
   assert.deepEqual(stopped, [a, b]);
   assert.deepEqual(muted, [b]);
+});
+
+test('a navigation during microphone admission stops once, only when the main document changes', async () => {
+  const stops: string[] = [];
+  let admit!: () => void;
+  const promise = new Promise<void>(resolve => { admit = resolve; });
+  let finish!: () => void;
+  const stopped = new Promise<void>(resolve => { finish = resolve; });
+  const {call, releaseWindow} = harness({
+    voiceAvailable: async () => true,
+    voiceStart: async () => promise,
+    voiceStatus: async () => JSON.stringify(ended),
+    voiceMute: async () => {},
+    voiceStop: async (_, id) => { stops.push(id); finish(); return JSON.stringify(ended); },
+  });
+  const owner = focusedWindow();
+  const contents = owner.webContents as EventEmitter;
+  const events: string[] = [];
+  watchMainRenderer(owner, {
+    voice: releaseWindow, profiles() {}, accounts() {},
+    terminal() { events.push('terminal'); }, notes() { events.push('notes'); },
+  });
+  const starting = call('voiceStart', owner, session, token);
+  contents.emit('did-start-navigation', {isMainFrame: false, isSameDocument: false});
+  contents.emit('did-start-navigation', {isMainFrame: true, isSameDocument: true});
+  assert.deepEqual(events, []);
+  contents.emit('did-start-navigation', {isMainFrame: true, isSameDocument: false});
+  assert.deepEqual(events, ['notes', 'terminal']);
+  await assert.rejects(call('voiceMute', owner, session, token, true), /has ended/);
+  contents.emit('render-process-gone');
+  contents.emit('render-process-gone');
+  contents.emit('destroyed');
+  assert.deepEqual(stops, []);
+  admit();
+  await starting;
+  await stopped;
+  assert.deepEqual(stops, [session]);
+  assert.equal(events.filter(x => x === 'terminal').length, 4);
+  assert.equal(events.filter(x => x === 'notes').length, 3);
 });

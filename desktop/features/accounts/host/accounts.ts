@@ -29,7 +29,6 @@ interface HostLoginSession {
   lastAutoOpenedSeq: number;
   openErrorNote: string | null;
   running: boolean;
-  detach: () => void;
 }
 
 interface HostTicket {
@@ -61,18 +60,11 @@ export function registerAccounts(
   native: AccountsNative,
   dataDir: string,
   deps: AccountsHostDeps,
-): void {
+) {
   const {openExternal, writeClipboard} = deps;
-  const starts = new Map<string, () => void>();
+  const starts = new Map<string, {window: BrowserWindow}>();
   const sessions = new Map<string, HostLoginSession>();
   const tickets = new Map<string, HostTicket>();
-
-  function releaseSession(sessionId: string): void {
-    const session = sessions.get(sessionId);
-    if (!session) return;
-    session.running = false;
-    session.detach();
-  }
 
   function evictFinishedSessions(): void {
     if (sessions.size <= 32) return;
@@ -80,21 +72,6 @@ export function registerAccounts(
       if (!session.running) sessions.delete(id);
       if (sessions.size <= 16) break;
     }
-  }
-
-  function attachWindowCleanup(window: BrowserWindow, cleanup: () => void): () => void {
-    const contents = window.webContents;
-    const navigate = ({isMainFrame}: {isMainFrame: boolean}) => {
-      if (isMainFrame) cleanup();
-    };
-    contents.once('render-process-gone', cleanup);
-    contents.once('destroyed', cleanup);
-    contents.on('did-start-navigation', navigate);
-    return () => {
-      contents.removeListener('render-process-gone', cleanup);
-      contents.removeListener('destroyed', cleanup);
-      contents.removeListener('did-start-navigation', navigate);
-    };
   }
 
   async function maybeAutoOpen(session: HostLoginSession, nativeState: NativeAccountLoginState): Promise<void> {
@@ -127,28 +104,24 @@ export function registerAccounts(
     evictFinishedSessions();
     const requestId = JSON.stringify([window.id, key.harness, key.provider]);
     if (starts.has(requestId)) throw new Error('Sign-in is already starting for this provider.');
-    const detach = attachWindowCleanup(window, () => {
-      detach();
-      starts.delete(requestId);
-    });
-    starts.set(requestId, detach);
+    const pending = {window};
+    starts.set(requestId, pending);
     let nativeState: NativeAccountLoginState;
     try {
       nativeState = parseNativeLoginState(await native.accountsLogin(dataDir, key.harness, key.provider));
-      if (starts.get(requestId) !== detach) {
+      if (starts.get(requestId) !== pending) {
         if (!isTerminal(nativeState.phase) && !sessions.has(nativeState.sessionId)) {
           void native.accountsLoginCancel(dataDir, nativeState.sessionId).catch(() => {});
         }
         throw new Error('This sign-in session is no longer available.');
       }
     } finally {
-      if (starts.get(requestId) === detach) starts.delete(requestId);
-      detach();
+      if (starts.get(requestId) === pending) starts.delete(requestId);
     }
 
     const {sessionId} = nativeState;
     for (const [id, previous] of sessions) {
-      if (id === sessionId || previous.requestId === requestId) releaseSession(id);
+      if (id === sessionId || previous.requestId === requestId) previous.running = false;
     }
     const session: HostLoginSession = {
       requestId,
@@ -158,15 +131,9 @@ export function registerAccounts(
       lastAutoOpenedSeq: 0,
       openErrorNote: null,
       running: !isTerminal(nativeState.phase),
-      detach: attachWindowCleanup(window, () => {
-        releaseSession(sessionId);
-        sessions.delete(sessionId);
-        void native.accountsLoginCancel(dataDir, sessionId).catch(() => {});
-      }),
     };
     sessions.set(sessionId, session);
     if (session.running) await maybeAutoOpen(session, nativeState);
-    else releaseSession(sessionId);
     return toRendererState(nativeState, session.openErrorNote);
   });
 
@@ -176,7 +143,7 @@ export function registerAccounts(
     const raw = await native.accountsLoginUpdates(dataDir, sessionId, knownSeq ?? undefined, waitMs);
     if (!session.running || sessions.get(sessionId) !== session) return null;
     if (raw == null) {
-      releaseSession(sessionId);
+      session.running = false;
       sessions.delete(sessionId);
       return null;
     }
@@ -184,7 +151,7 @@ export function registerAccounts(
     if (nativeState.sessionId !== sessionId) return null;
     session.url = nativeState.url;
     session.copyUrl = nativeState.copyUrl;
-    if (isTerminal(nativeState.phase)) releaseSession(sessionId);
+    if (isTerminal(nativeState.phase)) session.running = false;
     else await maybeAutoOpen(session, nativeState);
     return toRendererState(nativeState, session.openErrorNote);
   });
@@ -197,7 +164,7 @@ export function registerAccounts(
 
   handle(accountsRequests.accountsLoginCancel, async (window, sessionId) => {
     const session = requireSession(window, sessionId);
-    releaseSession(sessionId);
+    session.running = false;
     await native.accountsLoginCancel(dataDir, sessionId);
   });
 
@@ -249,4 +216,16 @@ export function registerAccounts(
     }
     return parseAccountSignOutResult(await native.accountsSignOut(dataDir, key.harness, key.provider, ticket));
   });
+
+  return (window: BrowserWindow) => {
+    for (const [key, pending] of starts) {
+      if (pending.window === window) starts.delete(key);
+    }
+    for (const [id, session] of sessions) {
+      if (session.window !== window || !session.running) continue;
+      session.running = false;
+      sessions.delete(id);
+      void native.accountsLoginCancel(dataDir, id).catch(() => {});
+    }
+  };
 }
