@@ -3,6 +3,5 @@ export {
 } from './TileWorkbench';
 export {LayoutTemplates} from './LayoutTemplates';
 export type {PickerAction} from './CommandPicker';
-export {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout} from './profileLayout';
 export {provideTiling} from './slots';
 export {ompEditorDestination} from './ompEditorDestination';

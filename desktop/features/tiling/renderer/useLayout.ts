@@ -48,8 +48,8 @@ export function useLayout(profileSlug?: string) {
   const replaceLayout = useCallback((layout: LayoutState, profileSlug: string) => {
     setSnapshot({layout, profileSlug, dirty: false});
   }, []);
-  const markSaved = useCallback((saved: LayoutSnapshot) => {
-    setSnapshot(current => current === saved && current.dirty ? {...current, dirty: false} : current);
-  }, []);
+  const markSaved = useCallback(() => {
+    setSnapshot(current => current && current === snapshot && current.dirty ? {...current, dirty: false} : current);
+  }, [snapshot]);
   return {snapshot, recovery, dispatch, replaceLayout, markSaved};
 }

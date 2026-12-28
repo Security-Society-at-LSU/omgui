@@ -69,11 +69,11 @@ import {ProjectMenu, NewProjectDialog, ProjectActionDialog, ProjectsScreen, prov
 import {PeerMenu, PeersTile, providePeers} from '../../features/peers/renderer/wiring';
 import {provideRemoteShell, RemoteShellPanel} from '../../features/remote-shell/renderer/wiring';
 import {
-  TileWorkbench, manageTilesIcon, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, provideTiling, ompEditorDestination,
+  TileWorkbench, manageTilesIcon, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, provideTiling, ompEditorDestination,
 } from '../../features/tiling/renderer/wiring';
-import type {ProfileButtonContext, ProfileLayout} from '../../features/profiles/shared/api';
+import type {ProfileButtonContext} from '../../features/profiles/shared/api';
 import {
-  ProfilesPanel, placedButtons, activateProfile, editProfile, refreshProfiles, useProfilesSnapshot, useProfileEditor,
+  ProfilesPanel, placedButtons, activateProfile, editProfile, getProfilesSnapshot, refreshProfiles, useProfilesSnapshot, useProfileEditor,
 } from '../../features/profiles/renderer/wiring';
 import {
   ButtonsPanel, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession, provideButtons,
@@ -481,14 +481,8 @@ function WorkspaceContent() {
     setFileView(instance, view);
     bench.openTile(instance);
   }, [setFileView]);
-  const applyProfileLayout = useCallback((layout: ProfileLayout, slug: string) => {
-    resetFileViews();
-    workbench.current?.applyLayout(profileLayoutToElectronLayout(layout), slug);
-  }, [resetFileViews]);
   const toast = useToast();
   const [layoutRecovery, setLayoutRecovery] = useState<LayoutRecovery>();
-  const recoveryProfile = useRef(activeProfile);
-  recoveryProfile.current = activeProfile;
   useEffect(() => {
     if (!layoutRecovery) return;
     const kept = layoutRecovery.backup
@@ -500,26 +494,16 @@ function WorkspaceContent() {
     const dismiss = toast({
       body, type: layoutRecovery.kind === 'unreadable' ? 'error' : 'info', isAutoHide: false,
       endContent: <Button label="Apply profile layout" size="sm" variant="secondary" onClick={() => {
-        const profile = recoveryProfile.current;
-        if (profile) applyProfileLayout(profile.layout, profile.slug);
+        const profile = getProfilesSnapshot()?.active;
+        if (profile) workbench.current?.applyLayout(profile);
         else workbench.current?.openTile('profiles');
         dismiss();
       }} />,
     });
     setLayoutRecovery(undefined);
-  }, [layoutRecovery, applyProfileLayout, toast]);
-  const currentProfileLayout = useCallback(() => {
-    const snapshot = workbench.current?.snapshot;
-    return snapshot && {
-      layout: electronLayoutToProfileLayout(snapshot.layout),
-      profileSlug: snapshot.profileSlug,
-      saved: () => workbench.current?.markSaved(snapshot),
-    };
-  }, []);
-  const switchProfile = useCallback((slug: string, discardFrom?: string) => duringProfileSwitch(async () => {
-    const next = await activateProfile(slug, source => profileLayoutForSave(workbench.current?.snapshot, source), discardFrom);
-    if (next?.active) applyProfileLayout(next.active.layout, next.activeSlug);
-  }), [applyProfileLayout]);
+  }, [layoutRecovery, toast]);
+  const switchProfile = useCallback((slug: string, discardFrom?: string) =>
+    duringProfileSwitch(() => activateProfile(slug, workbench, discardFrom)), []);
 
   const runWorkspaceCommand = useCallback((command: WorkspaceShortcutId, host?: HTMLElement | null, current = id) => {
     switch (command) {
@@ -910,8 +894,7 @@ function WorkspaceContent() {
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
       profiles={<ProfilesPanel
         switchProfile={switchProfile}
-        applyLayout={applyProfileLayout}
-        currentLayout={currentProfileLayout}
+        workspace={workbench}
         openTemplates={name => setTemplates({name, host})}
         toggleLayoutLock={() => workbench.current?.runLayoutCommand('layout.lock.toggle')}
       />}
@@ -920,7 +903,7 @@ function WorkspaceContent() {
         <ProfileButtonBar label="Workspace buttons" buttons={workspaceButtons} run={runButton} />
         <ButtonsPanel run={runButton} />
       </>}
-    />, [workspaceTarget, switchProfile, applyProfileLayout, currentProfileLayout, workspaceButtons, runButton]),
+    />, [workspaceTarget, switchProfile, workspaceButtons, runButton]),
     peers: useCallback(({instance}) => <PeersTile request={instance === 'peers' ? peerRequest : undefined}
       navigation={navigation} select={select} invalidateHistory={invalidateHistory} />, [peerRequest, navigation, select, invalidateHistory]),
     tools: useCallback(({detached, instance}) => <section className="standalone-tools" aria-label="Tools">
@@ -935,7 +918,7 @@ function WorkspaceContent() {
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
         sessionsPicker={sessionsPicker}
         addWorkspaceActions={addWorkspaceActions}
-        onLayoutRecovery={setLayoutRecovery}
+        onLayoutRecovery={setLayoutRecovery} onApplyProfile={resetFileViews}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>

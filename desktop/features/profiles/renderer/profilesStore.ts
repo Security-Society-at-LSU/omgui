@@ -2,11 +2,13 @@ import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
-import {useEffect, useState, useSyncExternalStore} from 'react';
-import type {ProfileLayout, ProfilesApi, ProfilesSnapshot} from '../shared/api';
-import type {ProfileEditor} from './api';
+import {useEffect, useState, useSyncExternalStore, type RefObject} from 'react';
+import type {ProfilesApi, ProfilesSnapshot} from '../shared/api';
+import type {ProfileEditor, ProfileLayoutCommands} from './api';
 
 type ProfilesState = {snapshot?: ProfilesSnapshot; error?: string; loading: boolean; busy: boolean};
+
+export type ProfileWorkspace = RefObject<ProfileLayoutCommands | null>;
 
 export class UnreadableProfile extends Error {
   constructor(readonly slug: string) {
@@ -49,32 +51,44 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
     return !loading && !error && snapshot?.activeSlug === slug && snapshot.active === null && snapshot.activeError !== null;
   }
 
+  async function saveLayout(source: string, workspace: ProfileWorkspace, switching = false) {
+    const owner = workspace.current;
+    const layout = owner?.exportLayout(source, switching);
+    if (!owner || !layout) return;
+    const next = await actions().profilesSaveLayout(source, layout).catch(async cause => {
+      if (switching && await unreadable(source)) throw new UnreadableProfile(source);
+      throw cause;
+    });
+    if (next.activeSlug !== source || state.snapshot?.activeSlug !== source || owner.snapshot !== workspace.current?.snapshot) {
+      throw new Error('The layout or profile changed while saving. Review it before trying again.');
+    }
+    owner.markSaved();
+    set(next);
+    return 'Layout saved.';
+  }
+
   return {
     subscribe,
     getState: () => state,
     refresh,
-    async activate(slug: string, currentLayout: (slug: string) => ProfileLayout | undefined, discardFrom?: string) {
+    saveLayout,
+    async activate(slug: string, workspace: ProfileWorkspace, discardFrom?: string) {
       const source = state.snapshot?.activeSlug;
-      if (discardFrom !== undefined) {
-        if (source !== discardFrom || !await unreadable(discardFrom)) {
-          throw new Error('The active profile changed. Review it before switching.');
-        }
-      } else {
-        if (source === slug) return;
-        if (!source) throw new Error('Wait for the active profile to load before switching.');
-        const layout = currentLayout(source);
-        if (layout) {
-          try {
-            await actions().profilesSaveLayout(source, layout);
-          } catch (cause) {
-            if (await unreadable(source)) throw new UnreadableProfile(source);
-            throw cause;
-          }
-        }
+      if (source === slug && discardFrom === undefined) return;
+      if (!source) throw new Error('Wait for the active profile to load before switching.');
+      const layout = workspace.current?.snapshot;
+      if (discardFrom === undefined) await saveLayout(source, workspace, true);
+      else if (source !== discardFrom || !await unreadable(source)) {
+        throw new Error('The active profile changed. Review it before switching.');
       }
       const next = await actions().profilesSwitch(slug);
+      const current = state.snapshot?.activeSlug;
+      if (next.activeSlug !== slug || (next.active && next.active.slug !== slug) || (current !== source && current !== slug)) {
+        throw new Error('The active profile changed while switching. Review it before trying again.');
+      }
       set(next);
-      return next;
+      if (workspace.current?.snapshot?.dirty && layout !== workspace.current.snapshot) throw new Error('The layout changed while switching. Use Save profile as to keep it.');
+      if (next.active) workspace.current?.applyLayout(next.active);
     },
     set,
     async edit<T>(work: () => Promise<T>, expectedSlug?: string): Promise<T> {
@@ -95,10 +109,11 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
 const store = createProfilesStore(() => client().profilesSnapshot());
 
 export const refreshProfiles = store.refresh;
+export const getProfilesSnapshot = () => store.getState().snapshot;
 export const editProfile: <T>(work: () => Promise<T>) => Promise<T> = store.edit;
 
 export function useProfilesSnapshot() {
-  return useSyncExternalStore(store.subscribe, () => store.getState().snapshot);
+  return useSyncExternalStore(store.subscribe, getProfilesSnapshot);
 }
 
 export const activateProfile = store.activate;
@@ -130,5 +145,5 @@ export function useProfileEditor() {
     return notice;
   });
 
-  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile, update};
+  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile, update, saveLayout: store.saveLayout};
 }

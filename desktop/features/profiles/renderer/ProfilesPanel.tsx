@@ -5,15 +5,14 @@ import {
   DropdownMenuRadioItem, DropdownMenuSubMenu, HStack, Icon, Spinner, Text, TextInput, VStack,
 } from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import type {ProfileLayout, ProfileSummary} from '../shared/api';
+import type {ProfileSummary} from '../shared/api';
 import {copyProfileName} from './profilesModel';
-import {UnreadableProfile, useProfileEditor} from './profilesStore';
+import {UnreadableProfile, useProfileEditor, type ProfileWorkspace} from './profilesStore';
 import './profiles.css';
 
 interface ProfilesPanelProps {
   switchProfile: (slug: string, discardFrom?: string) => Promise<void>;
-  applyLayout: (layout: ProfileLayout, slug: string) => void;
-  currentLayout: () => {layout: ProfileLayout; profileSlug?: string; saved: () => void} | undefined;
+  workspace: ProfileWorkspace;
   openTemplates: (name: string) => void;
   toggleLayoutLock: () => void;
 }
@@ -24,8 +23,8 @@ const titles = {
 };
 type ProfileEdit = {slug: string; kind: keyof typeof titles; initialName: string};
 
-export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
-  const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh} = useProfileEditor();
+export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
+  const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh, saveLayout} = useProfileEditor();
   const [editing, setEditing] = useState<ProfileEdit>();
   const [recovery, setRecovery] = useState<{from: string; to: string}>();
   const [imported, setImported] = useState<string>();
@@ -62,7 +61,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
     const {slug, kind} = editing;
     if (kind === 'rename') return void update(() => client().profilesRename(slug, name), undefined, close);
     if (kind === 'delete') return void update(() => client().profilesDelete(slug), `Deleted profile ${slug}.`, close);
-    const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout()?.layout : undefined;
+    const layout = kind === 'copy' && slug === snapshot?.activeSlug ? workspace.current?.exportLayout() : undefined;
     void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})}, close);
   };
 
@@ -78,13 +77,6 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
     const result = await client().profilesExport(slug);
     return result ? [`Exported profile ${slug} to ${result.path}`, ...result.warnings].join('. ') : undefined;
   });
-
-  const saveLayout = () => {
-    const current = currentLayout();
-    if (!current || !active) return;
-    if (current.profileSlug !== active.slug) return setError('The layout belongs to another profile. Use Save profile as to keep it.');
-    void update(() => client().profilesSaveLayout(active.slug, current.layout), 'Layout saved.', current.saved);
-  };
 
   const editItems = (slug: string, current: boolean) => <>
     <DropdownMenuItem label={current ? 'Save profile as…' : 'Duplicate…'} isDisabled={current && !active} onClick={() => edit(slug, 'copy')} />
@@ -109,7 +101,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
             </DropdownMenuRadioGroup>
           </DropdownMenu>
           <Button className="workspace-save-layout" label="Save current layout" size="sm" variant="primary"
-            isDisabled={busy || !active} onClick={saveLayout}>
+            isDisabled={busy || !active} onClick={() => { if (active) void mutate(() => saveLayout(active.slug, workspace)); }}>
             Save layout
           </Button>
           <Button label="Layout templates" size="sm" variant="ghost" isIconOnly icon={<Icon icon="viewColumns" />}
@@ -126,7 +118,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
             </DropdownMenuSubMenu>)}
           </DropdownMenuSubMenu>}
           <DropdownMenuDivider />
-          <DropdownMenuItem label="Apply saved layout" isDisabled={!active} onClick={() => { if (active) applyLayout(active.layout, active.slug); }} />
+          <DropdownMenuItem label="Apply saved layout" isDisabled={!active} onClick={() => { if (active) workspace.current?.applyLayout(active); }} />
           <DropdownMenuItem label="Lock or unlock layout" onClick={toggleLayoutLock} />
           <DropdownMenuDivider />
           <DropdownMenuItem label="Import…" onClick={importProfile} />

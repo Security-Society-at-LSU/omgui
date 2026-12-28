@@ -937,6 +937,17 @@ test('reloading a structural edit retains the owner through focus changes and a 
   assert.equal(split(profileLayoutToElectronLayout(profile).root).ratio, 0.4);
 });
 
+test('manual saves check ownership even for clean layouts while Save as can copy a foreign layout', () => {
+  const layout = defaultLayout();
+  const snapshot = {layout, dirty: false, profileSlug: 'work'};
+  assert.equal(profileLayoutForSave(snapshot, 'work'), undefined);
+  assert.equal(profileLayoutForSave(undefined, 'work', false), undefined);
+  assert.deepEqual(profileLayoutForSave(snapshot, 'work', false), electronLayoutToProfileLayout(layout));
+  assert.throws(() => profileLayoutForSave(snapshot, 'other', false), /another profile/);
+  assert.deepEqual(profileLayoutForSave(snapshot), electronLayoutToProfileLayout(layout));
+  assert.deepEqual(profileLayoutForSave({...snapshot, dirty: true}), electronLayoutToProfileLayout(layout));
+});
+
 test('viewing, fresh startup and legacy layouts never schedule a profile write after reload', () => {
   const layout = reducer(defaultLayout(), {type: 'open', tile: 'files'});
   const viewed = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'select', pane: 'chat', tile: 'chat'});
