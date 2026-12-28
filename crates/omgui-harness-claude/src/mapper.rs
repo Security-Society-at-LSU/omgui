@@ -1130,7 +1130,7 @@ impl Mapper {
         if foreground_response(kind, &raw) {
             self.finish_retry("completed")?;
         }
-        raw.sort_all_objects();
+        if kind != "stream_event" { raw.sort_all_objects(); }
         let kind = raw["type"].as_str().unwrap_or_default();
         match kind {
             "system" => {
