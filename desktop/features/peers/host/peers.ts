@@ -3,37 +3,38 @@ import type {BrowserWindow} from 'electron';
 import {CHOSEN_FOLDER, parseFolderFileText, parsePeersFork, parsePeersScan, parsePeersSnapshot} from '../shared/peers';
 import {parseTranscript} from '../../transcript/shared/api';
 import {peersRequests as requests} from '../shared/wiring';
-import type {ClientHandle, DesktopHandle} from '../../../app/host/api';
+import type {ClientHandle, DesktopHandle, Owners} from '../../../app/host/api';
 
 export interface PeersNative {
-  peersSnapshot(dataDir: string): Promise<string>;
-  peersCheckPresence(dataDir: string): Promise<string>;
-  peersRestartNode(dataDir: string): Promise<string>;
-  peersAddPeer(dataDir: string, key: string, address: string): Promise<string>;
-  peersAddNearby(dataDir: string, key: string): Promise<string>;
-  peersRenamePeer(dataDir: string, key: string, name: string): Promise<string>;
-  peersRemovePeer(dataDir: string, key: string): Promise<string>;
-  peersIssueGrant(dataDir: string, input: string, chosenFolder?: string | null): Promise<string>;
-  peersRenewGrant(dataDir: string, grant: string): Promise<string>;
-  peersRevokeGrant(dataDir: string, grant: string): Promise<string>;
-  peersScanTailnet(dataDir: string): Promise<string>;
-  peersSetTailscaleMode(dataDir: string, mode: string): Promise<string>;
-  peersSaveTailscaleSettings(dataDir: string, hostname: string, sshRouting: boolean): Promise<string>;
-  peersSubmitTailscaleAuthKey(dataDir: string, authKey: string): Promise<string>;
-  peersTailscaleLogout(dataDir: string): Promise<string>;
+  peersSnapshot(dataDir: string, owner: string): Promise<string>;
+  peersCheckPresence(dataDir: string, owner: string): Promise<string>;
+  peersRestartNode(dataDir: string, owner: string): Promise<string>;
+  peersAddPeer(dataDir: string, owner: string, key: string, address: string): Promise<string>;
+  peersAddNearby(dataDir: string, owner: string, key: string): Promise<string>;
+  peersRenamePeer(dataDir: string, owner: string, key: string, name: string): Promise<string>;
+  peersRemovePeer(dataDir: string, owner: string, key: string): Promise<string>;
+  peersIssueGrant(dataDir: string, owner: string, input: string, chosenFolder?: string | null): Promise<string>;
+  peersRenewGrant(dataDir: string, owner: string, grant: string): Promise<string>;
+  peersRevokeGrant(dataDir: string, owner: string, grant: string): Promise<string>;
+  peersScanTailnet(dataDir: string, owner: string): Promise<string>;
+  peersSetTailscaleMode(dataDir: string, owner: string, mode: string): Promise<string>;
+  peersSaveTailscaleSettings(dataDir: string, owner: string, hostname: string, sshRouting: boolean): Promise<string>;
+  peersSubmitTailscaleAuthKey(dataDir: string, owner: string, authKey: string): Promise<string>;
+  peersTailscaleLogout(dataDir: string, owner: string): Promise<string>;
   peersTailscaleAuthUrl(dataDir: string): Promise<string | null | undefined>;
-  peersOpenFolder(dataDir: string, peer: string, folder: string): Promise<string>;
-  peersListFolder(dataDir: string, screen: string, path: string): Promise<string>;
-  peersOpenFolderFile(dataDir: string, screen: string, path: string): Promise<string>;
-  peersFolderFileText(dataDir: string, screen: string, path: string): Promise<string | null | undefined>;
-  peersSaveFolderFile(dataDir: string, screen: string, path: string, content: string): Promise<string>;
-  peersCloseFolderFile(dataDir: string, screen: string): Promise<string>;
-  peersCloseScreen(dataDir: string, screen: string): Promise<string>;
-  peersOpenRemoteSession(dataDir: string, peer: string, session: string): Promise<string>;
-  peersRemoteTranscript(dataDir: string, screen: string): Promise<string>;
-  peersSendRemotePrompt(dataDir: string, screen: string, text: string): Promise<void>;
-  peersAnswerRemoteDecision(dataDir: string, screen: string, decision: string, values: string[], reason: string): Promise<void>;
-  peersForkRemoteSession(dataDir: string, peer: string, session: string): Promise<string>;
+  peersOpenFolder(dataDir: string, owner: string, peer: string, folder: string): Promise<string>;
+  peersListFolder(dataDir: string, owner: string, screen: string, path: string): Promise<string>;
+  peersOpenFolderFile(dataDir: string, owner: string, screen: string, path: string): Promise<string>;
+  peersFolderFileText(dataDir: string, owner: string, screen: string, path: string): Promise<string | null | undefined>;
+  peersSaveFolderFile(dataDir: string, owner: string, screen: string, path: string, content: string): Promise<string>;
+  peersCloseFolderFile(dataDir: string, owner: string, screen: string): Promise<string>;
+  peersCloseScreen(dataDir: string, owner: string, screen: string): Promise<string>;
+  peersOpenRemoteSession(dataDir: string, owner: string, peer: string, session: string): Promise<string>;
+  peersRemoteTranscript(dataDir: string, owner: string, screen: string): Promise<string>;
+  peersSendRemotePrompt(dataDir: string, owner: string, screen: string, text: string): Promise<void>;
+  peersAnswerRemoteDecision(dataDir: string, owner: string, screen: string, decision: string, values: string[], reason: string): Promise<void>;
+  peersForkRemoteSession(dataDir: string, owner: string, peer: string, session: string): Promise<string>;
+  peersRelease(dataDir: string, owner: string): Promise<void>;
 }
 
 export const PEERS_NATIVE_EXPORTS = [
@@ -42,6 +43,7 @@ export const PEERS_NATIVE_EXPORTS = [
   'peersSubmitTailscaleAuthKey', 'peersTailscaleLogout', 'peersTailscaleAuthUrl', 'peersOpenFolder', 'peersListFolder',
   'peersOpenFolderFile', 'peersFolderFileText', 'peersSaveFolderFile', 'peersCloseFolderFile', 'peersCloseScreen',
   'peersOpenRemoteSession', 'peersRemoteTranscript', 'peersSendRemotePrompt', 'peersAnswerRemoteDecision', 'peersForkRemoteSession',
+  'peersRelease',
 ] as const satisfies readonly (keyof PeersNative)[];
 
 interface PeersHostDeps {
@@ -62,50 +64,18 @@ export function tailscaleLoginUrl(url: string | null | undefined): string {
 const PICKER_TTL_MS = 10 * 60_000;
 type PickerResult = {window: BrowserWindow; path: string; expires: number};
 
-export function registerPeers(handle: DesktopHandle, client: ClientHandle, native: PeersNative, dataDir: string, deps: PeersHostDeps) {
+export function registerPeers(handle: DesktopHandle, client: ClientHandle, native: PeersNative, dataDir: string, owners: Owners,
+  deps: PeersHostDeps) {
   const pickers = new Map<string, PickerResult>();
-  let active: {owner: object; id?: string} | undefined;
-  let opening = false;
-  async function snapshot(owner: object, json: Promise<string>) {
-    const lease = active;
-    const id = lease?.id;
-    const result = parsePeersSnapshot(await json);
-    if (result.screen.kind === 'panel' && id && lease === active && active?.id === id && !opening) active = undefined;
-    if (result.screen.kind !== 'panel' && (active?.owner !== owner || active.id !== result.screen.id)) {
-      result.screen = {kind: 'panel'};
-    }
-    return result;
-  }
-  async function open(owner: object, start: () => Promise<string>) {
-    if (opening || (active && active.owner !== owner)) throw new Error('A peer screen is already open.');
-    const lease = active ??= {owner};
-    opening = true;
-    try {
-      const result = parsePeersSnapshot(await start());
-      if (result.screen.kind === 'panel') {
-        delete lease.id;
-      } else if (active !== lease) {
-        await native.peersCloseScreen(dataDir, result.screen.id);
-        throw new Error('This peer screen is closed.');
-      } else lease.id = result.screen.id;
-      return result;
-    } finally {
-      opening = false;
-      if (!lease.id && active === lease) active = undefined;
-    }
-  }
-  function owned(owner: object, id: string) {
-    if (active?.owner !== owner || active.id !== id) throw new Error('This peer screen is closed.');
-    return id;
-  }
+  const snapshot = async (json: Promise<string>) => parsePeersSnapshot(await json);
 
-  client(requests.peersSnapshot, owner => snapshot(owner, native.peersSnapshot(dataDir)));
-  client(requests.peersCheckPresence, owner => snapshot(owner, native.peersCheckPresence(dataDir)));
-  handle(requests.peersRestartNode, owner => snapshot(owner, native.peersRestartNode(dataDir)));
-  handle(requests.peersAddPeer, (owner, key, address) => snapshot(owner, native.peersAddPeer(dataDir, key, address)));
-  handle(requests.peersAddNearby, (owner, key) => snapshot(owner, native.peersAddNearby(dataDir, key)));
-  handle(requests.peersRenamePeer, (owner, key, name) => snapshot(owner, native.peersRenamePeer(dataDir, key, name)));
-  handle(requests.peersRemovePeer, (owner, key) => snapshot(owner, native.peersRemovePeer(dataDir, key)));
+  client(requests.peersSnapshot, owner => snapshot(native.peersSnapshot(dataDir, owners.get(owner))));
+  client(requests.peersCheckPresence, owner => snapshot(native.peersCheckPresence(dataDir, owners.get(owner))));
+  handle(requests.peersRestartNode, owner => snapshot(native.peersRestartNode(dataDir, owners.get(owner))));
+  handle(requests.peersAddPeer, (owner, key, address) => snapshot(native.peersAddPeer(dataDir, owners.get(owner), key, address)));
+  handle(requests.peersAddNearby, (owner, key) => snapshot(native.peersAddNearby(dataDir, owners.get(owner), key)));
+  handle(requests.peersRenamePeer, (owner, key, name) => snapshot(native.peersRenamePeer(dataDir, owners.get(owner), key, name)));
+  handle(requests.peersRemovePeer, (owner, key) => snapshot(native.peersRemovePeer(dataDir, owners.get(owner), key)));
   handle(requests.peersCopyKey, async (_window, key) => { deps.writeClipboard(key); });
   handle(requests.peersChooseFolder, async window => {
     const folder = await deps.chooseFolder(window);
@@ -120,21 +90,21 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
     const picked = pickers.get(grant.resource);
     if (!picked) {
       if (grant.resource === CHOSEN_FOLDER || grant.resource.startsWith('pick-')) throw new Error('Choose a folder to share first.');
-      return snapshot(window, native.peersIssueGrant(dataDir, JSON.stringify(grant), null));
+      return snapshot(native.peersIssueGrant(dataDir, owners.get(window), JSON.stringify(grant), null));
     }
     pickers.delete(grant.resource);
     if (picked.window !== window || picked.expires <= Date.now()) throw new Error('Choose a folder to share first.');
     const input = {...grant, resource: CHOSEN_FOLDER};
-    return snapshot(window, native.peersIssueGrant(dataDir, JSON.stringify(input), picked.path));
+    return snapshot(native.peersIssueGrant(dataDir, owners.get(window), JSON.stringify(input), picked.path));
   });
-  handle(requests.peersRenewGrant, (owner, id) => snapshot(owner, native.peersRenewGrant(dataDir, id)));
-  handle(requests.peersRevokeGrant, (owner, id) => snapshot(owner, native.peersRevokeGrant(dataDir, id)));
-  handle(requests.peersScanTailnet, async () => parsePeersScan(await native.peersScanTailnet(dataDir)));
-  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(owner, native.peersSetTailscaleMode(dataDir, mode)));
+  handle(requests.peersRenewGrant, (owner, id) => snapshot(native.peersRenewGrant(dataDir, owners.get(owner), id)));
+  handle(requests.peersRevokeGrant, (owner, id) => snapshot(native.peersRevokeGrant(dataDir, owners.get(owner), id)));
+  handle(requests.peersScanTailnet, async owner => parsePeersScan(await native.peersScanTailnet(dataDir, owners.get(owner))));
+  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(native.peersSetTailscaleMode(dataDir, owners.get(owner), mode)));
   handle(requests.peersSaveTailscaleSettings, (owner, hostname, sshRouting) =>
-    snapshot(owner, native.peersSaveTailscaleSettings(dataDir, hostname, sshRouting)));
-  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(owner, native.peersSubmitTailscaleAuthKey(dataDir, authKey)));
-  handle(requests.peersTailscaleLogout, owner => snapshot(owner, native.peersTailscaleLogout(dataDir)));
+    snapshot(native.peersSaveTailscaleSettings(dataDir, owners.get(owner), hostname, sshRouting)));
+  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(native.peersSubmitTailscaleAuthKey(dataDir, owners.get(owner), authKey)));
+  handle(requests.peersTailscaleLogout, owner => snapshot(native.peersTailscaleLogout(dataDir, owners.get(owner))));
   handle(requests.peersOpenTailscaleLogin, async () => {
     const url = tailscaleLoginUrl(await native.peersTailscaleAuthUrl(dataDir));
     try { await deps.openExternal(url); }
@@ -143,24 +113,26 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
   handle(requests.peersCopyTailscaleLogin, async () => {
     deps.writeClipboard(tailscaleLoginUrl(await native.peersTailscaleAuthUrl(dataDir)));
   });
-  client(requests.peersOpenFolder, (owner, peer, folder) => open(owner, () => native.peersOpenFolder(dataDir, peer, folder)));
-  client(requests.peersOpenRemoteSession, (owner, peer, session) => open(owner, () => native.peersOpenRemoteSession(dataDir, peer, session)));
-  client(requests.peersListFolder, (owner, screen, path) => snapshot(owner, native.peersListFolder(dataDir, owned(owner, screen), path)));
-  client(requests.peersOpenFolderFile, (owner, screen, path) => snapshot(owner, native.peersOpenFolderFile(dataDir, owned(owner, screen), path)));
-  client(requests.peersFolderFileText, async (owner, screen, path) => parseFolderFileText(await native.peersFolderFileText(dataDir, owned(owner, screen), path)));
-  client(requests.peersSaveFolderFile, (owner, screen, path, content) => snapshot(owner, native.peersSaveFolderFile(dataDir, owned(owner, screen), path, content)));
-  client(requests.peersCloseFolderFile, (owner, screen) => snapshot(owner, native.peersCloseFolderFile(dataDir, owned(owner, screen))));
-  client(requests.peersCloseScreen, (owner, screen) => snapshot(owner, native.peersCloseScreen(dataDir, owned(owner, screen))));
-  client(requests.peersRemoteTranscript, async (owner, screen) => parseTranscript(await native.peersRemoteTranscript(dataDir, owned(owner, screen))));
-  client(requests.peersSendRemotePrompt, (owner, screen, text) => native.peersSendRemotePrompt(dataDir, owned(owner, screen), text));
+  client(requests.peersOpenFolder, (owner, peer, folder) => snapshot(native.peersOpenFolder(dataDir, owners.get(owner), peer, folder)));
+  client(requests.peersOpenRemoteSession, (owner, peer, session) => snapshot(native.peersOpenRemoteSession(dataDir, owners.get(owner), peer, session)));
+  client(requests.peersListFolder, (owner, screen, path) => snapshot(native.peersListFolder(dataDir, owners.get(owner), screen, path)));
+  client(requests.peersOpenFolderFile, (owner, screen, path) => snapshot(native.peersOpenFolderFile(dataDir, owners.get(owner), screen, path)));
+  client(requests.peersFolderFileText, async (owner, screen, path) =>
+    parseFolderFileText(await native.peersFolderFileText(dataDir, owners.get(owner), screen, path)));
+  client(requests.peersSaveFolderFile, (owner, screen, path, content) =>
+    snapshot(native.peersSaveFolderFile(dataDir, owners.get(owner), screen, path, content)));
+  client(requests.peersCloseFolderFile, (owner, screen) => snapshot(native.peersCloseFolderFile(dataDir, owners.get(owner), screen)));
+  client(requests.peersCloseScreen, (owner, screen) => snapshot(native.peersCloseScreen(dataDir, owners.get(owner), screen)));
+  client(requests.peersRemoteTranscript, async (owner, screen) =>
+    parseTranscript(await native.peersRemoteTranscript(dataDir, owners.get(owner), screen)));
+  client(requests.peersSendRemotePrompt, (owner, screen, text) => native.peersSendRemotePrompt(dataDir, owners.get(owner), screen, text));
   client(requests.peersAnswerRemoteDecision, (owner, screen, decision, values, reason) =>
-    native.peersAnswerRemoteDecision(dataDir, owned(owner, screen), decision, values, reason));
-  handle(requests.peersForkRemoteSession, async (_window, peer, session) =>
-    parsePeersFork(await native.peersForkRemoteSession(dataDir, peer, session)));
+    native.peersAnswerRemoteDecision(dataDir, owners.get(owner), screen, decision, values, reason));
+  handle(requests.peersForkRemoteSession, async (owner, peer, session) =>
+    parsePeersFork(await native.peersForkRemoteSession(dataDir, owners.get(owner), peer, session)));
   return (owner: object) => {
-    if (active?.owner !== owner) return;
-    const {id} = active;
-    active = undefined;
-    if (id) void native.peersCloseScreen(dataDir, id).catch(error => console.warn('Closing peer screen failed:', error));
+    const token = owners.release(owner);
+    if (!token) return;
+    void native.peersRelease(dataDir, token).catch(error => console.warn('Closing peer screen failed:', error));
   };
 }

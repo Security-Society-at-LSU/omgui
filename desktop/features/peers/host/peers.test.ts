@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
+import type {Owners} from '../../../app/host/api';
 import type {Request} from '../../../app/shared/request';
 import {peersRequests} from '../shared/wiring';
 import {registerPeers, tailscaleLoginUrl, type PeersNative} from './peers';
@@ -18,6 +19,22 @@ const idleSnapshot = JSON.stringify({
   peers: [], nearby: [], remoteSessions: [], sharedFolders: [], grants: [], resources: [], screen: {kind: 'panel'},
 });
 
+function ownerTokens(): Owners {
+  const tokens = new Map<object, string>();
+  let next = 0;
+  return {
+    get(owner) {
+      if (!tokens.has(owner)) tokens.set(owner, (++next).toString(16).padStart(32, '0'));
+      return tokens.get(owner)!;
+    },
+    release(owner) {
+      const token = tokens.get(owner);
+      tokens.delete(owner);
+      return token;
+    },
+  };
+}
+
 function harness(native: Partial<PeersNative>) {
   const handlers = new Map<string, Handler>();
   const clipboard: string[] = [];
@@ -25,7 +42,7 @@ function harness(native: Partial<PeersNative>) {
   const handle = (request: Request<unknown[]>, run: Handler) => {
     handlers.set(request.channel, run);
   };
-  const release = registerPeers(handle as never, handle as never, native as PeersNative, 'C:\\data', {
+  const release = registerPeers(handle as never, handle as never, native as PeersNative, 'C:\\data', ownerTokens(), {
     chooseFolder: async () => folders.shift() ?? null,
     openExternal: async () => {},
     writeClipboard: text => { clipboard.push(text); },
@@ -40,42 +57,84 @@ function harness(native: Partial<PeersNative>) {
   return {handlers, clipboard, window, call, callFrom, release};
 }
 
-const screen = {kind: 'remote', id: '7', peer: 'peer', peerName: 'Home', session: 's', title: 'Chat',
-  canDrive: true, canFork: true, notice: null};
+const screen = (id: string) => ({kind: 'remote', id, peer: 'peer', peerName: 'Home', session: 's', title: 'Chat',
+  canDrive: true, canFork: true, notice: null});
 
-test('another client cannot see or displace a leased peer screen and disconnect releases it', async () => {
-  const opened = JSON.stringify({...JSON.parse(idleSnapshot), screen});
-  const closed: string[] = [];
+test('parallel owners hold independent native screens and release once per owner', async () => {
+  const screens = new Map<string, ReturnType<typeof screen>>();
+  const released: string[] = [];
+  const calls: {op: string; args: unknown[]}[] = [];
+  let nextId = 0;
+  const snap = (owner: string) => JSON.stringify({...JSON.parse(idleSnapshot), screen: screens.get(owner) ?? {kind: 'panel'}});
   const {window, call, callFrom, release} = harness({
-    peersOpenRemoteSession: async () => opened,
-    peersSnapshot: async () => opened,
-    peersCloseScreen: async (_, id) => { closed.push(id); return idleSnapshot; },
+    peersOpenRemoteSession: async (_dataDir, owner) => {
+      calls.push({op: 'open', args: [_dataDir, owner]});
+      const opened = screen(String(++nextId));
+      screens.set(owner, opened);
+      return snap(owner);
+    },
+    peersSnapshot: async (_dataDir, owner) => {
+      calls.push({op: 'snapshot', args: [_dataDir, owner]});
+      return snap(owner);
+    },
+    peersCloseScreen: async (_dataDir, owner, id) => {
+      calls.push({op: 'close', args: [_dataDir, owner, id]});
+      if (screens.get(owner)?.id !== id) throw new Error('This Peers screen is no longer open');
+      screens.delete(owner);
+      return snap(owner);
+    },
+    peersScanTailnet: async (_dataDir, owner) => {
+      calls.push({op: 'scan', args: [_dataDir, owner]});
+      return JSON.stringify({found: 0, snapshot: JSON.parse(snap(owner))});
+    },
+    peersForkRemoteSession: async (_dataDir, owner) => {
+      calls.push({op: 'fork', args: [_dataDir, owner]});
+      return JSON.stringify({sessionId: 'forked', snapshot: JSON.parse(snap(owner))});
+    },
+    peersTailscaleAuthUrl: async _dataDir => {
+      calls.push({op: 'authUrl', args: [_dataDir]});
+      return 'https://login.tailscale.com/a/abc';
+    },
+    peersRelease: async (_dataDir, owner) => {
+      released.push(owner);
+      screens.delete(owner);
+    },
   });
   const other = {} as BrowserWindow;
-  await call('peersOpenRemoteSession', 'peer', 's');
-  assert.deepEqual((await call('peersSnapshot') as {screen: unknown}).screen, screen);
-  assert.deepEqual((await callFrom(other, 'peersSnapshot') as {screen: unknown}).screen, {kind: 'panel'});
-  await assert.rejects(callFrom(other, 'peersOpenRemoteSession', 'peer', 's'), /already open/);
-  await assert.rejects(callFrom(other, 'peersCloseScreen', '7'), /closed/);
-  assert.deepEqual(closed, []);
+  const firstOpen = await call('peersOpenRemoteSession', 'peer', 's') as {screen: unknown};
+  const secondOpen = await callFrom(other, 'peersOpenRemoteSession', 'peer', 's') as {screen: unknown};
+  assert.deepEqual(firstOpen.screen, screen('1'));
+  assert.deepEqual(secondOpen.screen, screen('2'));
+  assert.deepEqual((await call('peersSnapshot') as {screen: unknown}).screen, screen('1'));
+  assert.deepEqual((await callFrom(other, 'peersSnapshot') as {screen: unknown}).screen, screen('2'));
+
+  const firstToken = calls[0]!.args[1] as string;
+  const secondToken = calls[1]!.args[1] as string;
+  assert.match(firstToken, /^[0-9a-f]{32}$/);
+  assert.match(secondToken, /^[0-9a-f]{32}$/);
+  assert.notEqual(firstToken, secondToken);
+
+  await assert.rejects(callFrom(other, 'peersCloseScreen', '1'), /no longer open/);
+  await call('peersScanTailnet');
+  await call('peersForkRemoteSession', 'peer', 's');
+  await call('peersCopyTailscaleLogin');
+  assert.equal(calls.find(row => row.op === 'scan')!.args[1], firstToken);
+  assert.equal(calls.find(row => row.op === 'fork')!.args[1], firstToken);
+  assert.deepEqual(calls.find(row => row.op === 'authUrl')!.args, ['C:\\data']);
+
   release(window);
-  assert.deepEqual(closed, ['7']);
-  assert.deepEqual((await callFrom(other, 'peersOpenRemoteSession', 'peer', 's') as {screen: unknown}).screen, screen);
+  release(window);
+  assert.deepEqual(released, [firstToken]);
+  assert.deepEqual((await callFrom(other, 'peersSnapshot') as {screen: unknown}).screen, screen('2'));
+
+  await call('peersSnapshot');
+  const freshToken = calls.at(-1)!.args[1] as string;
+  assert.match(freshToken, /^[0-9a-f]{32}$/);
+  assert.notEqual(freshToken, firstToken);
+  release(other);
+  assert.deepEqual(released, [firstToken, secondToken]);
 });
 
-test('a late open after disconnect cannot replace a new client screen', async () => {
-  const closed: string[] = [];
-  const {window, call, callFrom, release} = harness({
-    peersOpenRemoteSession: async () => JSON.stringify({...JSON.parse(idleSnapshot), screen}),
-    peersCloseScreen: async (_, id) => { closed.push(id); return idleSnapshot; },
-  });
-  const opening = call('peersOpenRemoteSession', 'peer', 's');
-  release(window);
-  const other = callFrom({} as BrowserWindow, 'peersOpenRemoteSession', 'peer', 's');
-  await assert.rejects(other, /already open/);
-  await assert.rejects(opening, /closed/);
-  assert.deepEqual(closed, ['7']);
-});
 test('peer keys reach the host clipboard through the registered handler', async () => {
   const key = 'a'.repeat(64);
   const {clipboard, call} = harness({});
@@ -88,7 +147,7 @@ test('a grant may only share the single, window-bound folder picker result', asy
   const tokenGrant = (resource: string) => ({
     peer: key, resource, permission: 'view', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false,
   });
-  const issueGrant = mock.fn(async (_dataDir: string, _input: string, _folder: string | null) => idleSnapshot);
+  const issueGrant = mock.fn(async (_dataDir: string, _owner: string, _input: string, _folder: string | null) => idleSnapshot);
   const {call, callFrom, window} = harness({peersIssueGrant: issueGrant});
 
   await assert.rejects(call('peersIssueGrant', tokenGrant('folder')), /Choose a folder to share first/);
@@ -101,8 +160,9 @@ test('a grant may only share the single, window-bound folder picker result', asy
 
   await call('peersIssueGrant', tokenGrant(picked.token));
   assert.equal(issueGrant.mock.callCount(), 1);
-  assert.equal(issueGrant.mock.calls[0]!.arguments[2], 'C:\\shared');
-  assert.deepEqual(JSON.parse(issueGrant.mock.calls[0]!.arguments[1] as string), tokenGrant('folder'));
+  assert.match(issueGrant.mock.calls[0]!.arguments[1] as string, /^[0-9a-f]{32}$/);
+  assert.equal(issueGrant.mock.calls[0]!.arguments[3], 'C:\\shared');
+  assert.deepEqual(JSON.parse(issueGrant.mock.calls[0]!.arguments[2] as string), tokenGrant('folder'));
 
   await assert.rejects(call('peersIssueGrant', tokenGrant(picked.token)), /Choose a folder to share first/);
   assert.equal(issueGrant.mock.callCount(), 1);
@@ -115,7 +175,7 @@ test('a grant may only share the single, window-bound folder picker result', asy
 
   await call('peersIssueGrant', tokenGrant('{"Prompt":{}}'));
   assert.equal(issueGrant.mock.callCount(), 2);
-  assert.equal(issueGrant.mock.calls[1]!.arguments[2], null);
+  assert.equal(issueGrant.mock.calls[1]!.arguments[3], null);
 });
 
 test('a picker token expires without ever reaching the native layer', async () => {

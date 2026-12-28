@@ -38,14 +38,18 @@ struct Bindings {
 }
 
 impl Bindings {
-    fn active(&self, id: &SessionId) -> Option<RemoteBinding> {
-        self.open.get(id).filter(|open| open.view.ended().is_none()).map(|open| open.binding.clone())
+    fn acquire(&mut self, id: &SessionId) -> Option<RemoteBinding> {
+        let open = self.open.get_mut(id)?;
+        if open.view.ended().is_some() { return None; }
+        open.users += 1;
+        Some(open.binding.clone())
     }
 }
 
 struct OpenRemote {
     binding: RemoteBinding,
     view: Arc<RemoteView>,
+    users: usize,
     _close: watch::Sender<()>,
 }
 
@@ -54,7 +58,7 @@ impl OpenRemote {
         let (close, closed) = watch::channel(());
         let view = Arc::new(view);
         let binding = RemoteBinding::new(id, &view, closed);
-        Self { binding, view, _close: close }
+        Self { binding, view, users: 1, _close: close }
     }
 }
 
@@ -113,25 +117,34 @@ impl Peers for Application {
         let peer = Node::parse_key(peer)?.to_string();
         let id = key(&peer, session);
         let (node, generation) = {
-            let bindings = self.0.remote.bindings.locked();
-            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
+            let mut bindings = self.0.remote.bindings.locked();
+            if let Some(binding) = bindings.acquire(&id) { return Ok(binding); }
             (self.peer_slot().get().ok_or_else(no_peer)?, bindings.generation)
         };
         let view = node.open_remote(&peer, session).await?;
         let (binding, retired) = {
             let mut bindings = self.0.remote.bindings.locked();
-            if bindings.generation != generation { return Err(closed()); }
-            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
-            let open = OpenRemote::new(id.clone(), view);
-            (open.binding.clone(), bindings.open.insert(id, open))
+            if bindings.generation != generation {
+                (Err(closed()), None)
+            } else if let Some(binding) = bindings.acquire(&id) {
+                (Ok(binding), None)
+            } else {
+                let open = OpenRemote::new(id.clone(), view);
+                (Ok(open.binding.clone()), bindings.open.insert(id, open))
+            }
         };
         drop(retired);
-        Ok(binding)
+        binding
     }
 
     fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
         let retired = match self.0.remote.bindings.locked().open.entry(binding.id().clone()) {
-            Entry::Occupied(open) if open.get().binding.same_binding(binding) => open.remove(),
+            Entry::Occupied(mut open) if open.get().binding.same_binding(binding) => {
+                let users = &mut open.get_mut().users;
+                *users = users.saturating_sub(1);
+                if *users > 0 { return false; }
+                open.remove()
+            }
             _ => return false,
         };
         drop(retired);
@@ -356,5 +369,93 @@ mod tests {
         deliver(&app, NodeEvent::PromptRequested { peer, session: "lead".to_owned(), origin: Arc::downgrade(&lead), text: "Delegate it".to_owned() }).await;
         assert!(!app.peer_remote_guard()("child", "build", Action::Exec), "a delegated child carries its launcher's peer");
         app.shutdown().await.unwrap();
+    }
+
+    async fn peer_app(name: &str) -> (tempfile::TempDir, Application, Node) {
+        use std::net::SocketAddr;
+        use std::time::Duration;
+        use omgui_p2p::KeySource;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = omgui_trust::NodeIdentity::generate().unwrap();
+        let key = identity.public_key();
+        let app = Application::open_local(dir.path().into(), NodeKey(key.0), key.to_string()).unwrap();
+        let grants = Arc::new(GrantStore::open(&dir.path().join("grants.db")).unwrap());
+        let mut config = NodeConfig::new(dir.path().join("node"), name, "0.4.2");
+        config.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.mdns = false;
+        config.presence_interval = Duration::from_secs(3600);
+        let node = Node::open(config, KeySource::Memory { reason: "test".into() }, app.library().clone(), grants.authority(&identity)).unwrap();
+        app.peer_slot().set(Some(node.clone()));
+        node.start().await.unwrap();
+        (dir, app, node)
+    }
+
+    fn udp_addr(node: &Node) -> String {
+        match node.status().endpoint {
+            omgui_p2p::Endpoint::Listening { udp, .. } => udp[0].to_string(),
+            other => panic!("not listening: {other:?}"),
+        }
+    }
+
+    fn lease_count(app: &Application, id: &SessionId) -> Option<usize> {
+        app.0.remote.bindings.locked().open.get(id).map(|open| open.users)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_remote_leases_count_users_and_ignore_stale_ended_closes() {
+        use omgui_bus_api::trust::{Resource, Scope};
+        let (_owner_dir, owner_app, owner_node) = peer_app("owner").await;
+        let (_guest_dir, guest_app, guest_node) = peer_app("guest").await;
+        let owner_key = owner_node.key().to_string();
+        let guest_key = guest_node.key().to_string();
+        guest_node.add_peer(&owner_key, Some(&udp_addr(&owner_node))).await.unwrap();
+        owner_node.add_peer(&guest_key, Some(&udp_addr(&guest_node))).await.unwrap();
+
+        let session = "shared-lease";
+        let id = key(&owner_key, session);
+        let writer = owner_app.library().create(session).unwrap().writer;
+        writer.commit(crate::tests::session_root(session, "omp", &owner_key, omgui_util_api::time::now_ms(), [(attr::SCHEMA, 1_i64.into())])).unwrap();
+        let grant_scopes = || vec![Scope::new(Resource::Session { id: session.into() }, [Action::View]).unwrap()];
+        let first_grant = owner_node.issue_grant(&guest_key, grant_scopes(), None, false).await.unwrap();
+
+        assert!(guest_app.open_remote_session(&owner_key, "missing").await.is_err());
+        assert_eq!(lease_count(&guest_app, &key(&owner_key, "missing")), None);
+
+        let b1 = guest_app.open_remote_session(&owner_key, session).await.unwrap();
+        assert_eq!(lease_count(&guest_app, &id), Some(1));
+        let b2 = guest_app.open_remote_session(&owner_key, session).await.unwrap();
+        assert!(b1.same_binding(&b2));
+        assert_eq!(lease_count(&guest_app, &id), Some(2));
+
+        assert!(!guest_app.close_remote_session(&b1));
+        assert_eq!(lease_count(&guest_app, &id), Some(1));
+        assert!(b2.ended().is_none());
+
+        owner_node.revoke_grant(&first_grant).await.unwrap();
+        let root = writer.with_dom(|dom| dom.root().unwrap().id);
+        writer.commit(omgui_core_api::Draft::set(root, attr::TITLE, "after revoke")).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while b2.ended().is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(b2.ended().is_some());
+
+        owner_node.issue_grant(&guest_key, grant_scopes(), None, false).await.unwrap();
+        let replacement = guest_app.open_remote_session(&owner_key, session).await.unwrap();
+        assert!(!replacement.same_binding(&b2));
+        assert_eq!(lease_count(&guest_app, &id), Some(1));
+        assert!(!guest_app.close_remote_session(&b2));
+        assert_eq!(lease_count(&guest_app, &id), Some(1));
+        assert!(replacement.ended().is_none());
+        assert!(guest_app.close_remote_session(&replacement));
+        assert_eq!(lease_count(&guest_app, &id), None);
+
+        let _ = guest_app.detach_peer_node();
+        assert_eq!(guest_app.open_remote_session(&owner_key, session).await.unwrap_err().code, Errc::Closed);
+
+        guest_node.stop().await;
+        owner_node.stop().await;
+        guest_app.shutdown().await.unwrap();
+        owner_app.shutdown().await.unwrap();
     }
 }

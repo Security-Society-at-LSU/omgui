@@ -43,7 +43,7 @@ struct Prompt {
     key: HostKeyPrompt,
 }
 
-pub(super) type Connections = Arc<Mutex<HashMap<String, CancellationToken>>>;
+pub(super) type Connections = Arc<Mutex<HashMap<String, (Option<String>, CancellationToken)>>>;
 
 pub(crate) enum Signer {
     Shared(Arc<dyn TlsVerifySigner>),
@@ -61,8 +61,8 @@ impl RemoteService {
         let connections = Arc::downgrade(&self.connections);
         let pending = move |operation: &str| {
             let prompts = prompts.upgrade()?;
-            let cancel = connections.upgrade()?.locked().get(operation)?.clone();
-            Some((prompts, cancel))
+            let (owner, cancel) = connections.upgrade()?.locked().get(operation)?.clone();
+            Some((prompts, owner, cancel))
         };
         client.register_handler(
             "ssh.host_key_prompt",
@@ -70,13 +70,13 @@ impl RemoteService {
                 let pending = pending.clone();
                 Box::pin(async move {
                     let p: Prompt = serde_json::from_value(params)?;
-                    let Some((prompts, cancel)) = pending(&p.operation) else {
+                    let Some((prompts, owner, cancel)) = pending(&p.operation) else {
                         return Ok(Value::Bool(false));
                     };
                     let accepted = tokio::select! {
                         biased;
                         () = cancel.cancelled() => false,
-                        accepted = prompts.decide(p.key) => accepted,
+                        accepted = prompts.decide(owner, p.key) => accepted,
                     };
                     Ok(Value::Bool(accepted))
                 })
@@ -91,7 +91,7 @@ impl RemoteService {
         }
     }
 
-    pub(crate) async fn session(&self, host: &Host) -> Result<Session> {
+    pub(crate) async fn session(&self, host: &Host, owner: Option<String>) -> Result<Session> {
         let hops = host.hops().map(|hop| {
             let agent = match &hop.agent {
                 AgentSocket::Path(path) => Some(path),
@@ -109,7 +109,7 @@ impl RemoteService {
         params["hops"] = hops;
         let client = netd.clone();
         let id = omgui_task::detached(|cancel| {
-            self.connections.locked().insert(pending.to_string(), cancel.clone());
+            self.connections.locked().insert(pending.to_string(), (owner, cancel.clone()));
             async move {
                 cancellable_call(&client, "ssh.connect", "ssh.cancel_connect", &params, &cancel).await
             }

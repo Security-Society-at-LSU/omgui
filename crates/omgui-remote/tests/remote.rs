@@ -250,7 +250,7 @@ async fn interactive_shell_delivers_data_resize_and_exit_status() {
     use omgui_remote::ShellRead;
 
     let rig = Rig::new(open(), Setup::default()).await;
-    let mut shell = rig.service.open_shell("box", 80, 24).await.unwrap();
+    let mut shell = rig.service.open_shell("box", 80, 24, None).await.unwrap();
     assert_eq!(shell.reader.read().await, ShellRead::Data(bytes::Bytes::from_static(b"ready")));
     shell.writer.resize(120, 40).await.unwrap();
     shell.writer.write(bytes::Bytes::from_static(b"echo")).await.unwrap();
@@ -261,7 +261,7 @@ async fn interactive_shell_delivers_data_resize_and_exit_status() {
     rig.server.wait_for("resize", "120 40").await;
     assert_eq!(rig.server.seen("resize"), ["120 40"]);
 
-    let mut shell = rig.service.open_shell("box", 80, 24).await.unwrap();
+    let mut shell = rig.service.open_shell("box", 80, 24, None).await.unwrap();
     assert_eq!(shell.reader.read().await, ShellRead::Data(bytes::Bytes::from_static(b"ready")));
     shell.writer.close().await.unwrap();
     shell.writer.close().await.unwrap();
