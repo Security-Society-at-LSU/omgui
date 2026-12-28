@@ -14,50 +14,54 @@ import (
 
 func rawDataConn(t *testing.T, addr string, token [16]byte) net.Conn {
 	t.Helper()
-	conn, err := net.Dial("tcp", addr)
+	conn, err := rawAuth(t, addr, append([]byte{authData}, token[:]...))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Write(append([]byte{authData}, token[:]...)); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		conn.Close()
 		t.Fatalf("data auth failed: %v", err)
 	}
-	conn.SetReadDeadline(time.Time{})
 	return conn
 }
 
 func expectRejected(t *testing.T, addr string, token [16]byte, why string) {
 	t.Helper()
-	conn, err := net.Dial("tcp", addr)
+	expectAuthRejection(t, addr, append([]byte{authData}, token[:]...), why)
+}
+
+func registerToken(t *testing.T, tokens *Tokens, ctx context.Context) ([16]byte, <-chan net.Conn) {
+	t.Helper()
+	token, ch, err := tokens.Register(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	if _, err := conn.Write(append([]byte{authData}, token[:]...)); err != nil {
-		t.Fatal(err)
+	return token, ch
+}
+
+func expectClosed(t *testing.T, ch <-chan net.Conn, why string) {
+	t.Helper()
+	select {
+	case conn, ok := <-ch:
+		if ok {
+			if conn != nil {
+				conn.Close()
+			}
+			t.Fatalf("connection delivered after %s", why)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("registration channel did not close on %s", why)
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err == nil {
-		t.Fatalf("%s: connection was accepted", why)
+}
+
+func expectNoRegistrations(t *testing.T, tokens *Tokens) {
+	t.Helper()
+	tokens.mu.Lock()
+	defer tokens.mu.Unlock()
+	if len(tokens.regs) != 0 {
+		t.Fatalf("leftover registrations: %d", len(tokens.regs))
 	}
 }
 
 func TestTokenSingleUse(t *testing.T) {
 	ts := startTestServer(t, nil)
-	token, ch, err := ts.tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token, ch := registerToken(t, ts.tokens, context.Background())
 
 	c1 := rawDataConn(t, ts.addr, token)
 	defer c1.Close()
@@ -83,55 +87,20 @@ func TestTokenExpiryDeterministic(t *testing.T) {
 	tokens := newTokens(40 * time.Millisecond)
 	ts := startTestServerTokens(t, nil, tokens)
 
-	token, ch, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case _, ok := <-ch:
-		if ok {
-			t.Fatal("token delivered after expiry window")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("registration channel was not closed on expiry")
-	}
-
+	token, ch := registerToken(t, tokens, context.Background())
+	expectClosed(t, ch, "expiry")
 	expectRejected(t, ts.addr, token, "expired token")
-
-	tokens.mu.Lock()
-	defer tokens.mu.Unlock()
-	if len(tokens.regs) != 0 {
-		t.Fatalf("leftover registrations after expiry: %d", len(tokens.regs))
-	}
+	expectNoRegistrations(t, tokens)
 }
 
 func TestTokenCancel(t *testing.T) {
 	ts := startTestServer(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
-	token, ch, err := ts.tokens.Register(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	token, ch := registerToken(t, ts.tokens, ctx)
 	cancel()
-
-	select {
-	case _, ok := <-ch:
-		if ok {
-			t.Fatal("token delivered after cancellation")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("registration channel was not closed on cancellation")
-	}
-
+	expectClosed(t, ch, "cancellation")
 	expectRejected(t, ts.addr, token, "canceled token")
-
-	ts.tokens.mu.Lock()
-	defer ts.tokens.mu.Unlock()
-	if len(ts.tokens.regs) != 0 {
-		t.Fatalf("leftover registrations after cancel: %d", len(ts.tokens.regs))
-	}
+	expectNoRegistrations(t, ts.tokens)
 }
 
 func TestTokensClose(t *testing.T) {
@@ -142,10 +111,7 @@ func TestTokensClose(t *testing.T) {
 	chans := make([]<-chan net.Conn, 0, n)
 	var first [16]byte
 	for i := range n {
-		token, ch, err := tokens.Register(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
+		token, ch := registerToken(t, tokens, context.Background())
 		if i == 0 {
 			first = token
 		}
@@ -155,14 +121,7 @@ func TestTokensClose(t *testing.T) {
 	tokens.Close()
 
 	for i, ch := range chans {
-		select {
-		case _, ok := <-ch:
-			if ok {
-				t.Fatalf("channel %d delivered after registry close", i)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("channel %d not closed on registry shutdown", i)
-		}
+		expectClosed(t, ch, fmt.Sprintf("shutdown of channel %d", i))
 	}
 
 	expectRejected(t, ts.addr, first, "closed registry token")
@@ -171,21 +130,14 @@ func TestTokensClose(t *testing.T) {
 		t.Fatal("Register succeeded after Close")
 	}
 
-	tokens.mu.Lock()
-	defer tokens.mu.Unlock()
-	if len(tokens.regs) != 0 {
-		t.Fatalf("leftover registrations after close: %d", len(tokens.regs))
-	}
+	expectNoRegistrations(t, tokens)
 }
 
 func TestTokenUniqueness(t *testing.T) {
 	tokens := NewTokens()
 	seen := make(map[[16]byte]bool)
 	for range 32 {
-		token, ch, err := tokens.Register(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
+		token, _ := registerToken(t, tokens, context.Background())
 		if seen[token] {
 			t.Fatalf("duplicate token %x", token)
 		}
@@ -194,17 +146,13 @@ func TestTokenUniqueness(t *testing.T) {
 		if token == zero {
 			t.Fatal("zero token issued")
 		}
-		_ = ch
 	}
 	tokens.Close()
 }
 
 func TestStreamByteData(t *testing.T) {
 	ts := startTestServer(t, nil)
-	token, ch, err := ts.tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token, ch := registerToken(t, ts.tokens, context.Background())
 
 	conn := rawDataConn(t, ts.addr, token)
 	defer conn.Close()
@@ -257,14 +205,8 @@ func TestTokensBoundAndRelease(t *testing.T) {
 	defer tokens.Close()
 	ts := startTestServerTokens(t, nil, tokens)
 
-	tok1, ch1, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok2, ch2, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tok1, ch1 := registerToken(t, tokens, context.Background())
+	tok2, ch2 := registerToken(t, tokens, context.Background())
 	if _, _, err := tokens.Register(context.Background()); !errors.Is(err, ErrTokensFull) {
 		t.Fatalf("3rd Register err = %v, want ErrTokensFull", err)
 	}
@@ -276,10 +218,7 @@ func TestTokensBoundAndRelease(t *testing.T) {
 		t.Fatal("cancelled token channel remained open")
 	}
 
-	tok3, ch3, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatalf("Register after Cancel: %v", err)
-	}
+	registerToken(t, tokens, context.Background())
 	if _, _, err := tokens.Register(context.Background()); !errors.Is(err, ErrTokensFull) {
 		t.Fatalf("Register at cap after Cancel err = %v, want ErrTokensFull", err)
 	}
@@ -293,43 +232,19 @@ func TestTokensBoundAndRelease(t *testing.T) {
 		t.Fatal("consumed token connection not delivered")
 	}
 
-	tok4, ch4, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatalf("Register after consume: %v", err)
-	}
-	_ = tok3
-	_ = tok4
-	_ = ch3
-	_ = ch4
+	registerToken(t, tokens, context.Background())
 }
 
 func TestTokenAckFailureClosesWaiter(t *testing.T) {
 	tokens := NewTokens()
 	defer tokens.Close()
 
-	tok, ch, err := tokens.Register(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tok, ch := registerToken(t, tokens, context.Background())
 
 	client, server := net.Pipe()
 	_ = client.Close()
 	tokens.acceptData(server, tok[:])
 
-	select {
-	case conn, ok := <-ch:
-		if ok {
-			conn.Close()
-			t.Fatal("expected channel close on ack failure")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiter channel did not close on ack failure")
-	}
-
-	tokens.mu.Lock()
-	left := len(tokens.regs)
-	tokens.mu.Unlock()
-	if left != 0 {
-		t.Fatalf("leftover registrations after ack failure: %d", left)
-	}
+	expectClosed(t, ch, "ack failure")
+	expectNoRegistrations(t, tokens)
 }
