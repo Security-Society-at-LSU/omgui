@@ -37,7 +37,7 @@ import {
   BusyMessageModeContext, Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
 } from '../../features/composer/renderer/wiring';
 import {
-  MessageContent, createTranscriptStore, SelectedTranscript, provideTranscript, useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
+  MessageContent, createTranscriptStore, SelectedTranscript, provideTranscript, useSelectedTranscript, useDelegatedTranscript, copyTranscriptMath,
 } from '../../features/transcript/renderer/wiring';
 import {SessionFeed} from '../../ui/sessionFeed';
 import {sessionTitle} from '../../features/sessions/shared/api';
@@ -105,7 +105,7 @@ const slots = {
   UnavailableTile,
   ExtensionSettings, GrantPrompt,
   useVoiceHistory, voiceAnchors, useProjectNotesGuard,
-  useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
+  useSelectedTranscript, useDelegatedTranscript, copyTranscriptMath,
   attachTheme, useThoughtStream,
   turnSurfaceReferences,
   applyModelChoice, invalidateModelCatalog, watchModelSettings,

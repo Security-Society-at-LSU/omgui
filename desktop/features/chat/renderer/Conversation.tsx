@@ -1,7 +1,7 @@
 import type {MobileActions} from '../../navigation/renderer/api';
 import {useSlots} from './slots';
 import {errorMessage} from '../../../app/shared/errorMessage';
-import {createContext, createRef, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject} from 'react';
+import {createContext, createRef, use, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {
   Button, ChatLayout, ChatMessageList, HStack, Heading, Icon,
@@ -470,10 +470,18 @@ type ChatProps = {
 };
 
 const loadingConversation = <Spinner label="Loading conversation…" />;
+const ParentMessages = createContext<{live: TranscriptRead; messages?: Transcript['messages']} | null>(null);
+
+function SessionMessages({id, children}: {id: string | null; children: ReactNode}) {
+  const {useSelectedTranscript, useOutgoing} = useSlots();
+  const {read: live} = useSelectedTranscript(id, 'live');
+  const messages = useOutgoing(live.data?.messages);
+  return <ParentMessages value={{live, messages}}>{children}</ParentMessages>;
+}
 
 function Conversation({options, read, shown, detached, positions, needsInput, status, collapse, composer, decisions, retry, thoughtStream}: ChatProps) {
   const {ExtensionSlot, MobileHost, MobileNav, NewSessionControls, PendingMessage,
-    useLiveTranscript, useOutgoing, useDelegatedChildren, useVoiceHistory, copyTranscriptMath,
+    useDelegatedChildren, useVoiceHistory, copyTranscriptMath,
     turnSurfaceReferences, voiceAnchors, stepChatTextSize} = useSlots();
   const {title, project, harness, workspace, compactNav, compactNew, topbarControls, openChildSession} = options;
   const {id, data, error: readFailed} = read;
@@ -482,10 +490,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const selectedChild = children?.find(child => child.childSessionId === childTab);
   const parentVisible = shown && !selectedChild;
   const viewingChild = shown && !!selectedChild;
-  const current = useLiveTranscript(!viewingChild);
-  const live = current?.id === id ? current : read;
-  const outgoing = useOutgoing(live.data?.messages);
-  const messages = viewingChild ? undefined : outgoing;
+  const {live, messages} = viewingChild ? {live: read, messages: undefined} : use(ParentMessages)!;
   const layoutMessages = messages && messages === live.data?.messages ? data?.messages : messages;
   const streamingId = live.streamingId;
   const jump = options.activityChatJump?.sessionId === id ? options.activityChatJump : undefined;
@@ -748,6 +753,9 @@ export function ConversationTilesProvider({options, children, sessionTabs}: {
   };
 
   return <VoiceHistory>
-    <ConversationTileContext.Provider value={renderTile}>{children}{portals}</ConversationTileContext.Provider>
+    <ConversationTileContext value={renderTile}>
+      <SessionMessages id={id}>{children}</SessionMessages>
+      {portals}
+    </ConversationTileContext>
   </VoiceHistory>;
 }

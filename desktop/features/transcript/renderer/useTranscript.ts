@@ -10,14 +10,6 @@ export function SelectedTranscript({store, id, children}: {store: TranscriptStor
   return createElement(Selection, {value: store}, children);
 }
 
-const inactive = () => () => {};
-const noTranscript = () => null;
-
-export function useLiveTranscript(visible: boolean) {
-  const store = useContext(Selection)!;
-  return useSyncExternalStore<TranscriptRead | null>(visible ? store.subscribe : inactive, visible ? store.getSnapshot : noTranscript);
-}
-
 export function useDelegatedTranscript(id: string) {
   const store = useContext(Selection)!;
   const cursor = useMemo(() => store.delegated(id), [store, id]);
@@ -25,14 +17,12 @@ export function useDelegatedTranscript(id: string) {
   return {read, retry: cursor.refresh};
 }
 
-export function useSelectedTranscript(id: string | null) {
+export function useSelectedTranscript(id: string | null, mode: 'live' | 'layout' = 'layout') {
   const store = useContext(Selection)!;
-  const selected = useSyncExternalStore(store.subscribe, store.getLayoutSnapshot);
-  return {read: currentRead(store, selected, id), retry: store.refresh, outputRate: store.getOutputRate};
-}
-
-function currentRead(store: TranscriptStore, selected: TranscriptRead, id: string | null): TranscriptRead {
-  if (selected.id === id) return selected;
-  const cached = store.getCached(id);
-  return cached ? {...cached, revalidating: true} : {id};
+  let read: TranscriptRead = useSyncExternalStore(store.subscribe, mode === 'live' ? store.getSnapshot : store.getLayoutSnapshot);
+  if (read.id !== id) {
+    const cached = store.getCached(id);
+    read = cached ? {...cached, revalidating: true} : {id};
+  }
+  return {read, retry: store.refresh, outputRate: store.getOutputRate};
 }
