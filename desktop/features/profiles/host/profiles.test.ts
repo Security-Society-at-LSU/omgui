@@ -388,37 +388,37 @@ test('imported confirmation returns the retained host plan', async () => {
     /expects 1 arguments/);
 });
 
-test('imported preparation denies disallowed commands and releases the plan', async () => {
-  for (const action of [
-    {kind: 'command', value: 'session.new'},
-    {kind: 'command', value: ' tab.diff '},
-    {kind: 'command', value: 'panel.reveal.diff'},
-    {kind: 'open', value: 'files'},
-    {kind: 'theme', value: 'dark'},
-    {kind: 'profile', value: 'work'},
-  ]) {
-    const profilesFinishButton = mock.fn(async () => {});
-    const {call} = setup({
-      profilesPrepareButton: async () => prepared([action], null, 'imported'),
-      profilesFinishButton,
-    });
-    await assert.rejects(call('profilesPrepareButton', 'work', 'run', context), /not allowed for imported/, JSON.stringify(action));
-    assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
-    await assert.rejects(call('profilesConfirmButton', 'plan-1'), /Unknown button run/);
-  }
+test('imported preparation passes native policy rejection through without releasing a plan', async () => {
+  const error = new Error('Command `session.new` is not allowed for imported profiles.');
+  const profilesFinishButton = mock.fn(async () => {});
+  const {call} = setup({
+    profilesPrepareButton: async () => { throw error; },
+    profilesFinishButton,
+  });
+  await assert.rejects(
+    call('profilesPrepareButton', 'work', 'run', context),
+    {message: error.message},
+  );
+  assert.equal(profilesFinishButton.mock.callCount(), 0);
+  await assert.rejects(call('profilesConfirmButton', 'plan-1'), /Unknown button run/);
 });
 
-test('a shell request cannot bypass a denied imported plan by skipping confirmation', async () => {
+test('a shell request cannot bypass a native imported rejection', async () => {
+  const error = new Error('Command `session.new` is not allowed for imported profiles.');
   const showMessageBox = mock.fn(async () => ({response: 0, checkboxChecked: false}));
   const profilesRunButtonShell = mock.fn(async () => null);
+  const profilesFinishButton = mock.fn(async () => {});
   const {call} = setup({
-    profilesPrepareButton: async () => prepared([
-      {kind: 'shell', value: 'echo hi'}, {kind: 'command', value: 'session.new'},
-    ], '/tmp/work', 'imported'),
+    profilesPrepareButton: async () => { throw error; },
     profilesRunButtonShell,
+    profilesFinishButton,
   }, {showMessageBox});
-  await assert.rejects(call('profilesPrepareButton', 'work', 'run', context), /not allowed for imported/);
+  await assert.rejects(
+    call('profilesPrepareButton', 'work', 'run', context),
+    {message: error.message},
+  );
   await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /Unknown button run/);
+  assert.equal(profilesFinishButton.mock.callCount(), 0);
   assert.equal(showMessageBox.mock.callCount(), 0);
   assert.equal(profilesRunButtonShell.mock.callCount(), 0);
   await assert.rejects(call('profilesConfirmButton', 'plan-1'), /Unknown button run/);

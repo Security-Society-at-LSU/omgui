@@ -624,19 +624,31 @@ impl Mapper {
             w.set(call, attr::ENDED, ended)?;
             if let Some(job) = tool.job { w.set(job, attr::ENDED, ended)?; }
             if let Some(result) = result {
-                let attrs = if tool.name == "bash" {
-                    omp_bash_spill(result).map(|spill| {
+                let text = content(result).unwrap_or_else(|| result.to_string());
+                let mut attrs = Vec::new();
+                if tool.name == "bash" {
+                    if let Some(spill) = omp_bash_spill(result) {
                         let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
                             String::new()
                         } else {
                             format!("{}:{spill}", self.native_output_scope)
                         };
-                        (native_attr::OMP_FULL_OUTPUT, marker.into())
-                    })
-                } else if !is_error {
-                    edit_diff(&tool.name, result).map(|diff| (native_attr::OMP_EDIT_DIFF, diff.into()))
-                } else { None };
-                insert_result(w, call, content(result).unwrap_or_else(|| result.to_string()), Some(is_error), attrs)?;
+                        attrs.push((native_attr::OMP_FULL_OUTPUT, marker.into()));
+                    }
+                    if let Some(styled) = super::bash_colors::styled(result, &text) {
+                        attrs.push((native_attr::OMP_STYLED_OUTPUT, styled.into()));
+                    }
+                    if let Some(job) = tool.job {
+                        let mut styled = None;
+                        w.read(&mut |dom| styled = dom.get(job).and_then(|job| super::bash_colors::styled(result, &job.text)));
+                        w.set_if_some(job, native_attr::OMP_STYLED_OUTPUT, styled)?;
+                    }
+                } else if !is_error
+                    && let Some(diff) = edit_diff(&tool.name, result)
+                {
+                    attrs.push((native_attr::OMP_EDIT_DIFF, diff.into()));
+                }
+                insert_result(w, call, text, Some(is_error), attrs)?;
             }
             tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
             w.set(call, attr::STATUS, tool.status)?;

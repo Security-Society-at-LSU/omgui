@@ -87,13 +87,16 @@ impl Prompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptView {
     pub id: u64,
+    pub owner: Option<String>,
     pub prompt: Prompt,
 }
+
+type Reply = Box<dyn Any + Send>;
 
 #[derive(Default)]
 struct Queue {
     next: u64,
-    pending: BTreeMap<u64, (Prompt, Box<dyn Any + Send>)>,
+    pending: BTreeMap<u64, (Option<String>, Prompt, Reply)>,
 }
 
 #[derive(Default)]
@@ -111,13 +114,13 @@ impl PromptQueue {
         self.changed.send_modify(|generation| *generation += 1);
     }
 
-    async fn ask<R: Send + 'static>(&self, prompt: Prompt) -> Option<R> {
+    async fn ask<R: Send + 'static>(&self, owner: Option<String>, prompt: Prompt) -> Option<R> {
         let (tx, rx) = oneshot::channel::<R>();
         let id = {
             let mut queue = self.queue.locked();
             queue.next += 1;
             let id = queue.next;
-            queue.pending.insert(id, (prompt, Box::new(tx)));
+            queue.pending.insert(id, (owner, prompt, Box::new(tx)));
             id
         };
         self.bump();
@@ -134,12 +137,16 @@ impl PromptQueue {
     }
 
     pub fn pending(&self) -> Vec<PromptView> {
-        self.queue.locked().pending.iter().map(|(id, (prompt, _))| PromptView { id: *id, prompt: prompt.clone() }).collect()
+        self.queue.locked().pending.iter().map(|(id, (owner, prompt, _))| PromptView {
+            id: *id,
+            owner: owner.clone(),
+            prompt: prompt.clone(),
+        }).collect()
     }
 
     pub fn answer<R: Send + 'static>(&self, id: u64, reply: R) -> bool {
-        let answer = self.queue.locked().pending.extract_if(id..=id, |_, (_, tx)| tx.is::<oneshot::Sender<R>>()).next();
-        let Some((_, (_, tx))) = answer else {
+        let answer = self.queue.locked().pending.extract_if(id..=id, |_, (_, _, tx)| tx.is::<oneshot::Sender<R>>()).next();
+        let Some((_, (_, _, tx))) = answer else {
             return false;
         };
         self.bump();
@@ -147,7 +154,7 @@ impl PromptQueue {
     }
 
     pub fn deny_session(&self, session_id: &str) {
-        let ids: Vec<_> = self.queue.locked().pending.iter().filter_map(|(&id, (prompt, _))| {
+        let ids: Vec<_> = self.queue.locked().pending.iter().filter_map(|(&id, (_, prompt, _))| {
             (prompt.approval_session() == Some(session_id)).then_some(id)
         }).collect();
         for id in ids {
@@ -155,15 +162,57 @@ impl PromptQueue {
         }
     }
 
-    pub(crate) async fn decide(&self, prompt: HostKeyPrompt) -> bool {
-        self.ask(Prompt::HostKey(prompt)).await.unwrap_or(false)
+    pub(crate) async fn decide(&self, owner: Option<String>, prompt: HostKeyPrompt) -> bool {
+        self.ask(owner, Prompt::HostKey(prompt)).await.unwrap_or(false)
     }
 
     pub(crate) async fn approve(&self, request: ApprovalRequest) -> Approval {
-        self.ask(Prompt::Approval(request)).await.unwrap_or(Approval::Deny { reason: Some("no answer".into()) })
+        self.ask(None, Prompt::Approval(request)).await.unwrap_or(Approval::Deny { reason: Some("no answer".into()) })
     }
 
     pub async fn confirm_local(&self, request: LocalApproval) -> bool {
-        matches!(self.ask(Prompt::LocalApproval(request)).await, Some(Approval::AllowOnce))
+        matches!(self.ask(None, Prompt::LocalApproval(request)).await, Some(Approval::AllowOnce))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key() -> HostKeyPrompt {
+        HostKeyPrompt {
+            host: "build".into(),
+            hostname: "build.example".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            change: HostKeyChange::New,
+        }
+    }
+
+    #[tokio::test]
+    async fn decide_stores_owner_and_approvals_are_ownerless() {
+        let queue = PromptQueue::new();
+        let mut f = Box::pin(queue.decide(Some("a".repeat(32)), sample_key()));
+        let mut g = Box::pin(queue.decide(None, sample_key()));
+        let mut h = Box::pin(queue.approve(ApprovalRequest {
+            session_id: "s".into(),
+            host: "build".into(),
+            action: Action::Command,
+            target: "ls".into(),
+            detail: String::new(),
+        }));
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(f.as_mut().poll(cx).is_pending());
+        assert!(g.as_mut().poll(cx).is_pending());
+        assert!(h.as_mut().poll(cx).is_pending());
+        let pending = queue.pending();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].owner.as_deref(), Some("a".repeat(32).as_str()));
+        assert_eq!(pending[1].owner, None);
+        assert_eq!(pending[2].owner, None);
+        assert!(queue.answer(pending[0].id, true));
+        assert_eq!(queue.pending().len(), 2);
+        assert!(f.await);
     }
 }

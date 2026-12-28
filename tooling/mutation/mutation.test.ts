@@ -82,6 +82,26 @@ test('a surviving changed operator requires a matching reason; a killed one cann
   await assert.rejects(mutate(root, base), /invalid or duplicate/);
 });
 
+test('a component test uses the JSX runtime of the mutated checkout', async t => {
+  const component = 'desktop/app/badge.tsx';
+  const suite = 'desktop/app/badge.test.tsx';
+  const badge = `export const Badge = ({count}: {count: number}) => <b>{count > 9 ? 'many' : count}</b>;`;
+  const {root, base, commit} = repository(t, {
+    'desktop/tsconfig.base.json': readFileSync(new URL('../../desktop/tsconfig.base.json', import.meta.url), 'utf8'),
+    [component]: badge.replace('> 9', '< 9'),
+    [suite]: `import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {Badge} from './badge';
+test('badge', () => assert.deepEqual([8, 9, 10].map(count => renderToStaticMarkup(<Badge count={count} />)), ['<b>8</b>', '<b>9</b>', '<b>many</b>']));`,
+  });
+  commit({[component]: badge});
+  symlinkSync(modules, join(root, 'desktop/node_modules'), 'junction');
+  const report = await mutate(root, base);
+  assert.ok(report.results.length);
+  assert.ok(report.results.every(result => result.status === 'killed'));
+});
+
 test('untracked JS with Unicode and identical arrow bodies produces distinct fingerprints', async t => {
   const {root, base} = repository(t, {[policy]: '[]'});
   mkdirSync(join(root, 'desktop/app'), {recursive: true});

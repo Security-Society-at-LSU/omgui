@@ -1,4 +1,4 @@
-import {globSync, mkdtempSync, rmSync} from 'node:fs';
+import {existsSync, globSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {run} from 'node:test';
@@ -18,7 +18,10 @@ interface FileResult {
 }
 
 const [tier, verbosity, ...paths] = process.argv.slice(2);
-if (tier === 'unit') process.env.TSX_TSCONFIG_PATH = fileURLToPath(new URL('../../desktop/tsconfig.base.json', import.meta.url));
+if (tier === 'unit') {
+  const config = resolve('tsconfig.base.json');
+  process.env.TSX_TSCONFIG_PATH = existsSync(config) ? config : fileURLToPath(new URL('../../desktop/tsconfig.base.json', import.meta.url));
+}
 if (tier === 'native') process.env.OMGUI_NODE_KEY_STORE = 'file';
 if (tier === 'tooling') {
   process.env.TSX_TSCONFIG_PATH = resolve('../tooling/tsconfig.json');

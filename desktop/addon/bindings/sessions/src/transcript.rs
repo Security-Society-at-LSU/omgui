@@ -611,7 +611,8 @@ fn project_call(dom: &Dom, calls: &CallLookup<'_>, call: &Node) -> Value {
             ElementKind::Result if approval.is_none() => {
                 let error = part.bool_attr(attr::IS_ERROR) == Some(true);
                 result_error |= error;
-                result = Some(part.str_attr(native_attr::OMP_EDIT_DIFF).unwrap_or(&part.text));
+                result = Some(part.str_attr(native_attr::OMP_EDIT_DIFF)
+                    .or_else(|| part.str_attr(native_attr::OMP_STYLED_OUTPUT)).unwrap_or(&part.text));
                 if part.text.trim().is_empty() { continue; }
                 has_error_text |= error;
                 if error { "Error" } else { "Result" }
@@ -721,7 +722,8 @@ fn project_job(job: &Node) -> Value {
     let mut projected = row(job, "tool", text);
     let meta = activity(kind, &label, status, duration(job, status));
     projected["activity"] = if shell {
-        with_preview(meta, "command", job.str_attr(attr::COMMAND).unwrap_or_default().to_owned(), &job.text, None, job.int_attr(attr::STARTED))
+        let output = job.str_attr(native_attr::OMP_STYLED_OUTPUT).unwrap_or(&job.text);
+        with_preview(meta, "command", job.str_attr(attr::COMMAND).unwrap_or_default().to_owned(), output, None, job.int_attr(attr::STARTED))
     } else { meta };
     projected
 }
@@ -1552,5 +1554,58 @@ mod tests {
         let (full, preview) = (full.to_string().len(), preview.to_string().len());
         eprintln!("transcript payload: full {full} bytes, preview {preview} bytes");
         assert!(preview * 10 < full, "preview {preview} bytes, full transcript {full} bytes");
+    }
+
+    #[test]
+    fn omp_bash_styled_output_drives_transcript_preview_while_preserving_plain_text() {
+        let (sink, mut mapper) = omp_preview_fixture();
+        let plain = "GREEN\nRED\n\nCommand exited with code 9";
+        let styled = "\x1b[32mGREEN\x1b[0m\n\x1b[31mRED\x1b[0m\n\nCommand exited with code 9";
+        omp_frame(&sink, &mut mapper, 10, start_bash("cmd", "printf colors"));
+        let live = omp_frame(&sink, &mut mapper, 20, json!({
+            "type": "tool_execution_update",
+            "toolCallId": "cmd",
+            "toolName": "bash",
+            "partialResult": {
+                "content": [{"type": "text", "text": "GREEN\n"}],
+                "details": {"trace": {"history": [{"kind": "Output", "fd": 1, "text": "\x1b[32mGREEN\x1b[0m\n"}]}}
+            }
+        }));
+        assert_eq!(live["messages"][0]["activity"]["preview"]["output"], "GREEN\n");
+        let done = omp_frame(&sink, &mut mapper, 30, json!({
+            "type": "tool_execution_end",
+            "toolCallId": "cmd",
+            "toolName": "bash",
+            "isError": true,
+            "result": {
+                "content": [{"type": "text", "text": plain}],
+                "details": {"trace": {"history": [
+                    {"kind": "Output", "fd": 1, "text": "\x1b[32mGREEN\x1b[0m\n"},
+                    {"kind": "Output", "fd": 2, "text": "\x1b[31mRED\x1b[0m\n"}
+                ]}}
+            }
+        }));
+        assert_eq!(done["messages"][0]["activity"]["preview"]["output"], styled);
+        assert_eq!(done["messages"][0]["text"], format!("bash\n\nInput:\n{{\"command\":\"printf colors\"}}\n\nError:\n{plain}"));
+        let preview_view = sink.with_dom(preview);
+        assert_eq!(preview_view[0]["activity"]["preview"]["output"], styled);
+    }
+
+    #[test]
+    fn standalone_shell_job_uses_styled_output_for_preview_and_plain_for_text() {
+        let (sink, root) = session_fixture("omp");
+        let w = DomWriter::new(&sink).at(1);
+        let plain = "ok";
+        let styled = "\x1b[32mok\x1b[0m";
+        let job = w.insert(root, ElementKind::Job, [
+            (attr::KIND, Attr::from(JobKind::Shell)),
+            (attr::COMMAND, "echo ok".into()),
+            (attr::STATUS, JobStatus::Done.into()),
+            (native_attr::OMP_STYLED_OUTPUT, styled.into()),
+        ], plain).unwrap();
+        let rows = sink.with_dom(project)["messages"].take();
+        assert_eq!(rows[0]["id"], job.to_string());
+        assert_eq!(rows[0]["text"], "echo ok\n\nok");
+        assert_eq!(rows[0]["activity"]["preview"]["output"], styled);
     }
 }

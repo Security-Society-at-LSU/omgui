@@ -171,3 +171,8 @@ export function watchMainRenderer(window: BrowserWindow, release: {
     release.accounts(window);
   });
 }
+
+export interface Owners {
+  get(owner: object): string;
+  release(owner: object): string | undefined;
+}

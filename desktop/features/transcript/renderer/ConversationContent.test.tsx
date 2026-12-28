@@ -123,3 +123,52 @@ test('an idle extension notice restores the latest summary when enabled and the 
   assert.equal(renderToStaticMarkup(row), disabled);
   assert.equal(renderToStaticMarkup(preview), 'plain preview');
 });
+
+test('long streaming reply with non-definition brackets stays split into sections and matches final text', () => {
+  const intro = 'Introduction. '.repeat(80).trim();
+  const text = `${intro}\n\nMatch [^a-z] and x[1]: y in prose, \`[^a-z]\`, and \`x[1]: y\`.\n\n\`\`\`js\nconst re = /[^a-z]/;\nconst value = x[1]: y;\n\`\`\`\n\nClosing paragraph.\n\n`;
+  const streaming = render(text, {streaming: true});
+  const final = render(text);
+  assert.ok(streaming.split('role="document"').length - 1 >= 2);
+  assert.equal(streaming.replace(/<[^>]*>/g, ''), final.replace(/<[^>]*>/g, ''));
+});
+
+test('actual link and footnote definitions resolve while streaming', () => {
+  const links: [string, RegExp][] = [
+    ['[the guide]\n\n[the guide]: https://example.com/guide', /<a href="https:\/\/example\.com\/guide">the guide<\/a>/],
+    ['[spaced]\n\n   [spaced]: https://example.com/spaced', /<a href="https:\/\/example\.com\/spaced">spaced<\/a>/],
+    ['[a\\]b]\n\n[a\\]b]: https://example.com/escaped', /<a href="https:\/\/example\.com\/escaped">a\]b<\/a>/],
+    ['[slash][a\\\\]\n\n[a\\\\]: https://example.com/backslash', /<a href="https:\/\/example\.com\/backslash">slash<\/a>/],
+  ];
+  for (const [text, anchor] of links) {
+    assert.match(render(text, {streaming: true}), anchor, text);
+  }
+  for (const [text, body] of [
+    ['Read note.[^1]\n\n[^1]: Footnote body.', 'Footnote body.'],
+    ['Read note.[^2]\n\n   [^2]: Indented footnote body.', 'Indented footnote body.'],
+  ]) {
+    const html = render(text, {streaming: true});
+    assert.match(html, /role="doc-footnote"/, text);
+    assert.match(html, /aria-controls="[^"]*-footnote-1"/, text);
+    assert.ok(html.includes(body), text);
+  }
+});
+
+test('undefined footnote and link references render identically while streaming and when final', () => {
+  const paragraph = (html: string) => {
+    const start = html.indexOf('role="paragraph"');
+    assert.ok(start >= 0);
+    return html.slice(start, html.indexOf('</div>', start));
+  };
+  for (const [text, literal] of [
+    ['See [^1].', '[^1]'],
+    ['See [^a_b] and _c_.', '[^a_b]'],
+    ['See [missing] and [label][missing].', '[missing]'],
+  ]) {
+    const streaming = render(text, {streaming: true});
+    const final = render(text);
+    assert.equal(paragraph(streaming), paragraph(final), text);
+    assert.ok(paragraph(streaming).includes(literal), text);
+  }
+  assert.match(paragraph(render('See [^a_b] and _c_.', {streaming: true})), /<em>c<\/em>/);
+});

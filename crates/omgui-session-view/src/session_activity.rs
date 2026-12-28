@@ -1,7 +1,7 @@
 use omgui_journal::agent_run::{Activity, RunDetails, RunResult, RunRetry, RunTool, transcript_ref};
 use omgui_core_api::{CallStatus, Dom, ElementKind, JobKind, JobStatus, Node, attr};
 use omgui_core_api::NodeId;
-use omgui_core_api::schema::native_attr::OMP_FULL_OUTPUT;
+use omgui_core_api::schema::native_attr::{OMP_FULL_OUTPUT, OMP_STYLED_OUTPUT};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -553,6 +553,7 @@ impl SessionActivitySnapshot {
         });
         let detached = job_detached(job);
         let short = clip_text(title, TITLE_CHARS);
+        let output = job.str_attr(OMP_STYLED_OUTPUT).unwrap_or(&job.text);
         JobItem {
             node_id: job.id.0,
             full_title: short.as_ref().map(|_| title.to_owned()),
@@ -565,7 +566,7 @@ impl SessionActivitySnapshot {
             elapsed_ms,
             waiting_on: self.wait_blocked && running,
             can_stop: !detached && can_stop_job(job),
-            output: job.text.clone(),
+            output: output.to_owned(),
             output_preview: output_preview(&job.text),
             extra,
         }

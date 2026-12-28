@@ -256,6 +256,54 @@ test('event streams beat for pending and approved browsers, survive full capacit
   assert.equal(JSON.parse(text).state, 'unknown');
 });
 
+test('a request that outlives its browser releases what it opened', {timeout: 8000}, async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  const dir = await mkdtemp(join(tmpdir(), 'omgui-web-'));
+  let port = 0, token = '';
+  let decide!: (allow: boolean) => void;
+  let released = () => {};
+  const app = new WebServer({
+    async webStart(_, address, secret) { port = address; token = secret; return origin; },
+    async webStop() {},
+  }, dir, dir, {
+    confirm() { return new Promise(resolve => { decide = resolve; }); },
+    changed() {}, async invoke() {},
+    release() { released(); },
+  });
+  t.after(async () => {
+    await app.setEnabled(false);
+    await rm(dir, {recursive: true, force: true});
+  });
+  await app.setEnabled(true);
+  async function send(path: string, cookie = '', body?: string) {
+    const req = request({host: '127.0.0.1', port, path, method: body ? 'POST' : 'GET', signal: t.signal, headers: {
+      host: new URL(origin).host, origin, cookie, 'x-omgui-proxy': token, 'content-type': 'application/json',
+      ...(body && {'content-length': String(Buffer.byteLength(body))}),
+    }});
+    req.end(body);
+    const [res] = await once(req, 'response');
+    return res as IncomingMessage;
+  }
+  const pairing = await send('/pair', '', '{}');
+  pairing.resume();
+  const cookie = pairing.headers['set-cookie']![0].split(';')[0];
+  const stream = await send('/events', cookie);
+  const next = frames(stream);
+  assert.equal(await next(), 'event: pending\ndata: {}');
+  decide(true);
+  assert.equal(await next(), 'event: approved\ndata: {}');
+  let gone = new Promise<void>(resolve => { released = resolve; });
+  stream.destroy();
+  await gone;
+
+  gone = new Promise<void>(resolve => { released = resolve; });
+  const late = await send('/rpc', cookie, JSON.stringify(['omgui:listProjects', []]));
+  late.resume();
+  await once(late, 'end');
+  t.mock.timers.tick(10_000);
+  await gone;
+});
+
 test('browser prompt uploads preserve optional fields, marker-like text and byte offsets', () => {
   const bytes = Buffer.from([99, 1, 255, 0, 98]).subarray(1, 4);
   const wire = encodeWire(['s1', '~u', undefined, 'queue', [{name: '~bbook.txt', bytes}]]);

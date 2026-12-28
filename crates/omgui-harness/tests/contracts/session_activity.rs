@@ -131,3 +131,29 @@ fn finished_agent_details_keep_reported_zeros_omit_live_activity_and_hide_native
         assert!(serialized.contains(visible), "{visible}");
     }
 }
+
+#[test]
+fn shell_job_projection_uses_styled_output_and_plain_truncated_preview() {
+    let (mut dom, _, turn) = session_dom();
+    let plain = "x".repeat(250);
+    let styled = format!("\x1b[32m{plain}\x1b[0m");
+    insert(&mut dom, turn, ElementKind::Job, [
+        (attr::KIND, Value::from(JobKind::Shell)),
+        (attr::TITLE, "colored".into()),
+        (attr::STATUS, "running".into()),
+        (native_attr::OMP_STYLED_OUTPUT, styled.clone().into()),
+    ], &plain);
+    insert(&mut dom, turn, ElementKind::Job, [
+        (attr::KIND, Value::from(JobKind::Shell)),
+        (attr::TITLE, "plain".into()),
+        (attr::STATUS, "done".into()),
+    ], "hello");
+    let snapshot = project_session_activity("parent", &dom, true, 1_000, |_| (ChildSessionState::Asleep, false));
+    let by_title = |title| snapshot.jobs.iter().find(|job| job.title == title).unwrap();
+    let colored = by_title("colored");
+    assert_eq!(colored.output, styled);
+    assert_eq!(colored.output_preview.as_deref(), Some(format!("{}…", "x".repeat(200)).as_str()));
+    assert!(!colored.output_preview.as_deref().unwrap().contains('\x1b'));
+    assert_eq!(by_title("plain").output, "hello");
+    assert_eq!(by_title("plain").output_preview.as_deref(), Some("hello"));
+}

@@ -250,7 +250,7 @@ const MarkdownSection = memo(function MarkdownSection({text, mode}: {text: strin
   const {codeFences} = useSlots();
   const session = useContext(SessionContext);
   const scope = useId();
-  const notes = mode === 'message' && text.includes('[^');
+  const notes = mode !== 'footnote' && text.includes('[^');
   const previews = !!session && mode !== 'footnote' && mayGroupPreviews(text);
   const web = text.includes('://');
   const extensions = codeFences?.pattern.test(text) ? codeFences.plugins : undefined;
@@ -431,12 +431,14 @@ function Notice({role, text, sessionId, latest, children}: {
   </VStack>;
 }
 
+const definitionLine = /^ {0,3}\[[^\]\n](?:\\.|[^\]\\\n])*\]:/m;
+
 export const MessageContent = memo(function MessageContent({role, text, sessionId, activity, autoExpandPreview = false, fullActivity = false, working = false, streaming, fallback}: {
   role: string; text: string; sessionId?: string; activity?: TranscriptActivity; autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean; fallback?: ReactNode;
 }) {
   if (role === 'assistant') {
     return <SessionContext value={sessionId}>
-      {streaming && !text.includes('[^') && !text.includes(']:')
+      {streaming && !definitionLine.test(text)
         ? <StreamingMarkdown text={text} />
         : <MarkdownSection text={text} mode="message" />}
     </SessionContext>;

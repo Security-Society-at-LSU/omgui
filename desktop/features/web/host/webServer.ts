@@ -271,6 +271,10 @@ export class WebServer {
     return res.writeHead(200, {...headers, 'Content-Encoding': coding}).end(data);
   }
 
+  private releaseIfGone(client: Client) {
+    setTimeout(() => { if (!client.streams.size) this.host.release(client); }, heartbeat).unref();
+  }
+
   private async route(req: IncomingMessage, res: ServerResponse) {
     const path = req.url!;
     const json = (data: unknown) => res.writeHead(200, {'Content-Type': 'application/json'}).end(encodeWire(data));
@@ -346,6 +350,7 @@ export class WebServer {
       return json({error: error instanceof Error ? error.message : 'Web request failed.'});
     } finally {
       this.pendingBytes -= length;
+      if (!client.streams.size) this.releaseIfGone(client);
     }
   }
 }

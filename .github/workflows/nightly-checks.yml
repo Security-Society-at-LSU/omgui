@@ -52,7 +52,7 @@ jobs:
           tool: go
       - uses: ./.github/actions/rust
         timeout-minutes: 10
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
         timeout-minutes: 10
         with:
           tool: cargo-mutants@${{ steps.pins.outputs.mutants }},cargo-nextest@${{ steps.pins.outputs.nextest }}
