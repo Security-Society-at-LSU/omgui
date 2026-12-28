@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {isValidControlId, isValidProfileSlug, type ProfileButton, type ProfileLayout, type ProfilesSnapshot} from './api';
+import {importedPolicyViolation, isValidControlId, isValidProfileSlug, type ButtonAction, type ProfileButton, type ProfileLayout, type ProfilesSnapshot} from './api';
 import {
   parsePreparedButton, parseProfileButtonContext, parseProfileCreateResult, parseProfileLayout,
   parseProfilesSnapshot,
@@ -190,4 +191,36 @@ test('plan requests take only an opaque plan id and an action index', () => {
   }
   assert.throws(() => profilesRequests.profilesRunButtonShell.parse(['plan-1', 0, '/tmp']), /expects 2 arguments/);
   assert.throws(() => profilesRequests.profilesFinishButton.parse(['plan-1', 'run']), /expects 1 arguments/);
+});
+
+type PolicyCase = {kind: Exclude<ButtonAction['kind'], 'set'>; value: string; allowed: boolean};
+
+function expectedImportedCommand(kind: PolicyCase['kind'], value: string): string {
+  switch (kind) {
+    case 'command': return value;
+    case 'open': return `tab.${value}`;
+    case 'theme': return `theme.${value}`;
+    case 'profile': return `profile.${value}`;
+    default: assert.fail(`Unexpected disallowed kind: ${kind}`);
+  }
+}
+
+test('importedPolicyViolation matches the shared policy fixture', () => {
+  const cases: readonly PolicyCase[] = JSON.parse(
+    readFileSync(new URL('./fixtures/imported-policy.json', import.meta.url), 'utf8'),
+  );
+  assert.ok(cases.length > 0);
+  for (const entry of cases) {
+    const action: ButtonAction = {kind: entry.kind, value: entry.value};
+    const actual = importedPolicyViolation(action);
+    if (entry.allowed) {
+      assert.equal(actual, null, JSON.stringify(entry));
+    } else {
+      assert.equal(
+        actual,
+        `Command \`${expectedImportedCommand(entry.kind, entry.value)}\` is not allowed for imported profiles.`,
+        JSON.stringify(entry),
+      );
+    }
+  }
 });

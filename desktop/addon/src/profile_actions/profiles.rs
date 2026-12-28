@@ -747,6 +747,17 @@ impl Conditions {
     }
 }
 
+fn imported_policy_violation(action: &ButtonAction) -> Option<String> {
+    let command = match action.kind {
+        ActionKind::Command => std::borrow::Cow::Borrowed(action.value.as_str()),
+        ActionKind::Open => std::borrow::Cow::Owned(format!("tab.{}", action.value)),
+        ActionKind::Theme => std::borrow::Cow::Owned(format!("theme.{}", action.value)),
+        ActionKind::Profile => std::borrow::Cow::Owned(format!("profile.{}", action.value)),
+        _ => return None,
+    };
+    (command != "tab.diff").then(|| format!("Command `{command}` is not allowed for imported profiles."))
+}
+
 fn prepare_button(
     data_dir: &Path,
     app: Option<&Application>,
@@ -777,6 +788,14 @@ fn prepare_button(
     let digest = button_digest(&button);
     let mut actions = button.actions;
     actions.retain_mut(|action| action.when.take().is_none_or(|when| conditions.matches(when)));
+    let origin = profile.origin;
+    if origin == Origin::Imported {
+        for action in &actions {
+            if let Some(violation) = imported_policy_violation(action) {
+                return Err(Error::from_reason(violation));
+            }
+        }
+    }
     let commands: Vec<_> = actions.iter().map(|action| {
         (action.kind == ActionKind::Shell).then(|| action.value.clone())
     }).collect();
@@ -786,7 +805,6 @@ fn prepare_button(
         ));
     }
     let shell_cwd = workspace.as_ref().map(|workspace| native_display(&workspace.cwd));
-    let origin = profile.origin;
     let (plan_id, _) = plans.insert(PlanSpec {
         profile: slug.to_owned(),
         button: button.id,
@@ -1294,6 +1312,154 @@ mod tests {
             expect_message(profiles_run_button_shell(dir.into(), pending_id.into(), 2).await, "no longer current");
             let updated = response(prepare("local").await);
             assert_eq!(updated["actions"], json!([{"kind": "notify", "value": "changed"}]));
+        }).await;
+    }
+
+    #[derive(Deserialize)]
+    struct PolicyCase {
+        kind: ActionKind,
+        value: String,
+        allowed: bool,
+    }
+
+    fn expected_imported_command(kind: ActionKind, value: &str) -> String {
+        match kind {
+            ActionKind::Command => value.to_owned(),
+            ActionKind::Open => format!("tab.{value}"),
+            ActionKind::Theme => format!("theme.{value}"),
+            ActionKind::Profile => format!("profile.{value}"),
+            _ => unreachable!("non-command action must be allowed"),
+        }
+    }
+
+    fn button_with(id: &str, actions: Vec<ButtonAction>) -> Button {
+        Button {
+            id: id.to_owned(), label: id.to_owned(), icon: None, tooltip: None, keys: None,
+            icon_only: false, legacy: None, actions,
+        }
+    }
+
+    fn assert_empty_plans(plans: &ButtonPlans, button: &str) {
+        let dummy = |name: String| PlanSpec {
+            profile: "default".into(),
+            button: name,
+            digest: [0; 32],
+            origin: Origin::Local,
+            cwd: None,
+            workspace: None,
+            commands: Vec::new(),
+            ttl: plans::PLAN_TTL,
+        };
+        plans.insert(dummy(button.to_owned())).expect("rejected button must not be stored");
+        for index in 1..plans::MAX_PLANS {
+            plans.insert(dummy(format!("slot-{index}"))).expect("plan store must be empty after rejection");
+        }
+    }
+
+    fn action(kind: ActionKind, value: &str, when: Option<ButtonCondition>) -> ButtonAction {
+        ButtonAction { kind, value: value.to_owned(), key: None, when }
+    }
+
+    #[test]
+    fn imported_policy_matches_shared_fixture() {
+        let cases: Vec<PolicyCase> = serde_json::from_str(
+            include_str!("../../../features/profiles/shared/fixtures/imported-policy.json"),
+        ).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let item = action(case.kind, &case.value, None);
+            let violation = imported_policy_violation(&item);
+            if case.allowed {
+                assert!(violation.is_none(), "{:?} {:?} should be allowed, got {violation:?}", case.kind, case.value);
+            } else {
+                let command = expected_imported_command(case.kind, &case.value);
+                assert_eq!(
+                    violation.as_deref(),
+                    Some(format!("Command `{command}` is not allowed for imported profiles.").as_str()),
+                    "{:?} {:?}", case.kind, case.value,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_prepare_enforces_policy_without_storing_plans_and_keeps_local_unaffected() {
+        with_local(async |dir, app| {
+            let cwd = fixture_dir(omgui_exec::paths::canonicalize(dir).unwrap().join("work"));
+            insert_session(&app, &cwd, "local", "local", app.node(), None);
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let context = ButtonContext { session: Some("local".into()), project: None };
+
+            let blocked_actions = vec![
+                action(ActionKind::Shell, "echo no", None),
+                action(ActionKind::Command, "session.new", None),
+            ];
+            let buttons = vec![
+                button_with("blocked", blocked_actions.clone()),
+                button_with("allowed-both", vec![
+                    action(ActionKind::Command, "tab.diff", None),
+                    action(ActionKind::Open, "diff", None),
+                ]),
+                button_with("allowed-effects", vec![
+                    action(ActionKind::Shell, "echo ok", None),
+                    action(ActionKind::Notify, "done", None),
+                    action(ActionKind::Copy, "text", None),
+                ]),
+                button_with("guard-filtered", vec![
+                    action(ActionKind::Command, "session.new", Some(ButtonCondition::NoSession)),
+                    action(ActionKind::Open, "diff", Some(ButtonCondition::Session)),
+                ]),
+                button_with("guard-active", vec![
+                    action(ActionKind::Command, "session.new", Some(ButtonCondition::Session)),
+                    action(ActionKind::Open, "diff", Some(ButtonCondition::NoSession)),
+                ]),
+            ];
+            store.save("default", &Profile { origin: Origin::Imported, buttons, ..Default::default() }).unwrap();
+
+            let plans = ButtonPlans::default();
+            let err = prepare_button(Path::new(dir), Some(&app), &plans, "default", "blocked", &context).err().unwrap();
+            assert_eq!(err.reason, "Command `session.new` is not allowed for imported profiles.");
+            assert_empty_plans(&plans, "blocked");
+
+            let plans = ButtonPlans::default();
+            let allowed_both = prepare_button(Path::new(dir), Some(&app), &plans, "default", "allowed-both", &context).unwrap();
+            assert_eq!(allowed_both.origin, Origin::Imported);
+            assert_eq!(allowed_both.actions, vec![
+                action(ActionKind::Command, "tab.diff", None),
+                action(ActionKind::Open, "diff", None),
+            ]);
+
+            let plans = ButtonPlans::default();
+            let allowed_effects = prepare_button(Path::new(dir), Some(&app), &plans, "default", "allowed-effects", &context).unwrap();
+            assert_eq!(allowed_effects.origin, Origin::Imported);
+            assert_eq!(allowed_effects.actions.len(), 3);
+
+            let plans = ButtonPlans::default();
+            let filtered = prepare_button(Path::new(dir), Some(&app), &plans, "default", "guard-filtered", &context).unwrap();
+            assert_eq!(filtered.actions, vec![action(ActionKind::Open, "diff", None)]);
+
+            let plans = ButtonPlans::default();
+            let err = prepare_button(Path::new(dir), Some(&app), &plans, "default", "guard-active", &context).err().unwrap();
+            assert_eq!(err.reason, "Command `session.new` is not allowed for imported profiles.");
+            assert_empty_plans(&plans, "guard-active");
+
+            let local_actions = vec![
+                action(ActionKind::Shell, "echo ok", None),
+                action(ActionKind::Command, "session.new", None),
+                action(ActionKind::Command, "TAB.DIFF", None),
+                action(ActionKind::Open, "files", None),
+                action(ActionKind::Theme, "dark", None),
+                action(ActionKind::Profile, "work", None),
+            ];
+            store.save("default", &Profile {
+                origin: Origin::Local,
+                buttons: vec![button_with("local-all", local_actions.clone())],
+                ..Default::default()
+            }).unwrap();
+            let plans = ButtonPlans::default();
+            let local = prepare_button(Path::new(dir), Some(&app), &plans, "default", "local-all", &context).unwrap();
+            assert_eq!(local.origin, Origin::Local);
+            assert_eq!(local.actions, local_actions);
         }).await;
     }
 }
