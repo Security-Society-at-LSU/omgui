@@ -1,7 +1,7 @@
 import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
 import {parseStoredTileKey, tilePlacementKey} from '../composition/tilePlacement';
 import assert from 'node:assert/strict';
-import {mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -678,7 +678,10 @@ test('bounded writer never replaces a good store with oversized unreadable data'
         },
       },
     };
-    await writePlacementFile(dir, filePath, goodData);
+    const goodBytes = Buffer.from(JSON.stringify(goodData));
+    await writePlacementFile(dir, filePath, goodBytes, goodBytes.byteLength);
+    assert.deepEqual(await readFile(filePath), goodBytes);
+    await assert.rejects(writePlacementFile(dir, filePath, goodBytes, goodBytes.byteLength - 1), RangeError);
 
     const oversizedWindows: Record<string, {bounds: WindowBounds; maximized: boolean}> = {};
     for (let i = 0; i < 1_700; i++) {
@@ -688,8 +691,9 @@ test('bounded writer never replaces a good store with oversized unreadable data'
         maximized: false,
       };
     }
+    const oversized = Buffer.from(JSON.stringify({version: 1, profiles: {default: oversizedWindows}}));
     await assert.rejects(
-      writePlacementFile(dir, filePath, {version: 1, profiles: {default: oversizedWindows}}),
+      writePlacementFile(dir, filePath, oversized),
       RangeError,
     );
     assert.deepEqual(JSON.parse(await readFile(filePath, 'utf8')), goodData);
@@ -733,5 +737,34 @@ test('bounded writer never replaces a good store with oversized unreadable data'
     assert.equal(reloaded.hasSavedPlacement(newestOverflowKey, 'overflow-profile'), true);
     const oldestOverflowKey = tilePlacementKey('user:widget:00000000-0000-4000-8000-000000000000')!;
     assert.equal(reloaded.hasSavedPlacement(oldestOverflowKey, 'overflow-profile'), false);
+  });
+});
+
+test('a failed placement replacement cleans up and the next bounded snapshot still saves', async () => {
+  await withTempDir(async dir => {
+    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
+    await mkdir(filePath);
+    const warnings: string[] = [];
+    const bounds = {x: 300, y: 125, width: 800, height: 650};
+    const expected = Buffer.from(JSON.stringify({version: 1, profiles: {default: {main: {bounds, maximized: false}}}}));
+    const controller = createWindowPlacement({
+      parseStoredTileKey,
+      dataDir: dir,
+      screen: makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]),
+      maxBytes: expected.byteLength,
+      debounceMs: 0,
+      warn: message => warnings.push(message),
+    });
+    const win = new FakeWindow();
+    controller.attachMainWindow(win, null);
+    win.userMoveResize({...bounds, x: 200});
+    await controller.flush();
+    assert.deepEqual(warnings, ['Unable to save window placement:']);
+    assert.deepEqual(await readdir(dir), [WINDOW_PLACEMENT_FILE]);
+    await rm(filePath, {recursive: true});
+    win.userMoveResize(bounds);
+    await controller.flush();
+    assert.deepEqual(await readFile(filePath), expected);
+    assert.equal(warnings.length, 1);
   });
 });
