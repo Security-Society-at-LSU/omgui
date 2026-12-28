@@ -14,7 +14,7 @@ import {TerminalTile} from './TerminalTile';
 import type {BuiltinInstance, LayoutRecovery} from '../../features/tiling/shared/api';
 import {useToast} from '@astryxdesign/core/Toast';
 import {TileTabs} from '../../ui/TileTabs';
-import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode} from 'react';
+import {Activity, useId, createRef, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode} from 'react';
 import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
 import '@astryxdesign/theme-neutral/fonts.css';
@@ -96,7 +96,7 @@ import type {SessionActionsApi} from '../../features/sessions/shared/api';
 
 const client = rendererClient<Pick<SessionActionsApi, 'listSessions' | 'moveSession'> & HostApi & WorkspaceApi & ComposerApi & TranscriptApi &
   Pick<ProjectsApi, 'projectWorkspace' | 'chooseProjectFolder'> &
-  Pick<NotesApi, 'onNotesCloseRequested' | 'answerNotesClose' | 'listNoteProjects'>>;
+  Pick<NotesApi, 'listNoteProjects'>>;
 
 const bundledExtensions = [jamExtension];
 const {ExtensionSlot, useExtensionTiles} = extensionRenderers(bundledExtensions);
@@ -320,11 +320,6 @@ function WorkspaceContent() {
   const phone = mobileWeb && !tabletSidebar;
   useExtensionSettings();
   const [sessionTabs, setSessionTab] = useTileViews<SessionTab>();
-  const notesCloseRequest = useRef<((id: number) => void) | null>(null);
-  useLayoutEffect(() => client().onNotesCloseRequested(id => {
-    if (notesCloseRequest.current) notesCloseRequest.current(id);
-    else void client().answerNotesClose(id, 'allow');
-  }), []);
   const [picker, setPicker] = useState(false);
   const workbench = useRef<TileWorkbenchCommands>(null);
   const {activeHost, changePage, openPage, workspaceTarget, setWorkspaceTarget, editorRequest, renderPages, windowPageOpen} =
@@ -347,7 +342,8 @@ function WorkspaceContent() {
   const {loadPins, changePin, removeSessionPin} = pinStore;
   const {pins, projectPins, pinError} = useSyncExternalStore(pinStore.subscribe, pinStore.getSnapshot);
   useEffect(() => { void loadPins(); }, [loadPins]);
-  const {value: projectNames = emptyProjects, error: projectListError, reload: loadProjects} = useDomainResource(listProjects);
+  const projectList = useDomainResource(listProjects);
+  const {value: projectNames = emptyProjects, error: projectListError, reload: loadProjects, setValue: setProjectNames} = projectList;
   const [activityChatJump, setActivityChatJump] = useState<ActivityChatJump>();
   const {value: folder, error: folderError, reload: reloadFolder, setValue: setFolder} =
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
@@ -606,11 +602,14 @@ function WorkspaceContent() {
       return next;
     });
     catalog.projectChanged(project, renamedTo);
+    if (project !== renamedTo && projectNames.length) {
+      setProjectNames(renamedTo ? projectNames.map(name => name === project ? renamedTo : name) : projectNames.filter(name => name !== project));
+    }
     invalidateHistory();
     void loadPins();
     loadProjects();
     refreshProjects();
-  }, [catalog, invalidateHistory, loadPins, loadProjects, refreshProjects]);
+  }, [catalog, invalidateHistory, loadPins, loadProjects, projectNames, setProjectNames, refreshProjects]);
 
   const sessionRemoved = useCallback((session: string) => {
     if (selection.current === session) select(null);
@@ -944,7 +943,7 @@ function WorkspaceContent() {
   );
   return (
     <section className="workspace" data-mobile-nav={mobileWeb || undefined}>
-      <NotesProvider project={active?.project ?? null} closeRequest={notesCloseRequest}>
+      <NotesProvider project={active?.project ?? null} projects={projectList}>
       <SessionFeed value={sessionChanges}>
       <ActivitySessionProvider>
         {tabletSidebar && <Sidebar {...sidebarProps} mobile={mobileTools} />}

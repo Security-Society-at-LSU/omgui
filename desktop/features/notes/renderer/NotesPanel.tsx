@@ -1,10 +1,11 @@
 import {client} from './client';
-import {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {
   Button, CheckboxInput, Dialog, DialogHeader, HStack, Selector, Text, TextArea, VStack,
 } from '@astryxdesign/core';
 import {PROJECT_NOTE_STALE, type NotesCloseAnswer, type ProjectNote} from '../shared/api';
+import type {NotesPanelProps} from './api';
 
 const followActive = '\0';
 const replacementWarning = 'Reload saved notes replaces your unsaved text and sharing setting with the saved version.';
@@ -28,7 +29,7 @@ function hasChanges(editor: Editor | null) {
 
 function message(error: unknown) {
   const text = error instanceof Error ? error.message : String(error);
-  return text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+  return text.replace(/^(?:Error: )?Error invoking remote method '[^']+': (?:Error: )?/, '');
 }
 
 function NotesError({children}: {children: string}) {
@@ -37,7 +38,7 @@ function NotesError({children}: {children: string}) {
   </VStack>;
 }
 
-type CloseRequest = RefObject<((id: number) => void) | null>;
+type ProjectList = {value?: string[]; error?: string; reload(): void};
 
 function useImmediateState<T>(initial: T) {
   const [value, setValue] = useState(initial);
@@ -49,12 +50,9 @@ function useImmediateState<T>(initial: T) {
   return [value, ref, write] as const;
 }
 
-function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
+function useProjectNotes(project: string | null, projects: ProjectList) {
   const [visited, setVisited] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
-  const [projects, setProjects] = useState<string[]>([]);
-  const [listError, setListError] = useState<string>();
-  const [listAttempt, setListAttempt] = useState(0);
   const [choosing, picking, setChoosing] = useImmediateState(false);
   const [changing, changingProject, setChanging] = useImmediateState<string | null>(null);
   const [chooseError, setChooseError] = useState<string>();
@@ -91,8 +89,6 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
     try {
       await change();
       setSelected(value => value === name ? renamedTo ?? null : value);
-      setProjects(values => values.filter(value => value !== name));
-      setListAttempt(n => n + 1);
     } finally {
       setChanging(null);
     }
@@ -110,18 +106,6 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   }, [selectProject]);
 
   useEffect(() => {
-    if (!visited) return;
-    let cancelled = false;
-    setListError(undefined);
-    void client().listNoteProjects().then(found => {
-      if (!cancelled) setProjects(current => [...new Set([...found, ...current])]);
-    }, error => {
-      if (!cancelled) setListError(`Could not list projects. ${message(error)}`);
-    });
-    return () => { cancelled = true; };
-  }, [visited, listAttempt]);
-
-  useEffect(() => {
     let cancelled = false;
     writeEditor(null);
     setLoadError(undefined);
@@ -135,14 +119,14 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   }, [target, loadAttempt, writeEditor]);
 
   const options = useMemo(() => {
-    const known = new Set(projects);
+    const known = new Set(visited ? projects.value : undefined);
     if (project) known.add(project);
     if (selected) known.add(selected);
     return [
       {label: 'Follow active project', value: followActive, description: project ?? undefined},
       ...Array.from(known, value => ({value, label: value})),
     ];
-  }, [project, projects, selected]);
+  }, [project, projects.value, selected, visited]);
 
   async function choose() {
     if (changingProject.current || blocked() || hasChanges(currentEditor.current)) return;
@@ -151,8 +135,8 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
     try {
       const folder = await client().chooseNoteProject();
       if (folder !== null) {
-        setProjects(current => current.includes(folder) ? current : [...current, folder]);
         setSelected(folder);
+        if (projects.error || !projects.value?.includes(folder)) projects.reload();
       }
     } catch (error) {
       setChooseError(`Could not open the project folder. ${message(error)}`);
@@ -213,20 +197,14 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
     setAnswering(false);
   }, [closeId, resolving, setAnswering, setRequest]);
 
-  useLayoutEffect(() => {
-    if (!visited || !closeRequest) return;
-    closeRequest.current = async id => {
-      setRequest(id);
-      await operation.current;
-      if (!hasChanges(currentEditor.current)) {
-        void answerClose('allow');
-        return;
-      }
-      setPrompt(true);
-      await answerClose('prompt');
-    };
-    return () => { closeRequest.current = null; };
-  }, [visited, closeRequest, answerClose, setRequest, currentEditor]);
+  useLayoutEffect(() => client().onNotesCloseRequested(async id => {
+    if (!currentEditor.current) return client().answerNotesClose(id, 'allow');
+    setRequest(id);
+    await operation.current;
+    if (!hasChanges(currentEditor.current)) return answerClose('allow');
+    setPrompt(true);
+    await answerClose('prompt');
+  }), [answerClose, setRequest, currentEditor]);
 
   const status = note?.pending === 'save' ? 'Saving notes…'
     : note?.pending === 'reload' ? 'Reloading notes…'
@@ -260,7 +238,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
 
   return {
     visit, selected, selectProject, options, locked, choosing, choose, chooseError,
-    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty,
+    projects, target, unavailable, setLoadAttempt, note, dirty,
     edit, finish, status, closeDialog, guardProjectChange, readOnly,
   };
 }
@@ -273,34 +251,29 @@ export function useProjectNotesGuard() {
   return workspace.guardProjectChange;
 }
 
-export function NotesProvider({project, closeRequest, children}: {
-  project: string | null; closeRequest?: CloseRequest; children: ReactNode;
+export function NotesProvider({project, projects, children}: {
+  project: string | null; projects: ProjectList; children: ReactNode;
 }) {
-  const workspace = useProjectNotes(project, closeRequest);
+  const workspace = useProjectNotes(project, projects);
   return <NotesContext.Provider value={workspace}>
     {children}
     {workspace.closeDialog}
   </NotesContext.Provider>;
 }
 
-export function NotesPanel({project, onClose, closeRequest}: {
-  project?: string | null; onClose?: () => void; closeRequest?: CloseRequest;
-}) {
-  const workspace = useContext(NotesContext);
-  const visit = workspace?.visit;
+export function NotesPanel({project, onClose}: NotesPanelProps) {
+  const workspace = useContext(NotesContext)!;
+  const {visit} = workspace;
   const openedFor = useRef<string | null | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!visit || openedFor.current === (project ?? null)) return;
+    if (openedFor.current === (project ?? null)) return;
     openedFor.current = project ?? null;
     visit(project);
   }, [visit, project]);
-  if (!workspace) return <NotesProvider project={project ?? null} closeRequest={closeRequest}>
-    <NotesPanel onClose={onClose} />
-  </NotesProvider>;
 
   const {
     selected, selectProject, options, locked, choosing, choose, chooseError,
-    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, readOnly, edit, finish, status,
+    projects, target, unavailable, setLoadAttempt, note, dirty, readOnly, edit, finish, status,
   } = workspace;
   return (
     <VStack as="section" aria-label="Project notes" width="100%" minHeight={0} isScrollable padding={3} gap={3}
@@ -313,9 +286,9 @@ export function NotesPanel({project, onClose, closeRequest}: {
         isDisabled={locked || choosing || options.length === 1} hasSearch={options.length > 8} onChange={selectProject} />
       <HStack gap={2} wrap="wrap">
         {client().host === 'desktop' && <Button label="Choose project folder…" size="sm" isDisabled={locked} isLoading={choosing} onClick={() => void choose()} />}
-        {listError && <Button label="Retry listing projects" size="sm" variant="ghost" onClick={() => setListAttempt(n => n + 1)} />}
+        {projects.error && <Button label="Retry listing projects" size="sm" variant="ghost" onClick={projects.reload} />}
       </HStack>
-      {listError && <NotesError>{listError}</NotesError>}
+      {projects.error && <NotesError>{`Could not list projects. ${message(projects.error)}`}</NotesError>}
       {chooseError && <NotesError>{chooseError}</NotesError>}
       {target === null ? <Text as="p" color="secondary">Select a project or choose a folder to write notes without starting a session.</Text> : <>
         <Text as="p" type="supporting" maxLines={2} wordBreak="break-all">Notes for {target}</Text>

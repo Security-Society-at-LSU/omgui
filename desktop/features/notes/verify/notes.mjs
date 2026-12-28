@@ -11,7 +11,7 @@ const hiddenDraft = 'Uncommitted hidden draft';
 const saved = 'Saved while Notes is detached';
 
 export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard, dialog}, phase, data, folder,
-  {click, clickButton, clickTab, evaluate, expectPage, focusWindow, press, screenshot, type, waitFor}, expectExit) {
+  {click, clickButton, clickTab, evaluate, expectPage, focusWindow, press, screenshot, type, waitFor}, expectExit, projectList) {
   const contents = window.webContents;
   await once(contents, 'did-finish-load');
   window.setContentSize(1280, 800);
@@ -61,7 +61,11 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
       await clickButton(contents, 'View', 'menu');
       await clickButton(contents, 'Session', 'menu');
     }
+    const reads = projectList.reads;
+    assert.ok(reads > 0, 'The workspace must have requested its project list');
     await selectSection('notes');
+    await expectPage(contents, 'the Notes editor', ({notes, visible}) => visible(notes));
+    assert.equal(projectList.reads, reads, 'Opening Notes must reuse the workspace project list');
   };
   const hideNotes = async () => {
     await clickButton(contents, 'Close Session', {pane: 'session'}, {until: ({notes, tabFor, visible}) =>
@@ -137,10 +141,18 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
     await expectPage(contents, 'both editors show the unsaved sharing change', bothNotes, saved, 'Unsaved changes');
     await clickButton(contents, 'Save', 'notes', {until: savedNote});
     await clickButton(contents, 'Manage projects', 'nav');
+    projectList.fail = true;
     await renameProject();
     await clickButton(contents, 'Close projects', 'projectDialog', {until: ({notes}) => notes?.innerText.includes('Notes for Garden')});
     await waitNote(contents, saved, true);
     await expectPage(contents, 'both editors follow the renamed project', bothNotes, saved, 'Notes for Garden');
+    await expectPage(contents, 'one listing failure visible in the sidebar and Notes', ({button, nav, notes}) =>
+      !!button('Retry listing projects', nav) && !!button('Retry listing projects', notes) && !notes.innerText.includes('omgui:'));
+    projectList.fail = false;
+    const reads = projectList.reads;
+    await clickButton(contents, 'Retry listing projects', 'notes', {until: ({button, nav, notes}) =>
+      !!notes && !!nav && !button('Retry listing projects', nav) && !button('Retry listing projects', notes)});
+    assert.equal(projectList.reads, reads + 1, 'One retry must recover both views');
     await edit(contents, 'A draft under the new name', true);
     await expectPage(contents, 'both editors share the draft under the new name', bothNotes, 'A draft under the new name', 'Unsaved changes');
     await clickButton(contents, 'Save', 'notes', {until: savedNote});
