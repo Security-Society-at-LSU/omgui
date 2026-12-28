@@ -9,6 +9,7 @@ import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
 
 const SCROLLBACK = 256 * 1024;
+const shells = remoteFeed(() => client().remoteShellState(), REMOTE_SHELL_STATE_MS);
 
 export function RemoteShellPanel() {
   const {TerminalView} = useSlots();
@@ -24,14 +25,13 @@ export function RemoteShellPanel() {
   const [actionError, setError] = useState<string>();
   const error = actionError ?? overviewError ?? outputError;
   const [notice, setNotice] = useState<string>();
-  const [shells] = useState(() => remoteFeed(() => client().remoteShellState(), REMOTE_SHELL_STATE_MS));
 
   useEffect(() => shells.subscribe(next => {
     setOverview(next);
     setHost(current => current || next.hosts[0] || '');
     setShellId(current => next.shells.some(row => row.id === current) ? current
       : (next.shells.find(row => row.state === 'running') ?? next.shells[0])?.id);
-  }, setOverviewError), [shells]);
+  }, setOverviewError), []);
 
   const cursor = useRef({id: '', offset: 0});
   useEffect(() => {
