@@ -27,8 +27,12 @@ impl Application {
     }
 
     pub fn refresh_harnesses(&self) -> Result<String> {
+        Ok(self.refresh_harness_config(false)?.harness.default.clone())
+    }
+
+    pub fn refresh_harness_config(&self, recheck: bool) -> Result<Arc<omgui_settings::app::Config>> {
         let mut registered = self.0.configured_executables.locked();
-        let config = self.config().load_shared()?;
+        let config = self.config().read_shared(recheck)?;
         let mut executables = config.harness.executables.clone();
         let mut detect = |id: &str, find: fn() -> Option<PathBuf>| {
             if !executables.contains_key(id) && let Some(program) = find() {
@@ -51,7 +55,7 @@ impl Application {
             }
             *registered = Some(executables);
         }
-        Ok(config.harness.default.clone())
+        Ok(config)
     }
 
     pub fn open_local(data: PathBuf, key: NodeKey, node: String) -> Result<Self> {

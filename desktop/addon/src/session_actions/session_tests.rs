@@ -45,6 +45,47 @@ async fn with_session(run: impl AsyncFnOnce(&str, AppHandle, String)) {
     }).await;
 }
 
+#[tokio::test]
+async fn harness_recheck_uses_one_fresh_configuration_for_paths_default_and_adapters() {
+    use std::fs::{File, FileTimes};
+
+    with_workspace(async |dir| {
+        let app = desktop(dir).await;
+        let before = app.adapter("codex").unwrap();
+        let unchanged = app.adapter("omp").unwrap();
+        let store = ConfigStore::in_dir(app.data_dir());
+        let stamp = store.stamp().unwrap();
+        let restore_stamp = || {
+            File::options().write(true).open(store.path()).unwrap()
+                .set_times(FileTimes::new().set_modified(stamp.0)).unwrap();
+            assert_eq!(store.stamp(), Some(stamp));
+        };
+        let mut edited = app.config().load().unwrap();
+        assert_eq!(edited.harness.default, "omp");
+        edited.harness.default = "omp2".into();
+        let next = Path::new(dir).join("tool");
+        edited.harness.executables.insert("codex".into(), next.clone());
+        store.save(&edited).unwrap();
+        restore_stamp();
+
+        let (_, default, targets) = probe_targets(dir.into(), Probe::Overview).await.unwrap();
+        assert_eq!(default, "omp2");
+        let codex = targets.iter().find(|target| target.entry.id == "codex").unwrap();
+        assert_eq!(codex.configured.as_ref(), Some(&next));
+        assert!(!Arc::ptr_eq(&before, &codex.adapter));
+        assert!(Arc::ptr_eq(&unchanged, &app.adapter("omp").unwrap()));
+        assert_eq!(app.refresh_harnesses().unwrap(), "omp2");
+        assert!(Arc::ptr_eq(&codex.adapter, &app.adapter("codex").unwrap()));
+
+        let mut damaged = std::fs::read(store.path()).unwrap();
+        damaged[0] = 0;
+        std::fs::write(store.path(), damaged).unwrap();
+        restore_stamp();
+        expect_message(probe_targets(dir.into(), Probe::Overview).await.map(drop), "Load harness settings");
+        assert!(Arc::ptr_eq(&codex.adapter, &app.adapter("codex").unwrap()));
+    }).await;
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[tokio::test]
 async fn updates_restore_refuses_live_bindings_without_ending_the_session() {

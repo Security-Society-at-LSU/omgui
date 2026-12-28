@@ -181,24 +181,17 @@ async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String,
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
         let app = lease.application();
-        let (mut default, mut paths) = if app.is_none() || matches!(probe, Probe::Overview) {
-            let settings = ConfigStore::in_dir(lease.data_dir()).into_config().operation("Load harness settings")?.harness;
-            (settings.default, settings.executables)
-        } else {
-            Default::default()
-        };
-        if let Some(app) = app {
-            default = app.refresh_harnesses().operation("Load harness settings")?;
-        }
-        let filter = match &probe {
-            Probe::Picker(id) => id.as_deref(),
-            Probe::Candidate(entry) => Some(entry.id),
-            Probe::Overview => None,
-        };
+        let config = match app {
+            Some(app) => app.refresh_harness_config(matches!(probe, Probe::Overview)),
+            None => ConfigStore::in_dir(lease.data_dir()).load_shared(),
+        }.operation("Load harness settings")?;
         let mut targets: Vec<_> = omgui_app::HARNESSES.entries.iter()
-            .filter(|entry| filter.is_none_or(|id| id == entry.id))
             .filter_map(|entry| {
-                let configured = paths.remove(entry.id);
+                if matches!(&probe, Probe::Picker(Some(id)) if id != entry.id)
+                    || matches!(probe, Probe::Candidate(target) if target.id != entry.id) {
+                    return None;
+                }
+                let configured = config.harness.executables.get(entry.id).filter(|_| app.is_none() || matches!(probe, Probe::Overview)).cloned();
                 let adapter = match app.and_then(|app| app.adapter(entry.id)) {
                     Some(adapter) => adapter,
                     None if app.is_some() && matches!(probe, Probe::Picker(_)) => return None,
@@ -207,11 +200,11 @@ async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String,
                 Some(Target { entry, configured, adapter })
             }).collect();
         if matches!(probe, Probe::Picker(None))
-            && let Some(index) = targets.iter().position(|target| target.adapter.harness() == default)
+            && let Some(index) = targets.iter().position(|target| target.adapter.harness() == config.harness.default)
         {
             targets[..=index].rotate_right(1);
         }
-        Ok((lease, default, targets))
+        Ok((lease, config.harness.default.clone(), targets))
     }).await
 }
 
