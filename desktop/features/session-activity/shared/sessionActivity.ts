@@ -5,7 +5,7 @@ import type {
   BtwRecord, BtwSnapshot, HarnessAvailabilityStatus, HarnessesOverview,
 } from './api';
 import {parseSessionId} from '../../../app/shared/sessionId';
-import {parseFullOutputRef, parseTranscript, parseTranscriptMessages} from '../../transcript/shared/api';
+import {decodeTranscript, parseFullOutputRef, parseTranscriptMessages} from '../../transcript/shared/api';
 import type {Transcript} from '../../transcript/shared/api';
 
 export const SESSION_ACTIVITY_MAX_QUESTION_LENGTH = 65_536;
@@ -174,7 +174,7 @@ export function parseAgentTranscriptPayload(json: string): AgentTranscriptPayloa
   }
   return {
     title: parsed.title,
-    transcript: parseTranscript(JSON.stringify(parsed.transcript)),
+    transcript: decodeTranscript(parsed.transcript),
   };
 }
 

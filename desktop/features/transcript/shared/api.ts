@@ -5,7 +5,7 @@ import type {
   OutputRef, PendingDecision, SentImage, SentFile, ActivityPreview, MessageActivity,
 } from '../../../app/shared/api';
 import {MAX_PROMPT_FILE_COUNT, validatePromptFileName, MAX_PROMPT_FILE_BYTES} from '../../../app/shared/attachments';
-import {parseStream} from '../../../app/shared/validation';
+import {parseStream, plainRecord} from '../../../app/shared/validation';
 
 export interface TranscriptActivity extends MessageActivity {
   fullOutput?: OutputRef;
@@ -213,11 +213,11 @@ export function parseTranscriptMessages(messages: unknown): Transcript['messages
 }
 
 export function parseTranscript(json: string): Transcript {
-  const transcript: unknown = JSON.parse(json);
-  if (typeof transcript !== 'object' || transcript === null || Array.isArray(transcript)) {
-    throw new TypeError('Invalid transcript');
-  }
-  const { messages, status, working, decisions, cwd, mode, model, activeTurn, composerActivity, disconnect, commands, todos, stream } = transcript as Record<string, unknown>;
+  return decodeTranscript(JSON.parse(json));
+}
+
+export function decodeTranscript(value: unknown): Transcript {
+  const {messages, status, working, decisions, cwd, mode, model, activeTurn, composerActivity, disconnect, commands, todos, stream} = plainRecord(value, 'transcript');
   if (!Array.isArray(messages) || typeof status !== 'string' || typeof working !== 'boolean' || !Array.isArray(decisions)) {
     throw new TypeError('Invalid transcript');
   }
@@ -227,10 +227,7 @@ export function parseTranscript(json: string): Transcript {
   }
   let activity: Transcript['composerActivity'];
   if (composerActivity !== undefined) {
-    if (typeof composerActivity !== 'object' || composerActivity === null || Array.isArray(composerActivity)) {
-      throw new TypeError('Invalid composer activity');
-    }
-    const {kind, detail} = composerActivity as Record<string, unknown>;
+    const {kind, detail} = plainRecord(composerActivity, 'composer activity');
     if ((kind !== 'thinking' && kind !== 'tool' && kind !== 'retry') ||
         (detail !== undefined && typeof detail !== 'string')) {
       throw new TypeError('Invalid composer activity');

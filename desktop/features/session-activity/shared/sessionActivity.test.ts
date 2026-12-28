@@ -166,6 +166,19 @@ test('parseAgentTranscriptPayload validates embedded transcript payloads', () =>
   assert.throws(() => parseAgentTranscriptPayload(JSON.stringify({title: 'x'})));
 });
 
+test('agent transcripts validate nested fields without accepting an encoded transcript', () => {
+  const message = {id: '1', role: 'assistant', text: '🌲\n"reply"'};
+  const transcript = {messages: [message], status: 'idle', working: false, decisions: []};
+  const read = (value: unknown) => parseAgentTranscriptPayload(JSON.stringify({title: 'Review', transcript: value}));
+  assert.deepEqual(read({...transcript, messages: [{...message, extra: 'private'}], unknown: true}).transcript, transcript);
+  assert.throws(() => read(JSON.stringify(transcript)), /Invalid subagent transcript payload/);
+  assert.throws(() => read({...transcript, messages: [{...message, text: 42}]}), /Invalid transcript message/);
+  assert.throws(() => read({...transcript, composerActivity: []}), /Invalid composer activity/);
+  assert.throws(() => read({...transcript, composerActivity: {kind: 'unknown'}}), /Invalid composer activity/);
+  assert.throws(() => read({...transcript, stream: ''}), /Invalid message stream/);
+  assert.throws(() => read({...transcript, decisions: [null]}));
+});
+
 test('parseAgentTranscriptPreview keeps tool disclosures and rejects malformed rows', () => {
   const activity = {kind: 'command', label: 'Ran npm test', status: 'done', durationMs: 4,
     preview: {kind: 'command', input: 'npm test', output: 'ok'}} as const;
