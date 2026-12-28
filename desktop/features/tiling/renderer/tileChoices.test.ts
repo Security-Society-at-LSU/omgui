@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import '../../../app/composition/extensions';
 import {ExtensionRegistry, extensionRegistry, type ExtensionManifest} from '../../extensions/shared/api';
 import {
-  CORE_TILES, LEGACY_TILE_IDS, builtinKind, builtinTiles, isCoreTile, resolveTileId, type Tile,
+  CORE_TILES, LEGACY_TILE_IDS, builtinKind, builtinTiles, isBuiltinTile, isCoreTile, resolveTileId, type Tile,
 } from '../shared/api';
 import {tileCategories, tileCategory, tileMetadata, tileScope} from './catalog';
 import {tileChoices} from './model';
@@ -37,15 +37,6 @@ test('showing open kinds again restores quick switching between copies without c
   assert.equal(tileChoices(choices, placed, first, false)[3].target, second);
 });
 
-test('the picker groups copies by kind and keeps custom views distinct from built-ins', () => {
-  assert.equal(tileCategory('session#2'), 'View');
-  assert.equal(tileCategory('peers'), 'Manage');
-  assert.equal(tileCategory('process-manager#3'), 'Manage');
-  assert.equal(tileCategory('profiles#2'), 'Configuration');
-  assert.equal(tileCategory('screen.models'), 'Configuration');
-  assert.equal(tileCategory({id: 'profiles'}), 'View');
-});
-
 test('the picker keeps the built-in order, categories, icons and lifecycles before extension tiles', () => {
   assert.deepEqual(tileCategories, ['View', 'Manage', 'Configuration']);
   assert.deepEqual(CORE_TILES.map(id => {
@@ -70,7 +61,18 @@ test('the picker keeps the built-in order, categories, icons and lifecycles befo
   ]);
   const extensions = [...extensionRegistry.tileIds()];
   assert.ok(extensions.length);
-  assert.deepEqual(builtinTiles(), [...CORE_TILES, ...extensions]);
+  const tiles = builtinTiles();
+  assert.deepEqual(tiles, [...CORE_TILES, ...extensions]);
+  assert.equal(new Set(tiles).size, tiles.length);
+  for (const id of tiles) {
+    assert.ok(isBuiltinTile(id), id);
+    assert.ok(tileScope(id)?.trim(), `missing scope for ${id}`);
+    assert.ok(tileMetadata(id).title.trim(), `missing title for ${id}`);
+    assert.ok(tileMetadata(id).icon.trim(), `missing icon for ${id}`);
+  }
+  assert.equal(tileMetadata('screen.models').title, 'OMP editor');
+  assert.equal(tileCategory('process-manager#3'), 'Manage');
+  assert.equal(tileCategory({id: 'profiles'}), 'View');
   for (const id of extensions) {
     assert.equal(isCoreTile(id), false);
     assert.equal(tileCategory(id), 'View');
@@ -95,10 +97,15 @@ test('every built-in ID is reserved against extension IDs and aliases', () => {
 });
 
 test('legacy IDs resolve only through aliases and inherited object keys never become tiles', () => {
+  for (const retired of ['appearance', 'buttons', 'screen.workflows', 'jobs', 'diff', 'screen.peers', 'composer', 'usage', 'harnesses', 'screen.updates', 'screen.agents', 'decisions', 'notes', 'remote-shell']) {
+    assert.equal(isBuiltinTile(retired), false, retired);
+  }
+  assert.equal(LEGACY_TILE_IDS['screen.decisions'], 'session');
   for (const [alias, target] of Object.entries(LEGACY_TILE_IDS)) {
     assert.equal(isCoreTile(alias), false);
     assert.equal(resolveTileId(alias), target);
     assert.equal(isCoreTile(target), true);
+    assert.ok(isBuiltinTile(target), `alias ${alias} points to unknown target ${target}`);
   }
   for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
     assert.equal(isCoreTile(key), false);

@@ -68,7 +68,6 @@ test('editing a queued message restores once and never focuses a different sessi
   assert.deepEqual(calls, ['send', 'a:ticket', 'refresh', 'withdraw a:ticket', 'refresh']);
   assert.ok(refreshes.has('a'));
   assert.equal(drafts.getSnapshot('a').draft.text, 'first');
-  assert.equal(store.get('a')?.outgoing?.find(row => row.submission), undefined);
   assert.deepEqual(store.get('a')?.outgoing, []);
 });
 
@@ -200,19 +199,29 @@ test('an old control failure cannot clear the same action in a replacement sessi
   assert.match(drafts.getSnapshot('a').error!, /current/);
 });
 
-test('a reused queue row belongs only to the latest receipt', async () => {
+async function reuseQueueRow(previous: 'accepted' | 'pending') {
   const {api, store, drafts, submitted, receipt, queued} = delivery();
   const first = store.send('a', submitted);
   await queued;
+  if (previous === 'accepted') {
+    receipt.resolve({state: 'accepted'});
+    assert.equal(await first, true);
+  } else {
+    api.send = async () => ({state: 'queued', receipt: 'replacement', rowId: 'row'});
+  }
   const next = deferred<DeliveryOutcome>();
   const admitted = deferred<void>();
-  api.send = async () => ({state: 'queued', receipt: 'replacement', rowId: 'row'});
   api.awaitDelivery = () => {
     admitted.resolve();
     return next.promise;
   };
-  const second = store.send('a', {...submitted, text: 'replacement'});
+  const second = store.send('a', {...submitted, text: previous === 'accepted' ? 'new' : 'replacement'});
   await admitted.promise;
+  return {store, drafts, receipt, first, second, next};
+}
+
+test('a reused queue row belongs only to the latest receipt', async () => {
+  const {store, drafts, receipt, first, second, next} = await reuseQueueRow('pending');
   receipt.resolve({state: 'rejected', message: 'late'});
   assert.match(String(await first), /no longer available/);
   assert.equal(drafts.getSnapshot('a').draft, emptyDraft);
@@ -233,24 +242,12 @@ test('removing a session during attachment reads prevents a send into a replacem
 });
 
 test('a delivery awaiting transcript reconciliation leaves a reused queue ID to the new submission', async () => {
-  const {api, store, submitted, receipt, queued} = delivery();
-  const first = store.send('a', submitted);
-  await queued;
-  receipt.resolve({state: 'accepted'});
-  await first;
-  const next = deferred<DeliveryOutcome>();
-  const admitted = deferred<void>();
-  api.awaitDelivery = () => {
-    admitted.resolve();
-    return next.promise;
-  };
-  const second = store.send('a', {...submitted, text: 'new'});
-  await admitted.promise;
+  const {store, second, next} = await reuseQueueRow('accepted');
   const rows = store.get('a')?.outgoing;
   assert.deepEqual(rows?.map(row => row.queueId), [undefined, 'row']);
   assert.equal(rows?.[1].submission?.draft.text, 'new');
   next.resolve({state: 'accepted'});
-  await second;
+  assert.equal(await second, true);
 });
 
 test('session revision readers follow their own session and skip an inactive selection', () => {

@@ -16,12 +16,11 @@ function snapshot(slug: string): ProfilesSnapshot {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((accept, decline) => { resolve = accept; reject = decline; });
-  return {promise, resolve, reject};
+  const promise = new Promise<T>(accept => { resolve = accept; });
+  return {promise, resolve};
 }
 
-test('refresh publishes loading, the snapshot, and a read error', async () => {
+test('refresh publishes loading and the snapshot to subscribers', async () => {
   const pending = deferred<ProfilesSnapshot>();
   const store = createProfilesStore(() => pending.promise);
   let notifications = 0;
@@ -194,19 +193,24 @@ test('a refresh that activates the destination cannot confirm a previous discard
   assert.deepEqual(calls, []);
 });
 
-test('a manual save acknowledges the captured layout even when the command handle changes', async () => {
+function pendingSave(kind: 'manual' | 'switch') {
   const events: string[] = [];
   const pending = deferred<ProfilesSnapshot>();
   const work = workspace((slug, dirtyOnly) => {
     assert.equal(slug, 'work');
-    assert.equal(dirtyOnly, false);
+    assert.equal(dirtyOnly, kind === 'switch');
     return dirtyLayout();
   }, events);
   const store = createProfilesStore(async () => readable('work'), () => ({
     profilesSaveLayout: () => pending.promise,
-    profilesSwitch: async () => assert.fail('manual save must not switch'),
+    profilesSwitch: async () => assert.fail('the pending save must not switch'),
   }));
   store.set(readable('work'));
+  return {store, work, pending, events};
+}
+
+test('a manual save acknowledges the captured layout even when the command handle changes', async () => {
+  const {store, work, pending, events} = pendingSave('manual');
   const save = store.saveLayout('work', work);
   work.current = {...work.current, markSaved: () => assert.fail('the replacement did not export the layout')};
   pending.resolve(readable('work'));
@@ -216,14 +220,7 @@ test('a manual save acknowledges the captured layout even when the command handl
 
 test('a late save cannot acknowledge an edited or replaced layout or switch away from it', async () => {
   for (const change of ['edit', 'refresh', 'wrong reply']) {
-    const events: string[] = [];
-    const pending = deferred<ProfilesSnapshot>();
-    const work = workspace(dirtyLayout, events);
-    const store = createProfilesStore(async () => readable('work'), () => ({
-      profilesSaveLayout: () => pending.promise,
-      profilesSwitch: async () => assert.fail('a stale save must stop the switch'),
-    }));
-    store.set(readable('work'));
+    const {store, work, pending, events} = pendingSave('switch');
     const switching = store.activate('other', work);
     if (change === 'edit') work.current = {...work.current, snapshot: {dirty: true}};
     if (change === 'refresh') store.set(readable('newer'));
@@ -253,18 +250,27 @@ test('a successful save remains acknowledged if the switch fails, and retry appl
   assert.deepEqual(events, ['save', 'ack', 'apply other']);
 });
 
-test('edits during a pending switch survive its reply', async () => {
+async function pendingSwitch(refreshed = readable('work')) {
   const events: string[] = [];
   const work = workspace(() => undefined, events, false);
   const started = deferred<boolean>();
   const reply = deferred<ProfilesSnapshot>();
-  const store = createProfilesStore(async () => readable('work'), () => ({
+  const store = createProfilesStore(async () => refreshed, () => ({
     profilesSaveLayout: async () => assert.fail('clean layouts are skipped'),
-    profilesSwitch() { started.resolve(true); return reply.promise; },
+    profilesSwitch(slug) {
+      assert.equal(slug, 'other');
+      started.resolve(true);
+      return reply.promise;
+    },
   }));
   store.set(readable('work'));
   const switching = store.activate('other', work);
   await started.promise;
+  return {store, work, reply, switching, events};
+}
+
+test('edits during a pending switch survive its reply', async () => {
+  const {store, work, reply, switching, events} = await pendingSwitch();
   work.current = {...work.current, snapshot: {dirty: true}};
   reply.resolve(readable('other'));
   await assert.rejects(switching, /changed while switching/);
@@ -274,18 +280,8 @@ test('edits during a pending switch survive its reply', async () => {
 
 test('switch replies must match their destination and cannot overwrite a newer profile refresh', async () => {
   for (const [refresh, target] of [['work', 'other'], ['other', 'other'], ['newer', 'other'], ['work', 'wrong'], ['work', 'mismatch']] as const) {
-    const events: string[] = [];
-    const work = workspace(() => undefined, events, false);
-    const started = deferred<boolean>();
-    const reply = deferred<ProfilesSnapshot>();
     const refreshed = readable(refresh);
-    const store = createProfilesStore(async () => refreshed, () => ({
-      profilesSaveLayout: async () => assert.fail('clean layouts are skipped'),
-      profilesSwitch(slug) { assert.equal(slug, 'other'); started.resolve(true); return reply.promise; },
-    }));
-    store.set(readable('work'));
-    const switching = store.activate('other', work);
-    await started.promise;
+    const {store, work, reply, switching, events} = await pendingSwitch(refreshed);
     await store.refresh();
     work.current = {...work.current, snapshot: {dirty: false}};
     reply.resolve(target === 'mismatch' ? {...readable(target), activeSlug: 'other'} : readable(target));

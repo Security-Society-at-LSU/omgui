@@ -101,33 +101,21 @@ test('keeps pinned delegated children independent and nests unpinned children un
 });
 
 test('recursively nests beyond depth three while capping indentDepth at three', () => {
-  const rows = [
-    session({id: 'd0'}),
-    session({id: 'd1', delegated: true, parent: 'd0'}),
-    session({id: 'd2', delegated: true, parent: 'd1'}),
-    session({id: 'd3', delegated: true, parent: 'd2'}),
-    session({id: 'd4', delegated: true, parent: 'd3'}),
-    session({id: 'd5', delegated: true, parent: 'd4'}),
-  ];
+  const rows = Array.from({length: 6}, (_, i) =>
+    session(i === 0 ? {id: 'd0'} : {id: 'd' + i, delegated: true, parent: 'd' + (i - 1)}));
   const index = indexRows(rows);
   const {recent: [root], order} = sidebarSections({pinned: [], projects: [], recent: rows}, index, null, search);
   assert.deepEqual(order, rows.map(row => row.id));
 
-  const chain: {id: string; depth: number; indentDepth: number}[] = [];
+  assert.equal(MAX_DELEGATED_DEPTH, 3);
   let current = root;
-  while (current) {
-    chain.push({id: current.row.id, depth: current.depth, indentDepth: current.indentDepth});
+  for (const [depth, indent] of [0, 1, 2, 3, 3, 3].entries()) {
+    assert.equal(current.row.id, order[depth]);
+    assert.equal(current.depth, depth);
+    assert.equal(current.indentDepth, indent);
+    assert.equal(current.children.length, depth === 5 ? 0 : 1);
     current = current.children[0];
   }
-  assert.equal(MAX_DELEGATED_DEPTH, 3);
-  assert.deepEqual(chain, [
-    {id: 'd0', depth: 0, indentDepth: 0},
-    {id: 'd1', depth: 1, indentDepth: 1},
-    {id: 'd2', depth: 2, indentDepth: 2},
-    {id: 'd3', depth: 3, indentDepth: 3},
-    {id: 'd4', depth: 4, indentDepth: 3},
-    {id: 'd5', depth: 5, indentDepth: 3},
-  ]);
   assert.equal(root.counts.total, 5);
 });
 
@@ -162,20 +150,18 @@ test('defaults collapsed once all children finish and respects persisted expansi
   const running = {total: 2, waiting: 0, working: 1, done: 1};
   const waiting = {total: 1, waiting: 1, working: 0, done: 0};
 
-  assert.equal(defaultDelegatedExpanded(finished), false);
-  assert.equal(defaultDelegatedExpanded(running), true);
-  assert.equal(defaultDelegatedExpanded(waiting), true);
-
   const persisted = new Map([['p-open', true], ['p-closed', false]]);
+  for (const [counts, open] of [[finished, false], [running, true], [waiting, true]] as const) {
+    assert.equal(defaultDelegatedExpanded(counts), open);
+    assert.equal(isDelegatedExpanded('p-unset', counts, persisted, false), open);
+  }
   assert.equal(isDelegatedExpanded('p-open', finished, persisted, false), true);
   assert.equal(isDelegatedExpanded('p-closed', waiting, persisted, false), false);
-  assert.equal(isDelegatedExpanded('p-unset', finished, persisted, false), false);
-  assert.equal(isDelegatedExpanded('p-unset', running, persisted, false), true);
   assert.equal(isDelegatedExpanded('p-closed', finished, persisted, true), true);
 });
 
 test('each sidebar uses the same visible rows for rendering, search and shortcut order', () => {
-  const parent = session({id: 'parent', project: 'Garden'});
+  const parent = session({id: 'parent', project: 'Garden', done: true});
   const child = session({id: 'child', project: 'Garden', delegated: true, parent: parent.id, waiting: true});
   const nested = session({id: 'nested', project: 'Garden', delegated: true, parent: child.id});
   const rows = [nested, child, parent];
@@ -188,16 +174,20 @@ test('each sidebar uses the same visible rows for rendering, search and shortcut
   assert.deepEqual(primary.order, ['pin', 'parent', 'tail']);
   assert.equal(primary.projects[0].nodes[0].open, false);
   assert.deepEqual(primary.projects[0].nodes[0].children, []);
+  assert.equal(primary.projects[0].nodes[0].urgency, 'Needs you');
   assert.deepEqual(detached.order, ['pin', 'parent', 'child', 'tail']);
   assert.deepEqual(detached.projects[0].nodes[0].children.map(node => node.row.id), ['child']);
-  assert.deepEqual(sidebarSections(sections, index, null, {...collapsed, searching: true}).order,
-    ['pin', 'parent', 'child', 'nested', 'tail']);
+  assert.equal(detached.projects[0].nodes[0].urgency, 'Done');
+  const searching = sidebarSections(sections, index, null, {...collapsed, searching: true});
+  assert.deepEqual(searching.order, ['pin', 'parent', 'child', 'nested', 'tail']);
+  assert.equal(searching.projects[0].nodes[0].urgency, 'Done');
   assert.deepEqual(sidebarSections(sections, index, null, {...collapsed, showProjects: false}).order, ['pin', 'tail']);
   assert.deepEqual(sidebarSections({...sections, projects: [{...group, open: false}]}, index, null, collapsed).order,
     ['pin', 'tail']);
-  const mobile = sidebarSections(sections, index, null, {...collapsed, expanded: undefined});
+  const mobile = sidebarSections(sections, index, null, {...search, expanded: undefined});
   assert.deepEqual(mobile.order, ['pin', 'nested', 'child', 'parent', 'tail']);
   assert.ok(mobile.projects[0].nodes.every(node => node.open === undefined && node.counts.total === 0));
+  assert.equal(mobile.projects[0].nodes[2].urgency, 'Done');
 });
 
 test('applies the same priority across self and hidden descendants for every status combination', () => {
@@ -214,18 +204,6 @@ test('applies the same priority across self and hidden descendants for every sta
       assert.equal(rowUrgency(row, counts), priorities[Math.max(priorities.indexOf(self), priorities.indexOf(hidden))]);
     }
   }
-});
-
-test('an open group shows the parent status, a closed group includes its descendants', () => {
-  const root = session({id: 'root', done: true});
-  const child = session({id: 'child', delegated: true, parent: root.id, waiting: true});
-  const rows = [child, root];
-  const index = indexRows(rows);
-  const sections = {recent: rows, projects: [], pinned: []};
-  const closed = {...search, searching: false, expanded: new Map([[root.id, false]])};
-  assert.equal(sidebarSections(sections, index, null, closed).recent[0].urgency, 'Needs you');
-  assert.equal(sidebarSections(sections, index, null, search).recent[0].urgency, 'Done');
-  assert.equal(sidebarSections(sections, index, null, {...search, expanded: undefined}).recent[1].urgency, 'Done');
 });
 
 test('pinning changes placement without changing the indexed family or ancestor summary', () => {

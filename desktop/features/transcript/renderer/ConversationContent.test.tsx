@@ -60,13 +60,16 @@ test('bare and angle web addresses become links with sentence punctuation outsid
 });
 
 test('non-web brackets, inline code, and fenced code stay plain text', () => {
-  for (const text of ['Vec<std::string>', '<T:Clone>', '`https://example.com/code`', '```\nhttps://example.com/fence\n```']) {
-    assert.doesNotMatch(render(text), /<a\b/, text);
+  for (const [text, expected] of [
+    ['Vec<std::string>', 'Vec&lt;std::string&gt;'],
+    ['<T:Clone>', '&lt;T:Clone&gt;'],
+    ['`https://example.com/code`', 'https://example.com/code'],
+    ['```\nhttps://example.com/fence\n```', 'https://example.com/fence'],
+  ]) {
+    const html = render(text);
+    assert.doesNotMatch(html, /<a\b/, text);
+    assert.ok(html.includes(expected), text);
   }
-  assert.ok(render('Vec<std::string>').includes('Vec&lt;std::string&gt;'));
-  assert.ok(render('<T:Clone>').includes('&lt;T:Clone&gt;'));
-  assert.ok(render('`https://example.com/code`').includes('https://example.com/code'));
-  assert.ok(render('```\nhttps://example.com/fence\n```').includes('https://example.com/fence'));
 });
 
 test('unsafe schemes and credentialed addresses never become anchors', () => {

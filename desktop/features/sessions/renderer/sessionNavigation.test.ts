@@ -20,13 +20,15 @@ test('unrelated session shortcuts never select the first visible chat', () => {
   assert.equal(Reflect.apply(sessionDestination, null, [sections, null, 'session.interrupt']), undefined);
 });
 
-test('next session steps forward across pinned, open projects, and recents and wraps', () => {
-  const pin = {...baseRow, id: 'pin', title: 'Pinned'};
-  const shown = {...baseRow, id: 'shown', title: 'Shown', project: 'A'};
-  const hidden = {...baseRow, id: 'hidden', title: 'Hidden', project: 'B'};
-  const recent = {...baseRow, id: 'recent', title: 'Recent'};
-  const groups = groupSessions([recent, shown, hidden, pin], [], new Set([pin.id]));
+test('next and previous step across pins, open projects and recents, including collapsed matches in search', () => {
+  const pin = {...baseRow, id: 'pin', title: 'Orchard plans'};
+  const shown = {...baseRow, id: 'shown', title: 'Orchard estimates', project: 'A'};
+  const hidden = {...baseRow, id: 'hidden', title: 'Orchard expenses', project: 'B'};
+  const recent = {...baseRow, id: 'recent', title: 'Station plans'};
+  const rows = [recent, shown, hidden, pin];
+  const pins = new Set([pin.id]);
   const expanded = new Map([['A', true], ['B', false]]);
+  const groups = groupSessions(rows, [], pins);
   const sections = sessionSections(groups, false, expanded, pin.id);
 
   assert.equal(sessionDestination(sections, pin.id, 'session.next'), shown.id);
@@ -34,6 +36,19 @@ test('next session steps forward across pinned, open projects, and recents and w
   assert.equal(sessionDestination(sections, recent.id, 'session.next'), pin.id);
   assert.equal(sessionDestination(sections, null, 'session.next'), pin.id);
   assert.equal(sessionDestination(sections, hidden.id, 'session.next'), pin.id);
+
+  const visible = sessionSections(groups, false, expanded, recent.id);
+  assert.equal(sessionDestination(visible, recent.id, 'session.previous'), shown.id);
+  assert.equal(sessionDestination(visible, shown.id, 'session.previous'), pin.id);
+
+  const filtered = sessionSections(groupSessions(rows, ['orchard'], pins), true, expanded, pin.id);
+  assert.equal(sessionDestination(filtered, pin.id, 'session.previous'), hidden.id);
+  assert.equal(sessionDestination(filtered, recent.id, 'session.previous'), hidden.id);
+
+  const oneMatch = sessionSections(groupSessions(rows, ['station'], pins), true, expanded, recent.id);
+  assert.equal(sessionDestination(oneMatch, recent.id, 'session.previous'), undefined);
+  const noMatches = sessionSections(groupSessions(rows, ['no match'], pins), true, expanded, recent.id);
+  assert.equal(sessionDestination(noMatches, recent.id, 'session.previous'), undefined);
 
   const single = sessionSections(groupSessions([recent], [], null), false, expanded, recent.id);
   assert.equal(sessionDestination(single, recent.id, 'session.next'), undefined);
@@ -90,14 +105,10 @@ test('stepProjectSession selects the first session of the next or previous non-e
   const a2 = {...baseRow, id: 'a2', project: 'Alpha'};
   const c1 = {...baseRow, id: 'c1', project: 'Gamma'};
   const c2 = {...baseRow, id: 'c2', project: 'Gamma'};
-  const groups = groupSessions([a1, a2, c1, c2], [], null);
-  groups.projects.set('Beta', []);
-  const ordered = new Map([
-    ['Alpha', groups.projects.get('Alpha')!],
-    ['Beta', groups.projects.get('Beta')!],
-    ['Gamma', groups.projects.get('Gamma')!],
-  ]);
-  groups.projects = ordered;
+  const groups = {
+    pinned: [], recent: [],
+    projects: new Map([['Alpha', [a1, a2]], ['Beta', []], ['Gamma', [c1, c2]]]),
+  };
 
   const atA2 = sessionSections(groups, false, new Map(), a2.id);
   assert.equal(stepProjectSession(atA2, a2.id, true), c1.id);

@@ -120,28 +120,6 @@ test('previous session wraps from the first pin to recents in displayed order', 
   assert.equal(sessionDestination(sessionSections(groups, false, expanded, station.id), station.id, 'session.previous'), orchard.id);
 });
 
-test('previous session skips collapsed projects but includes their matches during search', () => {
-  const pin = {...row, id: 'pin', title: 'Orchard plans'};
-  const shown = {...row, id: 'shown', title: 'Orchard estimates', project: 'A'};
-  const hidden = {...row, id: 'hidden', title: 'Orchard expenses', project: 'B'};
-  const recent = {...row, id: 'recent', title: 'Station plans'};
-  const rows = [recent, shown, hidden, pin];
-  const pins = new Set([pin.id]);
-  const expanded = new Map([['A', true], ['B', false]]);
-  const visible = sessionSections(groupSessions(rows, [], pins), false, expanded, recent.id);
-  assert.equal(sessionDestination(visible, recent.id, 'session.previous'), shown.id);
-  assert.equal(sessionDestination(visible, shown.id, 'session.previous'), pin.id);
-
-  const filtered = sessionSections(groupSessions(rows, ['orchard'], pins), true, expanded, pin.id);
-  assert.equal(sessionDestination(filtered, pin.id, 'session.previous'), hidden.id);
-  assert.equal(sessionDestination(filtered, recent.id, 'session.previous'), hidden.id);
-
-  const oneMatch = sessionSections(groupSessions(rows, ['station'], pins), true, expanded, recent.id);
-  assert.equal(sessionDestination(oneMatch, recent.id, 'session.previous'), undefined);
-  const noMatches = sessionSections(groupSessions(rows, ['no match'], pins), true, expanded, recent.id);
-  assert.equal(sessionDestination(noMatches, recent.id, 'session.previous'), undefined);
-});
-
 test('changes during a history read coalesce into one trailing read', async t => {
   t.mock.timers.enable({apis: ['setTimeout']});
   let resolveFirst!: (rows: SessionRow[]) => void;
@@ -164,7 +142,7 @@ test('changes during a history read coalesce into one trailing read', async t =>
   assert.deepEqual(loader.getSnapshot().history, {status: 'ready', rows: [row]});
 });
 
-test('a failed history read can be retried to recover the session list', async () => {
+test('history retries recover the list and a later background failure keeps the last rows', async () => {
   let fail = true;
   const loader = createSessionCatalog(async () => {
     if (fail) throw new Error('History unavailable');
@@ -181,15 +159,6 @@ test('a failed history read can be retried to recover the session list', async (
   assert.deepEqual(states.at(-1), { status: 'loading' });
   await retry;
   assert.deepEqual(states.at(-1), { status: 'ready', rows: [row] });
-});
-
-test('a background read failure leaves the last usable session rows available', async () => {
-  let fail = false;
-  const loader = createSessionCatalog(async () => {
-    if (fail) throw new Error('History unavailable');
-    return [row];
-  });
-  await loader.refresh();
 
   fail = true;
   const refresh = loader.refresh({background: true});
