@@ -27,7 +27,7 @@ const palette = {
   AddedBg: 'syntax-added', RemovedBg: 'syntax-removed', CursorRing: 'info', Scrim: 'overlay', Shadow: 'shadow',
   Term0: ['text-primary', 'syntax-background'], Term1: ['syntax-tag', 'error'], Term2: 'syntax-string', Term3: 'syntax-attribute',
   Term4: ['syntax-function', 'info'], Term5: ['syntax-keyword', 'border-purple'], Term6: 'syntax-property',
-  Term7: ['border-emphasized', 'text-gray'], Term8: 'border-control', Term9: 'text-error', Term10: 'text-success',
+  Term7: ['border-emphasized', 'text-gray'], Term8: 'data-neutral', Term9: 'text-error', Term10: 'text-success',
   Term11: ['text-warning', 'warning'], Term12: 'text-info', Term13: 'text-purple', Term14: 'text-cyan',
   Term15: ['background-surface', 'text-primary'],
   Mention: 'text-info', Chip1: 'text-orange', Chip2: 'text-blue', Chip3: 'text-purple',

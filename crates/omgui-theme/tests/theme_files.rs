@@ -72,14 +72,14 @@ fn builtins_meet_wcag_aa_and_resolve_by_name() {
     let ratio = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
     for v in Variant::ALL {
         let t = builtin_tokens(*v);
-        for (fg, bg) in [(Text, Ground), (Text2, Ground), (Text3, Ground), (Warn, Ground), (Text3, Side), (Text3, Card), (OnAccent, Accent), (Text, Selected), (Info, Ground)] {
+        for (fg, bg) in [(Text, Ground), (Text2, Ground), (Text3, Ground), (Warn, Ground), (Text3, Side), (Text3, Card), (OnAccent, Accent), (Info, Ground)] {
             assert!(ratio(lum(rgb(t.color(fg))), lum(rgb(t.color(bg)))) >= 4.5, "{v}: {fg} on {bg}");
         }
-        for (fg, fill) in [(OnDangerFill, DangerFill), (OnWarnFill, WarnFill)] {
+        for (fg, fill) in [(OnDangerFill, DangerFill), (OnWarnFill, WarnFill), (Text, Selected)] {
             let fill = t.color(fill);
             let under = rgb(t.color(Card));
             let painted = std::array::from_fn(|i| rgb(fill)[i] * fill.a + under[i] * (1.0 - fill.a));
-            assert!(ratio(lum(rgb(t.color(fg))), lum(painted)) >= 4.5, "{v}: {fg} on its status fill");
+            assert!(ratio(lum(rgb(t.color(fg))), lum(painted)) >= 4.5, "{v}: {fg} on its fill");
         }
         for bg in [Ground, Side, Card] {
             assert!(ratio(lum(rgb(t.color(Focus))), lum(rgb(t.color(bg)))) >= 3.0, "{v}: focus on {bg}");

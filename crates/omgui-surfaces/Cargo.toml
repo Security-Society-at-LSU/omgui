@@ -35,7 +35,7 @@ base64 = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"] }
-hayro = "0.9"
+hayro = "0.10"
 calamine = "0.40"
 docx-rs = { git = "https://github.com/bokuweb/docx-rs", rev = "fec8542bd84c80c9b1807d2c5ed158b7809f706a" }
 zip = { version = "9.7", default-features = false, features = ["deflate"] }
@@ -59,5 +59,5 @@ omgui-fs = { workspace = true, features = ["testing"] }
 omgui-mcp = { path = "../omgui-mcp" }
 omgui-exec = { workspace = true, features = ["paths", "process"] }
 proptest.workspace = true
-rust_xlsxwriter = "0.103"
+rust_xlsxwriter = "0.107"
 tokio = { workspace = true, features = ["full"] }
