@@ -3,14 +3,15 @@
 import {client} from './client';
 import {useSlots} from './slots';
 
-import {createContext, isValidElement, memo, type ReactNode, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {createContext, isValidElement, memo, type ReactNode, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {
   Button, Collapsible, HStack, Icon, Link, Markdown, Text, VStack, createIncrementalState,
   parseMarkdownIncremental, type MarkdownComponents,
 } from '@astryxdesign/core';
 import {createMarkdownPlugin, type MarkdownExtensionNode} from '@astryxdesign/core/Markdown/plugins';
 import {FileText, SquareTerminal} from 'lucide-react';
-import {noticeLabel, type TranscriptActivity} from '../shared/api';
+import {isNotice, type TranscriptActivity} from '../shared/api';
+import {extensionRegistry} from '../../extensions/shared/api';
 import {isRasterLink, imagePreviewPath, type LocalImageStatus, referenceName} from '../../images/shared/api';
 import {parseTranscriptFileLink} from '../../files/shared/api';
 import {groupPreviews, isSettledPreview, mayGroupPreviews, type PreviewItem} from './previewGalleryModel';
@@ -413,13 +414,25 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
   </VStack>;
 }
 
-function NoticeAccessory({role, text, sessionId}: {role: string; text: string; sessionId: string}) {
+function Notice({role, text, sessionId, latest, children}: {
+  role: string; text: string; sessionId?: string; latest: boolean; children: ReactNode;
+}) {
   const {ExtensionSlot} = useSlots();
-  return <ExtensionSlot slot="transcript.notice" sessionId={sessionId} notice={{role, text}} />;
+  const read = () => extensionRegistry.notice(role);
+  const format = useSyncExternalStore(extensionRegistry.subscribe, read, read);
+  const label = role === 'irc' ? 'IRC message' : format?.(text);
+  if (!label) return children;
+  return <VStack as="section" aria-label={label} className="transcript-irc" data-notice={role} gap={1} padding={3}>
+    <Collapsible key={latest ? 'latest' : 'history'} defaultIsOpen={latest} chevronPosition="start"
+      trigger={<Text type="code" weight="semibold" color="secondary">{label}</Text>}>
+      <Text as="p" type="code" style={plainStyle} data-transcript-message="">{text}</Text>
+      {sessionId && <ExtensionSlot slot="transcript.notice" sessionId={sessionId} notice={{role, text}} />}
+    </Collapsible>
+  </VStack>;
 }
 
-export const MessageContent = memo(function MessageContent({role, text, sessionId, activity, autoExpandPreview = false, fullActivity = false, working = false, streaming}: {
-  role: string; text: string; sessionId?: string; activity?: TranscriptActivity; autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean;
+export const MessageContent = memo(function MessageContent({role, text, sessionId, activity, autoExpandPreview = false, fullActivity = false, working = false, streaming, fallback}: {
+  role: string; text: string; sessionId?: string; activity?: TranscriptActivity; autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean; fallback?: ReactNode;
 }) {
   if (role === 'assistant') {
     return <SessionContext value={sessionId}>
@@ -428,19 +441,9 @@ export const MessageContent = memo(function MessageContent({role, text, sessionI
         : <MarkdownSection text={text} mode="message" />}
     </SessionContext>;
   }
-  const label = noticeLabel(role, text);
-  if (label) {
-    return (
-      <VStack as="section" aria-label={label} className="transcript-irc" data-notice={role} gap={1} padding={3}>
-        <Collapsible key={autoExpandPreview ? 'latest' : 'history'} defaultIsOpen={autoExpandPreview} chevronPosition="start"
-          trigger={<Text type="code" weight="semibold" color="secondary">{label}</Text>}>
-          <Text as="p" type="code" style={plainStyle} data-transcript-message="">{text}</Text>
-          {sessionId && <NoticeAccessory role={role} text={text} sessionId={sessionId} />}
-        </Collapsible>
-      </VStack>
-    );
-  }
-  if (activity) return <ActivityRow activity={activity} text={text} sessionId={sessionId}
-    autoExpandPreview={autoExpandPreview} fullActivity={fullActivity} working={working} />;
-  return <Text as="p" display="block" style={plainStyle} data-transcript-message="">{text}</Text>;
+  const notice = isNotice(role);
+  const content = activity ? <ActivityRow activity={activity} text={text} sessionId={sessionId}
+    autoExpandPreview={notice ? fullActivity : autoExpandPreview} fullActivity={fullActivity} working={working} />
+    : fallback ?? <Text as="p" display="block" style={plainStyle} data-transcript-message="">{text}</Text>;
+  return notice ? <Notice role={role} text={text} sessionId={sessionId} latest={autoExpandPreview}>{content}</Notice> : content;
 });

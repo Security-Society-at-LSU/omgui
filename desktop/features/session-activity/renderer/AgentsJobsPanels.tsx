@@ -277,10 +277,9 @@ function AgentTranscript({sessionId, agent, onClose}: AgentTranscriptProps) {
 
     const latest = preview ? latestToolIndex(messages) : -1;
     const rows = messages.map(({id, role, text, activity}, index) => {
-      if (preview && !activity && !isNotice(role)) {
-        return <Text key={id} as="p" type="supporting" className="agent-transcript-text">{text}</Text>;
-      }
-      const message = <MessageContent key={id} role={role} text={text} activity={activity}
+      const fallback = preview && !activity ? <Text key={id} as="p" type="supporting" className="agent-transcript-text">{text}</Text> : null;
+      if (fallback && !isNotice(role)) return fallback;
+      const message = <MessageContent key={id} role={role} text={text} activity={activity} fallback={fallback}
         sessionId={!preview && role === 'assistant' ? sessionId : undefined}
         autoExpandPreview={index === latest || isLatestNotice(messages, index)}
         working={working} />;

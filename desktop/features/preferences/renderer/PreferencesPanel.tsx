@@ -9,7 +9,7 @@ import {useDomainResource} from '../../../ui/useDomainResource';
 import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
 import {ActionDialog, PopupSettings} from '../../../ui/TileDialog';
 import {
-  splitSelectors, type ModelRolesProps, type BusySendMode, type ComposerGlowSettings, type DocumentKey, type DocumentRow,
+  splitSelectors, type ModelRolesProps, type ComposerGlowSettings, type DocumentKey, type DocumentRow,
   type DocumentTab, type InteropLimits, type RoleInventory, type PreferencesDocument, type PreferencesProject,
   type PreferencesSettings, type Selectors, type SettingEdit,
 } from '../shared/api';
@@ -18,7 +18,7 @@ import {
   configEditor, configGroupsFor, configsGroups, configTabLabel, initialConfigTarget, sectionForTarget,
   supportsDelegation, type ConfigHarness, type ConfigsTab,
 } from './configScope';
-import {publishGlowSettings} from './composerGlowSettings';
+import {publishComposerSettings} from './composerGlowSettings';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
 import {
   CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN,
@@ -55,7 +55,6 @@ export async function stepChatTextSize(direction: 1 | -1): Promise<void> {
 }
 
 export function useDesktopPreferences() {
-  const [busyMessageMode, setBusyMessageMode] = useState<BusySendMode>('queue');
   useEffect(() => settingsFeed.subscribe(settings => {
     const {reduceMotion, chatLineLength, chatTextSize} = settings;
     appliedChatSize = chatTextSize;
@@ -64,10 +63,8 @@ export function useDesktopPreferences() {
     else root.dataset.omguiReduceMotion = String(reduceMotion);
     root.style.setProperty('--omgui-chat-width', chatLineLength === null ? '' : `${chatLineLength}ch`);
     root.style.setProperty('--omgui-chat-text-scale', chatTextSize === CHAT_TEXT_SIZE_DEFAULT ? '' : String(chatTextSize / 100));
-    publishGlowSettings(settings.composerGlow, reduceMotion);
-    setBusyMessageMode(settings.busyMessageMode);
+    publishComposerSettings(settings.composerGlow, reduceMotion, settings.busyMessageMode);
   }), []);
-  return busyMessageMode;
 }
 
 function LoadState({error, reload}: {error?: string; reload: () => void}) {

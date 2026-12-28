@@ -3,6 +3,7 @@ import {client} from './client';
 import {useCallback, useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
 import {Button, HStack, Icon, ProgressBar, StackItem, Text, VStack} from '@astryxdesign/core';
 import {USAGE_REFRESH_MS} from '../shared/usage';
+import {useSessionRevision} from '../../../ui/sessionFeed';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import type {UsageAccount, UsageLimit, UsageMode, UsageProvider, UsageReport} from '../shared/api';
 import {
@@ -265,7 +266,8 @@ function Providers({providers, now, spending, recorded = false, selection, selec
   </VStack>;
 }
 
-function SessionTotals({session, revision}: {session: string | null; revision: number}) {
+function SessionTotals({session}: {session: string | null}) {
+  const revision = useSessionRevision(session) ?? 0;
   const load = useCallback(() => session ? client().sessionUsage(session) : undefined, [session, revision]);
   const {value, error} = useDomainResource(load);
   if (!session) return note('Select a session to see its spend and tokens.');
@@ -279,7 +281,7 @@ function SessionTotals({session, revision}: {session: string | null; revision: n
 
 const updatedTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
 
-export function UsagePanel({selection, session = null, revision = 0}: {selection?: UsageSelection; session?: string | null; revision?: number}) {
+export function UsagePanel({selection, session = null}: {selection?: UsageSelection; session?: string | null}) {
   const panel = useRef<HTMLDivElement>(null);
   const didFocus = useRef(false);
   const {live, history, now, spending, resetError} = useUsage('live');
@@ -306,7 +308,7 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
       <Text type="supporting" role="status">{live.loading || !report ? 'Reading subscriptions and usage…' : updated}</Text>
       <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => void refresh('live', true)} />
     </HStack>
-    <SessionTotals session={session} revision={revision} />
+    <SessionTotals session={session} />
     {note('Account limits span chats. Session totals cover this chat.')}
     {resetError && <Text role="alert" className="usage-error">{resetError}</Text>}
     {report?.reportError && <Text role="alert" className="usage-error">{report.reportError}</Text>}

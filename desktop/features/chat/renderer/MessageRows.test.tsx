@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ThoughtStreamPolicy} from '../../theme/renderer/api';
 import {prepareMessageRows} from './MessageRows';
+import {extensionRegistry} from '../../extensions/shared/api';
 
 const options: Parameters<typeof prepareMessageRows>[1] = {
   id: 'chat', first: 0, working: true, PendingMessage: () => null, jumpIndex: -1, galleries: new Map(),
@@ -56,4 +57,22 @@ test('paged rows keep voice markers, a grouped jump, gallery and pending message
   assert.partialDeepStrictEqual(rows[3].props, {surfaces});
   assert.partialDeepStrictEqual(rows[6].props, {text: 'Still thinking'});
   assert.partialDeepStrictEqual(rows[8].props, {autoExpandPreview: true});
+});
+
+test('a prepared notice row preserves its expansion position across extension toggles', () => {
+  const id = 'test-notice';
+  extensionRegistry.register({id, manifest: 1, title: id, version: '1', trust: 'bundled', enabledByDefault: false,
+    entry: {runtime: 'native', main: id}, permissions: [], contributes: {notices: [{role: id, label: 'Ping'}]}}, []);
+  const messages = [message('first', id), message('last', id)];
+  const render = prepareMessageRows(messages, options);
+  try {
+    for (const enabled of [false, true, false]) {
+      extensionRegistry.setEnabled(id, enabled);
+      const rows = render(messages);
+      assert.partialDeepStrictEqual(rows[0].props, {autoExpandPreview: false});
+      assert.partialDeepStrictEqual(rows[1].props, {autoExpandPreview: true});
+    }
+  } finally {
+    extensionRegistry.setEnabled(id, false);
+  }
 });

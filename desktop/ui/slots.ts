@@ -18,7 +18,7 @@ export interface SharedSlots {
   Elapsed: ComponentType<{startedAt: number}>;
   MessageContent: ComponentType<{
     role: string; text: string; sessionId?: string; activity?: MessageActivity;
-    autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean;
+    autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean; fallback?: ReactNode;
   }>;
   SheetTitle: ComponentType<{title: string; close: () => void}>;
 }

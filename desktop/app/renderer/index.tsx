@@ -34,7 +34,7 @@ import {
 import {ConversationTile, ConversationTilesProvider, type ActivityChatJump, provideChat} from '../../features/chat/renderer/wiring';
 import {InputIcon} from '../../ui/InputIcons';
 import {
-  BusyMessageModeContext, Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
+  Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
 } from '../../features/composer/renderer/wiring';
 import {
   MessageContent, createTranscriptStore, SelectedTranscript, provideTranscript, useSelectedTranscript, useDelegatedTranscript, copyTranscriptMath,
@@ -50,7 +50,7 @@ import {
 } from '../../features/navigation/renderer/wiring';
 import {NotesPanel, NotesProvider, useProjectNotesGuard} from '../../features/notes/renderer/wiring';
 import {
-  settingsTabs, configTabs, configTabLabel, type ConfigsTab, type SettingsTab, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard, providePreferences, stepChatTextSize, useGlowSettings,
+  settingsTabs, configTabs, configTabLabel, type ConfigsTab, type SettingsTab, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard, providePreferences, stepChatTextSize, useGlowSettings, useBusyMessageMode,
 } from '../../features/preferences/renderer/wiring';
 import {PluginMenu, ToolPreview, SandboxPanel, ToolsPanel} from '../../features/tools/renderer/wiring';
 import type {ComposerControlAccess} from '../../features/session-controls/shared/api';
@@ -99,7 +99,7 @@ const client = rendererClient<Pick<SessionActionsApi, 'listSessions' | 'moveSess
   Pick<NotesApi, 'listNoteProjects'>>;
 
 const bundledExtensions = [jamExtension];
-const {ExtensionSlot, useExtensionTiles} = extensionRenderers(bundledExtensions);
+const {ExtensionSlot, ExtensionTile} = extensionRenderers(bundledExtensions);
 
 const slots = {
   UnavailableTile,
@@ -111,7 +111,7 @@ const slots = {
   applyModelChoice, invalidateModelCatalog, watchModelSettings,
   useDelegatedChildren,
   useProfileEditor,
-  stepChatTextSize, useGlowSettings,
+  stepChatTextSize, useGlowSettings, useBusyMessageMode,
   useConversationStatus, useOutgoing, imageColor, imageTokens,
   AccountsPanel, HarnessesPanel, ChatImage, Composer, DecisionCards, DiffPanel, Elapsed, NewSessionControls, PendingMessage,
   FullOutputAction, ImageInspector, ExtensionSlot, LiveVoice, codeFences: mermaidFences, MessageContent,
@@ -181,7 +181,8 @@ const workspace = (
 );
 
 export function Workspace() {
-  return <BusyMessageModeContext value={useDesktopPreferences()}>{workspace}</BusyMessageModeContext>;
+  useDesktopPreferences();
+  return workspace;
 }
 
 function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | null>, compact: boolean, phone: boolean, setPicker: (open: boolean) => void) {
@@ -229,7 +230,7 @@ function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | nu
     }, page.host);
   }
 
-  function renderPages(id: string | null, revision: number | undefined, localHarness: string | null,
+  function renderPages(id: string | null, localHarness: string | null,
     harnesses: React.ComponentProps<typeof PreferencesPanel>['harnesses']) {
     return pages.map(page => {
       const {name, host, key} = page;
@@ -238,7 +239,7 @@ function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | nu
       const dialog = {host, onOpenChange, isOpen: true, maxHeight: '85dvh'};
       if (name === 'Usage') return (
         <Dialog key={key} {...dialog} data-workspace-page="" aria-label={name} width="min(90vw, 48rem)">
-          <section className="page-dialog-body"><UsagePanel selection={page.selection} session={id} revision={revision} /></section>
+          <section className="page-dialog-body"><UsagePanel selection={page.selection} session={id} /></section>
           <Button label="Close" size="sm" onClick={close} />
         </Dialog>
       );
@@ -300,7 +301,7 @@ function createWorkspaceSessions(focusEditor: () => void) {
   const operations = createSessionOperations({
     api, transcripts, navigation: catalog.navigation, focusEditor, invalidateHistory: catalog.invalidate,
   });
-  const sessionChanges = createSessionChangeFeed(transcripts.invalidate);
+  const sessionChanges = {...createSessionChangeFeed(transcripts.invalidate), operations};
   function connect() {
     const unsubscribe = sessionChanges.subscribe(catalog.invalidate);
     const disconnect = sessionChanges.connect(listener => api.watchSessionChanges(listener));
@@ -338,7 +339,6 @@ function WorkspaceContent() {
     useSyncExternalStore(catalog.subscribe, catalog.getSnapshot);
   const id = selectedId ?? null;
   const {drafts, send, invalidate, control} = operations;
-  const revision = useSessionRevision(id, operations);
   const [pinStore] = useState(() => createPinStore(client()));
   const {loadPins, changePin, removeSessionPin} = pinStore;
   const {pins, projectPins, pinError} = useSyncExternalStore(pinStore.subscribe, pinStore.getSnapshot);
@@ -873,7 +873,7 @@ function WorkspaceContent() {
       <ModelsScreen session={id} project={newProject} harness={localHarness} sessionProject={active?.project}
         request={instance === 'screen.models' ? editorRequest : undefined} />
     ), [id, newProject, localHarness, active?.project, editorRequest]),
-    extensionTile: useExtensionTiles(id),
+    extensionTile: useCallback(tile => <ExtensionTile tile={tile} sessionId={id} />, [id]),
     agents: useCallback(({shown}) => <LiveAgentsPanel sessionId={id} shown={shown} onSelectSession={select} />, [id, select]),
     session: ({instance, shown, visible, detached}) => {
       const sessionTab = sessionTabs.get(instance) ?? 'decisions';
@@ -939,7 +939,7 @@ function WorkspaceContent() {
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>
-          <UserTileBody instance={instance} definition={definition} session={id} revision={revision} />} />
+          <UserTileBody instance={instance} definition={definition} session={id} />} />
   );
   return (
     <section className="workspace" data-mobile-nav={mobileWeb || undefined}>
@@ -961,10 +961,10 @@ function WorkspaceContent() {
             orders={picker && !phone ? sidebars : undefined} />
         </Dialog>}
       </ActivitySessionProvider>
-      </SessionFeed>
       {mobileWeb && inboxOpen && <MobileInbox inbox={inbox} onClose={() => setInboxOpen(false)}
         onSelect={session => { setInboxOpen(false); select(session); }} />}
-      {renderPages(id, revision, localHarness, harnesses)}
+      {renderPages(id, localHarness, harnesses)}
+      </SessionFeed>
       {templates && <TileDialogHost.Provider value={templates.host}>
         <LayoutTemplates initialName={templates.name} switchProfile={async (slug, review) => {
           await switchProfile(slug);

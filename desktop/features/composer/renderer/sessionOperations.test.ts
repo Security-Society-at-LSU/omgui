@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {SessionFeed, useSessionRevision} from '../../../ui/sessionFeed';
 import type {DeliveryOutcome, SendOutcome} from '../../../app/shared/api';
 import {emptyDraft} from './promptDraft';
 import {createSessionOperations} from './sessionOperations';
@@ -248,4 +251,29 @@ test('a delivery awaiting transcript reconciliation leaves a reused queue ID to 
   assert.equal(rows?.[1].submission?.draft.text, 'new');
   next.resolve({state: 'accepted'});
   await second;
+});
+
+test('session revision readers follow their own session and skip an inactive selection', () => {
+  const {store} = delivery();
+  const reads: string[] = [];
+  const operations = {
+    get(id: string) { reads.push(id); return store.get(id); },
+    subscribe: store.subscribe,
+  };
+  const feed = {subscribe: () => () => {}, operations};
+  function Revision({id}: {id: string | null}) { return String(useSessionRevision(id) ?? 0); }
+  const render = (id: string | null) => renderToStaticMarkup(createElement(SessionFeed, {value: feed}, createElement(Revision, {id})));
+  store.invalidate('a');
+  assert.equal(render(null), '0');
+  assert.deepEqual(reads, []);
+  assert.equal(render('b'), '0');
+  assert.equal(render('a'), '1');
+  const revisions: (number | undefined)[] = [];
+  const stop = store.subscribe('a', () => revisions.push(store.get('a')?.revision));
+  store.invalidate('b');
+  store.invalidate('a');
+  stop();
+  store.invalidate('a');
+  assert.deepEqual(revisions, [2]);
+  assert.equal(render('a'), '3');
 });

@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {SlotContext, type TranscriptSlots} from './slots';
 import {MessageContent} from './ConversationContent';
+import {isLatestNotice} from '../shared/api';
+import {extensionRegistry} from '../../extensions/shared/api';
 import type {ProjectFileLinkProps} from '../../files/renderer/api';
 import type {SurfaceReferenceProps, WebLinkProps} from '../../surfaces/renderer/api';
 
@@ -79,4 +81,42 @@ test('project-file links still render through the file link slot', () => {
   assert.match(render('Open [notes.md](src/notes.md).'),
     /<a data-file-link="chat" href="file:src\/notes\.md">notes\.md<\/a>/);
   assert.doesNotMatch(render('Open [notes.md](src/notes.md).', {sessionId: undefined}), /<a\b/);
+});
+
+test('an idle extension notice restores the latest summary when enabled and the agent fallback when disabled', () => {
+  const role = 'review-notice';
+  extensionRegistry.register({id: role, manifest: 1, title: 'Review', version: '1', trust: 'bundled', enabledByDefault: false,
+    entry: {runtime: 'native', main: role}, permissions: [], contributes: {notices: [{role, label: 'Review'}]}}, []);
+  extensionRegistry.registerNoticeLabel(role, role, text => 'Review: ' + text);
+  const message = {id: 'last', role, text: 'One comment'};
+  const latest = isLatestNotice([message], 0);
+  const row = <SlotContext value={{...slots, ExtensionSlot: () => null}}>
+    <MessageContent {...message} sessionId="idle" autoExpandPreview={latest} />
+  </SlotContext>;
+  const preview = <SlotContext value={slots}>
+    <MessageContent {...message} autoExpandPreview={latest} fallback="plain preview" />
+  </SlotContext>;
+  const disabled = renderToStaticMarkup(row);
+  assert.match(disabled, /One comment/);
+  assert.doesNotMatch(disabled, /data-notice|aria-expanded/);
+  const activity = {kind: 'tool', status: 'done', durationMs: null, label: 'Activity'} as const;
+  const inactive = renderToStaticMarkup(<SlotContext value={slots}>
+    <MessageContent {...message} activity={activity} autoExpandPreview={latest} />
+  </SlotContext>);
+  assert.match(inactive, /aria-expanded="false"/);
+  assert.equal(renderToStaticMarkup(preview), 'plain preview');
+  try {
+    extensionRegistry.setEnabled(role, true);
+    for (const element of [row, preview]) {
+      const html = renderToStaticMarkup(element);
+      assert.match(html, /Review: One comment/);
+      assert.match(html, /aria-expanded="true"/);
+    }
+    const history = renderToStaticMarkup(<SlotContext value={slots}><MessageContent {...message} /></SlotContext>);
+    assert.match(history, /aria-expanded="false"/);
+  } finally {
+    extensionRegistry.setEnabled(role, false);
+  }
+  assert.equal(renderToStaticMarkup(row), disabled);
+  assert.equal(renderToStaticMarkup(preview), 'plain preview');
 });

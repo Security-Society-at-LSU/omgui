@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 import type {ComposerGlowSettings} from '../shared/api';
-import {publishGlowSettings, useGlowSettings} from './composerGlowSettings';
+import {publishComposerSettings, useBusyMessageMode, useGlowSettings} from './composerGlowSettings';
 
 test('custom glow color changes and motion overrides reach the composer independently', () => {
   const glow: ComposerGlowSettings = {enabled: true, working: true, waiting: true, voice: true,
@@ -11,11 +11,16 @@ test('custom glow color changes and motion overrides reach the composer independ
     const settings = useGlowSettings();
     return settings?.reduceMotion ? 'still' : settings?.glow.colors[2];
   }
-  publishGlowSettings(glow, null);
+  publishComposerSettings(glow, null, 'queue');
   assert.equal(renderToStaticMarkup(<Preview />), '#ff0000');
   const updated: ComposerGlowSettings = {...glow, colors: ['#ffffff', '#ffff00', '#00ff00']};
-  publishGlowSettings(updated, null);
+  publishComposerSettings(updated, null, 'queue');
   assert.equal(renderToStaticMarkup(<Preview />), '#00ff00');
-  publishGlowSettings(updated, true);
+  publishComposerSettings(updated, true, 'queue');
+  assert.equal(renderToStaticMarkup(<Preview />), 'still');
+  function BusyMode() { return useBusyMessageMode(); }
+  assert.equal(renderToStaticMarkup(<BusyMode />), 'queue');
+  publishComposerSettings(updated, true, 'steer');
+  assert.equal(renderToStaticMarkup(<BusyMode />), 'steer');
   assert.equal(renderToStaticMarkup(<Preview />), 'still');
 });

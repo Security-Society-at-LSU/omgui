@@ -3,4 +3,4 @@ export {
 } from './PreferencesPanel';
 export {providePreferences} from './slots';
 export {stepChatTextSize} from './PreferencesPanel';
-export {useGlowSettings} from './composerGlowSettings';
+export {useGlowSettings, useBusyMessageMode} from './composerGlowSettings';

@@ -267,10 +267,6 @@ export interface TranscriptRead {
 
 type Messages = Transcript['messages'];
 
-export function noticeLabel(role: string, text: string) {
-  return role === 'irc' ? 'IRC message' : extensionRegistry.notice(role)?.(text);
-}
-
 function isActivity({role}: Messages[number]) {
   return role === 'tool' || role === 'reasoning';
 }
@@ -283,7 +279,7 @@ export function activityPageStart(messages: Messages, first: number) {
 }
 
 export function isNotice(role: string) {
-  return role === 'irc' || extensionRegistry.notice(role) !== undefined;
+  return role === 'irc' || extensionRegistry.hasNotice(role);
 }
 
 export function isLatestNotice(messages: Messages, index: number) {

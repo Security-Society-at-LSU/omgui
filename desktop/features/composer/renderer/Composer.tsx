@@ -1,13 +1,13 @@
 import type {ComposerProps} from './api';
 import {useSlots} from './slots';
-import {memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
+import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
 import {Button, ChatComposer, HStack, Icon, Text, VStack, VisuallyHidden, useMediaQuery} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import {FolderIcon} from 'lucide-react';
 import {InputIcon} from '../../../ui/InputIcons';
-import {BusyMessageModeContext, useComposer, useComposerStatus} from './composerContext';
+import {useComposer, useComposerStatus} from './composerContext';
 import {AttachFiles} from './AttachImages';
 import {
   commandSuggestions, completionInsertion, draftModelCommand, draftModelCommands, draftModelSelection,
@@ -72,7 +72,7 @@ const SessionTodos = memo(function SessionTodos({todos}: {todos: Transcript['tod
 });
 
 export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRate, signal, editor, rotateWords}: ComposerProps) {
-  const {MobileChanges, SessionControls} = useSlots();
+  const {MobileChanges, SessionControls, useBusyMessageMode} = useSlots();
   const options = useComposer();
   const {id, project, harness, updateDraft, newSession, operations} = options;
   const {drafts} = operations;
@@ -265,7 +265,7 @@ export function Composer({read, shown, voice, voiceTrigger, voiceLabel, outputRa
   const images = useMemo(() => activeImages(draft), [draft]);
   const attachedFiles = draft.files;
 
-  const mode = useContext(BusyMessageModeContext);
+  const mode = useBusyMessageMode();
   const alternate = mode === 'queue' ? 'steer' : 'queue';
   const touchEditor = useMediaQuery('(pointer: coarse)') && options.mobile;
   const busyHelp = `${touchEditor ? 'Tap' : 'Enter to'} ${mode}; Ctrl+Enter to ${alternate}. Steer adds to this turn when supported; Queue sends after it ends.`;

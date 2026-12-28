@@ -6,6 +6,7 @@ import {createSlots, type SharedSlots} from '../../../ui/slots';
 import type {GlowPort} from '../../preferences/renderer/api';
 
 export interface ComposerSlots extends GlowPort, Pick<SharedSlots, 'MessageContent'> {
+  useBusyMessageMode(): import('../../preferences/shared/api').BusySendMode;
   ChatImage: ComponentType<ChatImageProps>;
   MobileChanges: ComponentType<{session: string; project: string; branch?: string}>;
   SessionControls: ComponentType<SessionControlsProps>;

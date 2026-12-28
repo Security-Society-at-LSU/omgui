@@ -163,11 +163,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
   </>;
 }
 
-export function jamRenderers(sessionId: string | null) {
-  return {jam: () => <JamPanel sessionId={sessionId} />};
-}
-
-function JamPanel({sessionId}: {sessionId: string | null}) {
+export function JamPanel({sessionId}: {sessionId: string | null}) {
   const [page, setPage] = useState('board');
   return <VStack as="section" className="jam-workspace" aria-label="Jam" gap={0}>
     {sessionId ? <SessionJam key={sessionId} sessionId={sessionId} page={page} setPage={setPage} />

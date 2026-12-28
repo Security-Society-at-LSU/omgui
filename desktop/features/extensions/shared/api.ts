@@ -122,6 +122,7 @@ export class ExtensionRegistry {
     if (!notice || notice.owner !== owner) throw new Error('Undeclared notice: ' + role);
     notice.label = label;
   }
+  hasNotice(role: string) { return this.notices.has(role); }
   notice(role: string) {
     const notice = this.notices.get(role);
     return notice && this.enabled.has(notice.owner) ? notice.label : undefined;
