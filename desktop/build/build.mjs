@@ -1,4 +1,4 @@
-import {copyFile, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, rm, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 
@@ -16,20 +16,12 @@ const resizeObserver = {
   name: 'astryx-document-resize-observers',
   setup(build) {
     let matched = false;
-    let patched = false;
     build.onLoad({filter: /[\\/]@astryxdesign[\\/]core[\\/]dist[\\/]utils[\\/]sharedResizeObserver\.js$/}, () => {
       matched = true;
       return {contents: "export * from './ui/sharedResizeObserver.ts';", resolveDir: common.absWorkingDir};
     });
-    build.onLoad({filter: /[\\/]@astryxdesign[\\/]core[\\/]dist[\\/]Layer[\\/]useLayer\.js$/}, async ({path}) => {
-      const [before, after, ...rest] = (await readFile(path, 'utf8')).split('new ResizeObserver(');
-      if (after === undefined || rest.length) throw new Error('Astryx useLayer.js no longer creates one ResizeObserver; review this override');
-      patched = true;
-      return {contents: `import {documentResizeObserver} from '../utils/sharedResizeObserver.js';\n${before}documentResizeObserver(${after}`};
-    });
     build.onEnd(() => {
       if (!matched) throw new Error('Astryx sharedResizeObserver.js was not found in the renderer bundle');
-      if (!patched) throw new Error('Astryx useLayer.js was not found in the renderer bundle');
     });
   },
 };

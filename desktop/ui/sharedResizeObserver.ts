@@ -59,26 +59,6 @@ export function observeResizeAfterLayout(element: Element, onResize: (entry: Res
   };
 }
 
-export function documentResizeObserver(callback: () => void) {
-  const stops: (() => void)[] = [];
-  let delivered = false;
-  function deliver() {
-    if (delivered) return;
-    delivered = true;
-    queueMicrotask(() => { delivered = false; });
-    callback();
-  }
-  return {
-    observe(element: Element) {
-      const stop = observeResizeAfterLayout(element, deliver);
-      if (stop) stops.push(stop);
-    },
-    disconnect() {
-      for (const stop of stops.splice(0)) stop();
-    },
-  };
-}
-
 export function splitFirstResizeDelivery(onFirst: () => void, onLater: () => void) {
   let phase: 'waiting' | 'first' | 'later' = 'waiting';
   return () => {

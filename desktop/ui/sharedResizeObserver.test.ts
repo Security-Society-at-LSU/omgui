@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {reducedMotion} from './motion';
 import {appendMount} from './resizeOwners';
-import {documentResizeObserver, isResizeObserved, observeResize, observeResizeAfterLayout, splitFirstResizeDelivery, unobserveResize} from './sharedResizeObserver';
+import {isResizeObserved, observeResize, observeResizeAfterLayout, splitFirstResizeDelivery, unobserveResize} from './sharedResizeObserver';
 
 test('explicit motion settings override the system preference in either direction', () => {
   const reduce = () => ({matches: true});
@@ -59,30 +59,6 @@ test('resize delivery follows a tile across documents and disconnects each idle 
   assert.ok(!popup.observers[0].disconnected);
   duplicate();
   assert.ok(!isResizeObserved(mount));
-  assert.ok(popup.observers[0].disconnected);
-});
-
-test('a layer observer responds once per batch and follows its tile to another document', async () => {
-  const main = createDocument();
-  const popup = createDocument();
-  const layer = main.element();
-  const slot = popup.element();
-  let calls = 0;
-  const observer = documentResizeObserver(() => { calls++; });
-  observer.observe(layer);
-  const anchor = main.element();
-  observer.observe(anchor);
-  main.observers[0].deliver();
-  assert.equal(calls, 1);
-  await Promise.resolve();
-  slot.append = element => Object.assign(element, {ownerDocument: slot.ownerDocument});
-  appendMount(slot, layer);
-  appendMount(slot, anchor);
-  main.observers[0].deliver();
-  assert.equal(calls, 1);
-  popup.observers[0].deliver();
-  assert.equal(calls, 2);
-  observer.disconnect();
   assert.ok(popup.observers[0].disconnected);
 });
 
