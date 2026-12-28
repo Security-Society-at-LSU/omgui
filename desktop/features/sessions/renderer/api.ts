@@ -6,6 +6,11 @@ export type HistoryState =
   | { status: 'ready'; rows: SessionRow[] }
   | { status: 'error'; detail: string; rows?: SessionRow[] };
 
+export interface SessionListing {
+  readonly historyRows: SessionRow[];
+  readonly listed: ReadonlyMap<string, SessionRow>;
+}
+
 export interface SessionSections extends Omit<SessionGroups, 'projects' | 'activity'> {
   projects: {project: string; rows: SessionRow[]; active: boolean; open: boolean; activity?: 'Running' | 'Done'}[];
 }

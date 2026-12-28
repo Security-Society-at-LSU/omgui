@@ -20,44 +20,27 @@ export interface SessionTreeNode {
   children: SessionTreeNode[];
   open: boolean | undefined;
   counts: DelegatedCounts;
-  childUrgency: SessionUrgency | undefined;
+  urgency: SessionUrgency | undefined;
   isOrphan: boolean;
   isPinned: boolean;
 }
 
-interface DelegatedIndex {
-  parentOf: Map<string, string>;
-  childrenByParent: Map<string, SessionRow[]>;
-  countsByParent: Map<string, DelegatedCounts>;
-  urgencyByParent: Map<string, SessionUrgency | undefined>;
+interface DelegatedBranch {
+  children: SessionRow[];
+  counts?: DelegatedCounts;
 }
 
 const emptyCounts: DelegatedCounts = {total: 0, waiting: 0, working: 0, done: 0};
-
-const urgencyRank: Record<SessionUrgency, number> = {
-  Done: 1,
-  Running: 2,
-  'Needs you': 3,
-};
 
 export function compareDelegatedChildren(a: SessionRow, b: SessionRow): number {
   return (a.created ?? a.updated) - (b.created ?? b.updated) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-export function rowUrgency(row: SessionRow): SessionUrgency | undefined {
-  if (row.waiting) return 'Needs you';
-  if (row.working) return 'Running';
-  if (row.done) return 'Done';
+export function rowUrgency(row: SessionRow, hidden?: DelegatedCounts): SessionUrgency | undefined {
+  if (row.waiting || hidden?.waiting) return 'Needs you';
+  if (row.working || hidden?.working) return 'Running';
+  if (row.done || hidden?.done) return 'Done';
   return undefined;
-}
-
-export function mostUrgent(
-  a: SessionUrgency | undefined,
-  b: SessionUrgency | undefined,
-): SessionUrgency | undefined {
-  if (!a) return b;
-  if (!b) return a;
-  return urgencyRank[b] > urgencyRank[a] ? b : a;
 }
 
 export function formatDelegatedSummary(counts: DelegatedCounts): string {
@@ -84,82 +67,71 @@ export function isDelegatedExpanded(
   return persisted.get(parentId) ?? defaultDelegatedExpanded(counts);
 }
 
-function hasAcyclicParent(
-  row: SessionRow,
-  byId: ReadonlyMap<string, SessionRow>,
-): boolean {
-  if (!row.delegated || !row.parent) return false;
-  const parent = byId.get(row.parent);
-  if (!parent || parent.project !== row.project || parent.node !== row.node) return false;
-  const visited = new Set([row.id]);
-  let cursor: string | null | undefined = row.parent;
-  while (cursor) {
-    if (visited.has(cursor)) return false;
-    visited.add(cursor);
-    const current = byId.get(cursor);
-    if (!current) return true;
-    if (!current.delegated || !current.parent) return true;
-    cursor = current.parent;
+export function indexDelegatedSessions(allRows: readonly SessionRow[], byId: ReadonlyMap<string, SessionRow>) {
+  const unresolved = new Map<string, string | null>();
+  for (const row of byId.values()) {
+    const parent = row.delegated && row.parent;
+    if (parent) unresolved.set(row.id, parent);
   }
-  return true;
-}
-
-export function indexDelegatedSessions(
-  allRows: readonly SessionRow[],
-  pins: ReadonlySet<string> | null,
-): DelegatedIndex {
-  const byId = new Map<string, SessionRow>();
-  for (const row of allRows) byId.set(row.id, row);
+  const path: string[] = [];
+  for (let id of unresolved.keys()) {
+    let parent = unresolved.get(id);
+    while (parent) {
+      path.push(id);
+      unresolved.set(id, null);
+      id = parent;
+      parent = unresolved.get(id);
+    }
+    if (parent === undefined) {
+      for (const ancestor of path) unresolved.delete(ancestor);
+    }
+    path.length = 0;
+  }
 
   const parentOf = new Map<string, string>();
-  const childrenByParent = new Map<string, SessionRow[]>();
+  const branches = new Map<string, DelegatedBranch>();
   for (const row of allRows) {
-    if (!hasAcyclicParent(row, byId)) continue;
-    const parent = row.parent!;
-    if (!pins?.has(row.id)) parentOf.set(row.id, parent);
-    let list = childrenByParent.get(parent);
-    if (!list) childrenByParent.set(parent, list = []);
-    list.push(row);
+    const parentId = row.delegated && row.parent;
+    if (!parentId || unresolved.has(parentId)) continue;
+    const parent = byId.get(parentId);
+    if (!parent || parent.project !== row.project || parent.node !== row.node) continue;
+    if (byId.size !== allRows.length && byId.get(row.id) !== row) {
+      let cursor: SessionRow | undefined = parent;
+      while (cursor && cursor.id !== row.id) {
+        cursor = cursor.delegated && cursor.parent ? byId.get(cursor.parent) : undefined;
+      }
+      if (cursor) continue;
+    }
+    parentOf.set(row.id, parentId);
+    let branch = branches.get(parentId);
+    if (!branch) branches.set(parentId, branch = {children: []});
+    branch.children.push(row);
   }
 
-  for (const list of childrenByParent.values()) list.sort(compareDelegatedChildren);
-
-  const countsByParent = new Map<string, DelegatedCounts>();
-  const urgencyByParent = new Map<string, SessionUrgency | undefined>();
-
-  function summarize(parentId: string): [DelegatedCounts, SessionUrgency | undefined] {
-    const cached = countsByParent.get(parentId);
-    if (cached) return [cached, urgencyByParent.get(parentId)];
-    const direct = childrenByParent.get(parentId);
-    if (!direct?.length) {
-      countsByParent.set(parentId, emptyCounts);
-      urgencyByParent.set(parentId, undefined);
-      return [emptyCounts, undefined];
-    }
-    const counts: DelegatedCounts = {total: 0, waiting: 0, working: 0, done: 0};
-    let urgency: SessionUrgency | undefined;
-    for (const child of direct) {
-      const [subCounts, subUrgency] = summarize(child.id);
+  function summarize(branch: DelegatedBranch) {
+    if (branch.counts) return;
+    branch.children.sort(compareDelegatedChildren);
+    const counts = {...emptyCounts};
+    for (const child of branch.children) {
+      const sub = branches.get(child.id);
+      if (sub) summarize(sub);
+      const subCounts = sub?.counts ?? emptyCounts;
       counts.total += 1 + subCounts.total;
       const status = rowUrgency(child) ?? (child.completed ? 'Done' : undefined);
       counts.waiting += Number(status === 'Needs you') + subCounts.waiting;
       counts.working += Number(status === 'Running') + subCounts.working;
       counts.done += Number(status === 'Done') + subCounts.done;
-      urgency = mostUrgent(urgency, mostUrgent(status, subUrgency));
     }
-    countsByParent.set(parentId, counts);
-    urgencyByParent.set(parentId, urgency);
-    return [counts, urgency];
+    branch.counts = counts;
   }
 
-  for (const parentId of childrenByParent.keys()) summarize(parentId);
-
-  return {parentOf, childrenByParent, countsByParent, urgencyByParent};
+  for (const branch of branches.values()) summarize(branch);
+  return {parentOf, branches};
 }
 
 export function sidebarSections(
   sections: SessionSections,
-  index: DelegatedIndex | undefined,
+  index: ReturnType<typeof indexDelegatedSessions> | undefined,
   pins: ReadonlySet<string> | null,
   {showDelegated, showProjects, searching, expanded}: {
     showDelegated: boolean; showProjects: boolean; searching: boolean; expanded?: ReadonlyMap<string, boolean>;
@@ -176,10 +148,10 @@ export function sidebarSections(
   function buildNode(row: SessionRow, depth: number): SessionTreeNode {
     order.push(row.id);
     const isPinned = pins?.has(row.id) === true;
-    const direct = matched && showDelegated ? index?.childrenByParent.get(row.id) : undefined;
+    const branch = index?.branches.get(row.id);
+    const direct = matched && showDelegated ? branch?.children : undefined;
     const children = direct?.filter(child => matched?.has(child.id) && !pins?.has(child.id)) ?? [];
-    const summaries = expanded !== undefined || !showDelegated ? index : undefined;
-    const counts = summaries?.countsByParent.get(row.id) ?? emptyCounts;
+    const counts = (expanded !== undefined || !showDelegated ? branch?.counts : undefined) ?? emptyCounts;
     const open = children.length && expanded ? isDelegatedExpanded(row.id, counts, expanded, searching) : undefined;
     return {
       row,
@@ -188,7 +160,7 @@ export function sidebarSections(
       open,
       children: open ? children.map(child => buildNode(child, depth + 1)) : [],
       counts,
-      childUrgency: summaries?.urgencyByParent.get(row.id),
+      urgency: rowUrgency(row, open ? undefined : counts),
       isOrphan: depth === 0 && row.delegated === true && !isPinned,
       isPinned,
     };
@@ -197,7 +169,7 @@ export function sidebarSections(
   function roots(rows: SessionRow[]) {
     const nodes: SessionTreeNode[] = [];
     for (const row of rows) {
-      const parent = matched && index?.parentOf.get(row.id);
+      const parent = matched && !pins?.has(row.id) ? index?.parentOf.get(row.id) : undefined;
       if (parent === undefined || !matched?.has(parent)) nodes.push(buildNode(row, 0));
     }
     return nodes;

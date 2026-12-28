@@ -392,3 +392,60 @@ test('a coalesced invalidation confirms removal once even during sustained chang
   assert.deepEqual(removed, [3]);
   catalog.cancel();
 });
+
+test('history snapshots retain their own listing across refresh, selection, project changes and removals', async () => {
+  const listed = {...row, project: 'Garden'};
+  const draft = {...row, id: 'created', delegated: true};
+  let response: SessionRow[] | undefined = [listed];
+  const catalog = createSessionCatalog(async () => {
+    if (!response) throw new Error('offline');
+    return response;
+  });
+  const initial = catalog.getSnapshot();
+  catalog.setCreated(draft);
+  assert.equal(catalog.getSnapshot().listed, initial.listed);
+  await catalog.refresh();
+  const first = catalog.getSnapshot();
+  assert.equal(initial.listed.size, 0);
+  assert.equal(first.listed.get(row.id), listed);
+  assert.equal(first.listed.has(draft.id), false);
+  assert.equal(catalog.getRow(draft.id), draft);
+  assert.deepEqual(first.rows, [draft, listed]);
+  catalog.selectSession(row.id);
+  assert.equal(catalog.getSnapshot().listed, first.listed);
+  response = [{...listed}];
+  await catalog.refresh();
+  assert.equal(catalog.getSnapshot().listed, first.listed);
+  response = undefined;
+  await catalog.refresh({background: true});
+  assert.equal(catalog.getSnapshot().history.status, 'error');
+  assert.equal(catalog.getSnapshot().listed, first.listed);
+  catalog.projectChanged('Garden', 'Park');
+  const renamed = catalog.getSnapshot();
+  assert.notEqual(renamed.listed, first.listed);
+  assert.equal(renamed.listed.get(row.id)?.project, 'Park');
+  assert.equal(first.listed.get(row.id)?.project, 'Garden');
+  catalog.remove(row.id);
+  assert.equal(catalog.getSnapshot().listed.size, 0);
+  assert.equal(renamed.listed.get(row.id), renamed.historyRows[0]);
+  const savedDraft = {...draft, title: 'Saved'};
+  response = [savedDraft];
+  await catalog.refresh();
+  assert.equal(catalog.getSnapshot().listed.get(draft.id), savedDraft);
+  assert.equal(catalog.getRow(draft.id), savedDraft);
+  assert.equal(first.listed.has(draft.id), false);
+});
+
+test('the history listing preserves original order and uses the final row for duplicate IDs', async () => {
+  const duplicate = {...row, title: 'Last', delegated: true};
+  const catalog = createSessionCatalog(async () => [row, duplicate]);
+  await catalog.refresh();
+  const first = catalog.getSnapshot();
+  assert.deepEqual(first.historyRows, [row, duplicate]);
+  assert.equal(first.listed.size, 1);
+  assert.equal(first.listed.get(row.id), duplicate);
+  assert.equal(catalog.getRow(row.id), duplicate);
+  catalog.remove(row.id);
+  assert.equal(catalog.getSnapshot().listed.size, 0);
+  assert.equal(first.listed.get(row.id), duplicate);
+});

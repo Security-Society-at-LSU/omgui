@@ -335,7 +335,7 @@ function WorkspaceContent() {
   const [{catalog, transcripts, operations, sessionChanges, connect}] = useState(() => createWorkspaceSessions(focusEditor));
   useEffect(connect, [connect]);
   const {selection, navigation, claimDraft, selectSession, setCreated, invalidate: invalidateHistory} = catalog;
-  const {history, historyRows, rows, hasDelegated, active, selectedId, newProject} =
+  const {history, historyRows, listed, rows, hasDelegated, active, selectedId, newProject} =
     useSyncExternalStore(catalog.subscribe, catalog.getSnapshot);
   const id = selectedId ?? null;
   const {drafts, send, invalidate, control} = operations;
@@ -726,7 +726,8 @@ function WorkspaceContent() {
   const historyProps = {history, hasDelegated, showDelegated, onShowDelegated: setShowDelegated, pins, onSessionChanged: sessionChanged};
   const projectProps = {projectPins, onPinProject: pinProject, onProjectChanged: projectChanged};
   const sidebarProps = {
-    ...historyProps, ...projectProps, sections, search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
+    ...historyProps, ...projectProps, historyRows, listed, sections,
+    search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
     selection: id, newSessionIcon, searchFocusRequest, pinError, onRetryPins: loadPins,
     projectListError: projectListError !== undefined, onRetryProjects: loadProjects, onPin: pinSession, onNewInProject: newInProject,
     onMoveSession: useCallback(async (session: string, project: string | null) => {

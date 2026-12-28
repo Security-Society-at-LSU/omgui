@@ -10,15 +10,13 @@ import {
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
-import {type SessionHistoryProps, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
+import {type SessionHistoryProps, type SessionListing, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
 import {MobileHost} from './MobileNav';
 import {
   MAX_DELEGATED_DEPTH,
   formatDelegatedSummary,
   indexDelegatedSessions,
   loadDelegatedExpanded,
-  mostUrgent,
-  rowUrgency,
   saveDelegatedExpanded,
   sidebarSections,
   type SessionTreeNode,
@@ -29,7 +27,7 @@ import type {UsageSelection} from '../../usage/renderer/api';
 import {formatShortcut, KEYMAP} from '../../../ui/keymap';
 import {CircleCheck, FolderIcon, NotebookPen, Pencil, Pin, PlusIcon, Settings2, SlidersHorizontal} from 'lucide-react';
 
-interface SidebarProps extends SessionHistoryProps {
+interface SidebarProps extends SessionHistoryProps, SessionListing {
   host?: HTMLElement;
   sections: SessionSections;
   instance?: string;
@@ -171,11 +169,9 @@ function SidebarRow({
   );
 }
 
-const emptyRows: readonly SessionRow[] = [];
-
 const SessionEntry = memo(function SessionEntry({
   row, active, pinned, onSelect, onPin, onAction, observe, mobile, startDrag,
-  showDelegatedCaption, summaryCaption, childUrgency,
+  showDelegatedCaption, summaryCaption, urgency,
 }: {
   startDrag: (row: SessionRow, event: PointerEvent<HTMLElement>) => void;
   row: SessionRow;
@@ -188,13 +184,11 @@ const SessionEntry = memo(function SessionEntry({
   mobile: boolean;
   showDelegatedCaption: boolean;
   summaryCaption?: string;
-  childUrgency?: SessionUrgency;
+  urgency?: SessionUrgency;
 }) {
   const title = sessionTitle(row);
   const project = pinned ? row.project?.trim() : null;
   const label = project ? `${title} (${project})` : title;
-  const selfUrgency = rowUrgency(row);
-  const urgency = childUrgency ? mostUrgent(selfUrgency, childUrgency) : selfUrgency;
   const status = urgency ?? (pinned ? 'Pinned' : undefined);
   return (
     <SidebarRow label={label} kind="Session" status={status} active={active} observe={observe}
@@ -296,7 +290,7 @@ function SessionDragPill({drag, onTarget, onCancel}: {
 
 export const Sidebar = memo(function Sidebar({
   host, history, sections, orders, instance, search, searching, onSearch, onSetProjectExpanded,
-  hasDelegated, showDelegated, onShowDelegated,
+  historyRows, listed, hasDelegated, showDelegated, onShowDelegated,
   pins, pinError, onPin, onRetryPins, projectPins, onPinProject, projectListError, onRetryProjects,
   onNewProject, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
   selection, newSessionIcon, onSelect, onRetry, onOpenPage: openPage, onClose, searchFocusRequest, mobile,
@@ -316,8 +310,8 @@ export const Sidebar = memo(function Sidebar({
   const [target, setTarget] = useState<string | null>();
   const [moveError, setMoveError] = useState<string>();
   const desktop = hostClient().host === 'desktop';
-  const allRows = history.status === 'loading' ? emptyRows : (history.rows ?? emptyRows);
-  const delegatedIndex = useMemo(() => hasDelegated ? indexDelegatedSessions(allRows, pins) : undefined, [hasDelegated, allRows, pins]);
+  const delegatedIndex = useMemo(() => hasDelegated ? indexDelegatedSessions(historyRows, listed) : undefined,
+    [hasDelegated, historyRows, listed]);
   const {pinned, projects, recent, order} = useMemo(() => sidebarSections(sections, delegatedIndex, pins, {
     showDelegated, showProjects, searching, expanded: mobile ? undefined : delegatedExpanded,
   }), [sections, delegatedIndex, pins, showDelegated, showProjects, searching, mobile, delegatedExpanded]);
@@ -405,13 +399,13 @@ export const Sidebar = memo(function Sidebar({
   }
 
   function sessionTreeNode(node: SessionTreeNode): ReactNode {
-    const {row, depth, children, counts, childUrgency, isOrphan, isPinned, open} = node;
+    const {row, depth, children, counts, urgency, isOrphan, isPinned, open} = node;
     const summary = counts.total > 0 ? formatDelegatedSummary(counts) : undefined;
     const entry = <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
       onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile}
       showDelegatedCaption={row.delegated === true && (isOrphan || isPinned)}
       summaryCaption={open === undefined ? summary : undefined}
-      childUrgency={open ? undefined : childUrgency} />;
+      urgency={urgency} />;
     if (open === undefined) return entry;
     return (
       <VStack key={row.id} gap={0.5} className="delegated-group">
