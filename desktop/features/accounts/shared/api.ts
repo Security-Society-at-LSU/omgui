@@ -18,26 +18,11 @@ type AccountAuth =
   | {kind: 'unavailable'; reason: string};
 
 export type NativeAccountLoginState = Decoded<typeof loginFields>;
-type AccountLoginPhase = NativeAccountLoginState['phase'];
 export type AccountLoginPrompt = Decoded<typeof promptFields>;
 export type AccountCredential = Decoded<typeof credentialFields>;
 
-export interface AccountSignOutResult {
-  remainingSource: string | null;
-}
-
-export interface AccountLoginState {
-  sessionId: string;
-  seq: number;
-  phase: AccountLoginPhase;
-  displayUrl: string | null;
-  hasCopyUrl: boolean;
-  instructions: string | null;
-  progress: string | null;
-  prompt: AccountLoginPrompt | null;
-  account: string | null;
-  error: string | null;
-}
+export type AccountSignOutResult = ReturnType<typeof parseAccountSignOutResult>;
+export type AccountLoginState = ReturnType<typeof toRendererState>;
 
 export type AccountsApi = ApiFor<typeof accountsRequests>;
 
@@ -136,6 +121,27 @@ export const credentialFields = {
   detail: textField,
   active: flag,
 };
+
+export function parseAccountSignOutResult(json: string) {
+  const label = 'account sign-out result';
+  const result = plainRecord(JSON.parse(json), label);
+  return {remainingSource: stringOrNull(result.remainingSource, label)};
+}
+
+export function toRendererState(nativeState: NativeAccountLoginState, openErrorNote: string | null) {
+  return {
+    sessionId: nativeState.sessionId,
+    seq: nativeState.seq,
+    phase: nativeState.phase,
+    displayUrl: nativeState.url,
+    hasCopyUrl: nativeState.copyUrl !== null,
+    instructions: nativeState.instructions,
+    progress: nativeState.progress ?? openErrorNote,
+    prompt: nativeState.prompt,
+    account: nativeState.account,
+    error: nativeState.error,
+  };
+}
 
 export const ACCOUNTS_MAX_WAIT_MS = 30_000;
 

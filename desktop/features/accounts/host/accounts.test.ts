@@ -88,6 +88,10 @@ test('auto-opens login URL once via shell.openExternal, hides copyUrl from rende
   const state = await invoke(win1, accountsRequests.accountsLogin.channel, {harness: 'omp', provider: 'anthropic'}) as AccountLoginState;
   assert.equal(state.displayUrl, 'https://auth.example/authorize');
   assert.equal(state.hasCopyUrl, true);
+  assert.deepEqual(state, {
+    sessionId, seq: 2, phase: 'browser', displayUrl: 'https://auth.example/authorize', hasCopyUrl: true,
+    instructions: null, progress: null, prompt: null, account: null, error: null,
+  });
   assert.ok(!JSON.stringify(state).includes('launch-secret'));
   assert.deepEqual(opened, ['https://auth.example/authorize']);
 

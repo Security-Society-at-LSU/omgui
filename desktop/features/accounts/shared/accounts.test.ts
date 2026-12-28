@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseAccountCredentials, parseAccountProviders, parseAccountSignOutResult, parseNativeLoginState} from './accounts';
-import {ACCOUNTS_MAX_WAIT_MS, accountsRequests, isSafeHttpUrl} from './api';
+import {parseAccountCredentials, parseAccountProviders, parseNativeLoginState} from './accounts';
+import {
+  ACCOUNTS_MAX_WAIT_MS, accountsRequests, isSafeHttpUrl, parseAccountSignOutResult, type AccountSignOutResult,
+} from './api';
 
 const sessionId = '0123456789abcdef0123456789abcdef';
 const ticket = 'fedcba9876543210fedcba9876543210';
@@ -111,5 +113,13 @@ test('native sign-in projection keeps secrets out of prompts and rejects malform
     {url: 42}, {copyUrl: {}}, {urlSeq: -1}, {phase: 'other'}, {autoOpen: 'yes'}, {prompt: {message: 'Code'}},
   ]) {
     assert.throws(() => parseNativeLoginState(JSON.stringify({...state, ...change})), TypeError);
+  }
+});
+
+test('sign-out exposes only the remaining account source', () => {
+  const result: AccountSignOutResult = {remainingSource: 'keychain'};
+  assert.deepEqual(parseAccountSignOutResult(JSON.stringify({...result, ticket, secret: 'private'})), result);
+  for (const invalid of [null, {}, {remainingSource: false}]) {
+    assert.throws(() => parseAccountSignOutResult(JSON.stringify(invalid)), /Invalid account sign-out result/);
   }
 });

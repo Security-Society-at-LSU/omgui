@@ -50,27 +50,9 @@ export interface UserTileInput {
   sessionRead: boolean;
 }
 
-export interface UserTileDef extends UserTileInput {
-  manifest: ExtensionManifest;
-  extension?: ExtensionState;
-  outdated: boolean;
-  multiple: boolean;
-  granted: boolean;
-  revision: string;
-}
-
-export interface UnavailableUserTile {
-  id: string;
-  title: string;
-  scriptPath: string;
-}
-
-export interface UserTileCatalog {
-  revision: string;
-  definitions: UserTileDef[];
-  unavailable: UnavailableUserTile[];
-  notices: string[];
-}
+export type UserTileDef = ReturnType<typeof parseUserTileDefinition> & {extension?: ExtensionState};
+export type UnavailableUserTile = ReturnType<typeof parseUnavailableUserTile>;
+export type UserTileCatalog = ReturnType<typeof parseUserTiles>;
 
 export interface TileNode {
   type: string;
@@ -205,13 +187,13 @@ function checkInstance(instance: unknown, revision: unknown): [string, string] {
   return [instance, revision];
 }
 
-function parseUserTileDefinition(value: unknown): UserTileDef {
+function parseUserTileDefinition(value: unknown) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('Invalid native user tile definition');
   }
   const definition = value as Record<string, unknown>;
   const { multiple, granted, revision, outdated } = definition;
-  const manifest = definition.manifest as UserTileDef['manifest'];
+  const manifest = definition.manifest as ExtensionManifest;
   const tiles = manifest?.contributes?.tiles;
   if (manifest?.manifest !== 1 || !/^[a-z][a-z0-9-]{1,31}$/.test(manifest.id) ||
       !['local', 'imported'].includes(manifest.trust) || manifest.entry?.runtime !== 'js' ||
@@ -225,7 +207,7 @@ function parseUserTileDefinition(value: unknown): UserTileDef {
   return { ...parseUserTileInput(definition), manifest, outdated, multiple, granted, revision };
 }
 
-function parseUnavailableUserTile(value: unknown): UnavailableUserTile {
+function parseUnavailableUserTile(value: unknown) {
   const invalid = 'Invalid unavailable user tile';
   if (!hasExactKeys(value, ['id', 'title', 'scriptPath'])) throw new TypeError(invalid);
   const {id, title, scriptPath} = value;
@@ -236,7 +218,7 @@ function parseUnavailableUserTile(value: unknown): UnavailableUserTile {
   return {id: parseUserTileId(id), title: parseUserTileTitle(title), scriptPath};
 }
 
-export function parseUserTiles(json: string): UserTileCatalog {
+export function parseUserTiles(json: string) {
   const invalid = () => new TypeError('Invalid native user tile catalog');
   if (json.length > MAX_USER_TILE_DEFINITIONS * (MAX_USER_TILE_DEFINITION_JSON + 6_200)) throw invalid();
   const catalog: unknown = JSON.parse(json);
@@ -245,8 +227,13 @@ export function parseUserTiles(json: string): UserTileCatalog {
   if (!isCatalogRevision(revision) || !Array.isArray(definitions) || !Array.isArray(unavailable) ||
       definitions.length + unavailable.length > MAX_USER_TILE_DEFINITIONS ||
       !Array.isArray(notices) || notices.length > MAX_USER_TILE_DEFINITIONS ||
-      !notices.every(notice => typeof notice === 'string' && fitsUtf8(notice, 1_024))) throw invalid();
-  return {revision, definitions: definitions.map(parseUserTileDefinition), unavailable: unavailable.map(parseUnavailableUserTile), notices};
+      !notices.every((notice): notice is string => typeof notice === 'string' && fitsUtf8(notice, 1_024))) throw invalid();
+  return {
+    revision,
+    definitions: definitions.map<UserTileDef>(parseUserTileDefinition),
+    unavailable: unavailable.map(parseUnavailableUserTile),
+    notices,
+  };
 }
 
 export function parseUserTileReview(json: string): UserTileDef {

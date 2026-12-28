@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseRemoteShellOverview, parseRemoteShellRead, REMOTE_SHELL_KEYS} from './remoteShell';
-import {parseHostName, parseNativeId} from './api';
+import {REMOTE_SHELL_KEYS} from './remoteShell';
+import {parseHostName, parseNativeId, parseRemoteShellOverview, parseRemoteShellRead, type RemoteShellState} from './api';
 
 const overview = {
   hosts: ['build-box', 'relay.example'],
@@ -53,4 +53,18 @@ test('native ids are positive decimal numbers and keys are control bytes', () =>
   for (const bad of ['0', '01', '-1', ''] ) assert.throws(() => parseNativeId(bad), /Invalid remote shell id/, bad);
   assert.equal(REMOTE_SHELL_KEYS.interrupt, '\x03');
   assert.equal(REMOTE_SHELL_KEYS.eof, '\x04');
+});
+
+test('overview and read accept the same shell states and normalize missing messages', () => {
+  const states: RemoteShellState[] = ['connecting', 'running', 'exited', 'failed'];
+  for (const state of states) {
+    const shell = {id: '1', host: 'relay.example', state};
+    const read = {state, output: '', cursor: 0, truncated: false};
+    const parsed = parseRemoteShellOverview(JSON.stringify({...overview, shells: [{...shell, private: true}]}));
+    assert.deepEqual(parsed.shells, [{...shell, message: null}]);
+    assert.deepEqual(parseRemoteShellRead(JSON.stringify({...read, private: true})), {...read, message: null});
+  }
+  assert.throws(() => parseRemoteShellRead(JSON.stringify({
+    state: 'paused', message: false, output: '', cursor: 0, truncated: false,
+  })), /Invalid remote shell state/);
 });

@@ -1,3 +1,4 @@
+import {isRecord, nullableString} from '../../../app/shared/validation';
 import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 export const updateProductNames = {
@@ -31,15 +32,7 @@ export interface UpdateProduct {
   error: string | null;
 }
 
-export interface UpdatesOverview {
-  products: UpdateProduct[];
-  previousAppVersion: string | null;
-  restoredAppVersion: string | null;
-  channel: UpdateChannel;
-  checkIntervalSecs: number;
-  githubRequestsLeft: number | null;
-  warnings: string[];
-}
+export type UpdatesOverview = ReturnType<typeof parseUpdatesOverview>;
 
 export type UpdatesApi = ApiFor<typeof updatesRequests>;
 
@@ -47,8 +40,47 @@ export function isManagedUpdateProduct(value: unknown): value is ManagedUpdatePr
   return value === 'app' || value === 'omp' || value === 'claude' || value === 'codex' || value === 'agy';
 }
 
-export function isUpdateChannel(value: unknown): value is UpdateChannel {
+function isUpdateChannel(value: unknown): value is UpdateChannel {
   return value === 'stable' || value === 'nightly';
+}
+
+function textList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+function natural(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function gateReport(value: unknown): value is UpdateGateReport | null {
+  return value === null || (isRecord(value) && typeof value.from === 'string' && typeof value.to === 'string' &&
+    Array.isArray(value.checks) && value.checks.every(check => isRecord(check) && typeof check.label === 'string' &&
+      (check.verdict === 'pass' || check.verdict === 'harmful' || check.verdict === 'unrun') && textList(check.details)));
+}
+function product(value: unknown): value is UpdateProduct {
+  return isRecord(value) && typeof value.id === 'string' && Object.hasOwn(updateProductNames, value.id) &&
+    typeof value.label === 'string' && typeof value.source === 'string' && typeof value.installed === 'string' &&
+    typeof value.changelog === 'string' && nullableString(value.current) && nullableString(value.offered) &&
+    nullableString(value.newest) && nullableString(value.held) && nullableString(value.blocked) && nullableString(value.error) &&
+    (value.lastCheckUnix === null || natural(value.lastCheckUnix)) && textList(value.staged) && gateReport(value.gateReport) &&
+    (value.action === null || (value.blocked === null && isManagedUpdateProduct(value.id) && typeof value.offered === 'string' &&
+      (value.action === 'download' || value.action === 'install')));
+}
+export function parseUpdatesOverview(json: string) {
+  const value: unknown = JSON.parse(json);
+  if (!isRecord(value) || !Array.isArray(value.products) || !value.products.every(product) ||
+      !nullableString(value.previousAppVersion) || !nullableString(value.restoredAppVersion) ||
+      !isUpdateChannel(value.channel) || !natural(value.checkIntervalSecs) || value.checkIntervalSecs < 1 ||
+      (value.githubRequestsLeft !== null && !natural(value.githubRequestsLeft)) || !textList(value.warnings)) {
+    throw new TypeError('Invalid native update overview');
+  }
+  return {
+    products: value.products,
+    previousAppVersion: value.previousAppVersion,
+    restoredAppVersion: value.restoredAppVersion,
+    channel: value.channel,
+    checkIntervalSecs: value.checkIntervalSecs,
+    githubRequestsLeft: value.githubRequestsLeft,
+    warnings: value.warnings,
+  };
 }
 
 function parseVersion(version: unknown): string {

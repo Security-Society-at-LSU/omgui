@@ -1,5 +1,5 @@
-import {parseRemoteShellOverview, parseRemoteShellRead, REMOTE_SHELL_KEYS} from '../shared/remoteShell';
-import {parseNativeId, remoteShellRequests as requests} from '../shared/api';
+import {REMOTE_SHELL_KEYS} from '../shared/remoteShell';
+import {parseNativeId, parseRemoteShellOverview, parseRemoteShellRead, remoteShellRequests as requests} from '../shared/api';
 import type {ClientHandle, DesktopHandle} from '../../../app/host/api';
 
 export interface RemoteShellNative {

@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {parseSessionUsage, USAGE_REFRESH_MS} from '../shared/usage';
-import {usageRequests, type UsageMode, type UsageReport} from '../shared/api';
+import {USAGE_REFRESH_MS} from '../shared/usage';
+import {parseSessionUsage, usageRequests, type UsageMode, type UsageReport} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface UsageNative {

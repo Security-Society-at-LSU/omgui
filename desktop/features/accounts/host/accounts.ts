@@ -1,9 +1,9 @@
 import type {BrowserWindow} from 'electron';
 import {
   accountsRequests, isSafeHttpUrl, type AccountLoginState, type AccountProviderKey,
-  type NativeAccountLoginState,
+  type NativeAccountLoginState, parseAccountSignOutResult, toRendererState,
 } from '../shared/api';
-import {parseAccountCredentials, parseAccountProviders, parseAccountSignOutResult, parseNativeLoginState} from '../shared/accounts';
+import {parseAccountCredentials, parseAccountProviders, parseNativeLoginState} from '../shared/accounts';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface AccountsNative {
@@ -38,21 +38,6 @@ interface HostTicket {
 
 function isTerminal(phase: AccountLoginState['phase']): boolean {
   return phase === 'succeeded' || phase === 'failed' || phase === 'cancelled';
-}
-
-function toRendererState(nativeState: NativeAccountLoginState, openErrorNote: string | null): AccountLoginState {
-  return {
-    sessionId: nativeState.sessionId,
-    seq: nativeState.seq,
-    phase: nativeState.phase,
-    displayUrl: nativeState.url,
-    hasCopyUrl: nativeState.copyUrl !== null,
-    instructions: nativeState.instructions,
-    progress: nativeState.progress ?? openErrorNote,
-    prompt: nativeState.prompt,
-    account: nativeState.account,
-    error: nativeState.error,
-  };
 }
 
 export function registerAccounts(
