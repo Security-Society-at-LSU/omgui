@@ -383,8 +383,8 @@ function SandboxSettingsForm({snapshot, controls}: {
   </ToolForm>;
 }
 
-function BuiltinSection({groups, query, detached, ...controls}: ToolControls & {
-  groups: ToolsSnapshot['groups']; query: string; detached: boolean;
+function BuiltinSection({groups, query, children, ...controls}: ToolControls & {
+  groups: ToolsSnapshot['groups']; query: string; children: ReactNode;
 }) {
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const shown = shownGroups(groups, query);
@@ -396,7 +396,7 @@ function BuiltinSection({groups, query, detached, ...controls}: ToolControls & {
       {group.note && <Note>{group.note}</Note>}
       {!closed[group.key] && <ToolRows tools={group.tools} {...controls} />}
     </Card>)}
-    <SandboxPanel detached={detached} />
+    {children}
   </CardGrid>;
 }
 
@@ -1030,7 +1030,13 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   </>;
 }
 
-export function ToolsPanel({detached = false, pluginsRequest, embedded = false, harness: active = null, harnesses}: ToolsPanelProps) {
+export function ToolsPanel(props: ToolsPanelProps) {
+  return <ToolsContent {...props}><SandboxPanel detached={props.detached} /></ToolsContent>;
+}
+
+function ToolsContent({
+  detached = false, pluginsRequest, embedded = false, harness: active = null, harnesses, children,
+}: ToolsPanelProps & {children: ReactNode}) {
   const [project, setProject] = useState('');
   const [override, setOverride] = useState('');
   const choices = harnesses ?? [];
@@ -1105,7 +1111,7 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
     <Alert>{snapshot.error}</Alert>
     <Alert>{error}</Alert>
     {hostPrompts}
-    {section === 'builtin' && <BuiltinSection {...controls} groups={value.groups} query={query} detached={detached} />}
+    {section === 'builtin' && <BuiltinSection {...controls} groups={value.groups} query={query}>{children}</BuiltinSection>}
     {section === 'servers' && <ServersSection {...controls} servers={value.servers} serversError={value.serversError} project={project} query={query} />}
     {section === 'plugins' && <PluginsSection key={project} project={project} query={query} />}
     {section === 'hosts' && <HostsSection hosts={value.hosts} query={query} busy={busy} />}

@@ -117,17 +117,3 @@ export function parseAnsiOutput(text: string): AnsiOutput {
   append(start, text.length);
   return {text: plain, spans};
 }
-
-export function ansiRuns(value: string) {
-  const {text, spans} = parseAnsiOutput(value);
-  if (!spans) return text;
-  const runs: {text: string; fg?: string; bg?: string}[] = [];
-  let start = 0;
-  for (const span of spans) {
-    if (span.start > start) runs.push({text: text.slice(start, span.start)});
-    runs.push({text: text.slice(span.start, span.end), fg: span.fg, bg: span.bg});
-    start = span.end;
-  }
-  if (start < text.length) runs.push({text: text.slice(start)});
-  return runs;
-}
