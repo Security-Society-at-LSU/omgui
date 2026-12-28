@@ -24,12 +24,6 @@ struct InstalledRegistry<T> {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Inventory {
-    installed: Listing,
-    available: Listing,
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct Listing {
     pub rows: Vec<Plugin>,
     pub notices: Vec<String>,
@@ -267,6 +261,8 @@ pub struct Outcome {
     pub reload: Option<String>,
 }
 
+type CatalogReader<'a> = dyn FnMut(&mut Listing, &Path, &str, Option<&Path>) + 'a;
+
 impl Listing {
     fn metadata<T: serde::de::DeserializeOwned>(&mut self, path: &Path, label: impl std::fmt::Display) -> Option<T> {
         read_json(path).unwrap_or_else(|err| {
@@ -278,19 +274,15 @@ impl Listing {
     fn noticed(message: String) -> Self {
         Self { rows: Vec::new(), notices: vec![message] }
     }
-}
 
-impl Inventory {
-    fn from_installed(installed: Listing) -> Self {
-        let mut available = Listing::default();
-        if !installed.notices.is_empty() {
-            available.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
+    fn with_catalog(mut self, available: bool, read: impl FnOnce(&mut Listing, &mut CatalogReader<'_>)) -> Self {
+        if !available && self.rows.is_empty() { return self; }
+        let mut catalog = Listing::default();
+        if available && !self.notices.is_empty() {
+            catalog.notices.push("Install state is incomplete; catalog results may include installed plugins.".into());
         }
-        Self { installed, available }
-    }
-
-    fn unavailable(message: String) -> Self {
-        Self { installed: Listing::noticed(message.clone()), available: Listing::noticed(message) }
+        read(&mut catalog, &mut catalog_reader(&mut self.rows, available));
+        if available { catalog } else { self }
     }
 }
 
@@ -327,7 +319,7 @@ fn resolve_local(root: Option<&Path>, source: &Path) -> Option<PathBuf> {
 }
 
 pub async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Listing {
-    let read: fn(&Path, &Path) -> Inventory = match id {
+    let read: fn(&Path, &Path, bool) -> Listing = match id {
         "opencode" if available => return Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
         "opencode" => return opencode::installed(program, cwd).await,
         actions::agy::ID if available => return Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
@@ -339,12 +331,9 @@ pub async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) ->
     };
     let Some(home) = omgui_exec::paths::home() else { return Listing::noticed("Cannot locate the harness home directory.".into()) };
     let cwd = cwd.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let inventory = read(&home, &cwd);
-        if available { inventory.available } else { inventory.installed }
-    })
-    .await
-    .unwrap_or_else(|err| Listing::noticed(err.to_string()))
+    tokio::task::spawn_blocking(move || read(&home, &cwd, available))
+        .await
+        .unwrap_or_else(|err| Listing::noticed(err.to_string()))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::error::Result<Option<T>> {
@@ -366,7 +355,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::err
     serde_json::from_slice(&bytes).map(Some).context(path.display())
 }
 
-fn catalog_reader(installed: &mut [Plugin]) -> impl FnMut(&mut Listing, &Path, &str, Option<&Path>) {
+fn catalog_reader(installed: &mut [Plugin], available: bool) -> impl FnMut(&mut Listing, &Path, &str, Option<&Path>) {
     let mut catalogs = HashMap::<String, HashMap<String, Vec<&mut Plugin>>>::new();
     let mut seen = HashSet::new();
     for row in installed {
@@ -377,19 +366,23 @@ fn catalog_reader(installed: &mut [Plugin]) -> impl FnMut(&mut Listing, &Path, &
     }
     move |out, path, catalog_name, root| {
         use serde_json::Value;
+        let mut scopes = catalogs.get_mut(catalog_name);
+        if !available && scopes.is_none() { return; }
         let manifest = match read_json::<Value>(path) {
             Ok(Some(manifest)) => manifest,
             Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
             Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
         };
         let Some(entries) = manifest["plugins"].as_array() else { return };
-        let mut scopes = catalogs.get_mut(catalog_name);
         let mut invalid = 0;
         for entry in entries {
             let Some(name) = field(entry, "name").filter(|_| entry["version"].is_null() || entry["version"].is_string()) else {
                 invalid += 1;
                 continue;
             };
+            let installed_rows = scopes.as_mut().and_then(|scope| scope.get_mut(name));
+            let is_available = installed_rows.is_none();
+            if is_available != available { continue; }
             let source = entry.get("source").and_then(parse_source);
             let local = match &source {
                 Some(Source::Path(path)) => resolve_local(root, path),
@@ -402,7 +395,7 @@ fn catalog_reader(installed: &mut [Plugin]) -> impl FnMut(&mut Listing, &Path, &
                 if row.category.is_none() { row.category = string(entry, "category"); }
                 if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
             };
-            if let Some(rows) = scopes.as_mut().and_then(|scope| scope.get_mut(name)) {
+            if let Some(rows) = installed_rows {
                 for row in rows {
                     enrich(row);
                     if row.source.is_none() { row.source.clone_from(&source); }
