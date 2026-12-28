@@ -8,6 +8,9 @@ const detached = {url: 'about:blank', allowsResource: (type: string) => ['styles
 const dir = resolve('dist/renderer');
 const entry = pathToFileURL(resolve(dir, 'index.html')).href;
 const asset = (name: string) => new URL(name, entry).href;
+const css = asset('assets/app.css');
+const font = asset('assets/font.woff2');
+const image = asset('assets/icon.png');
 
 const allow = (
   url: string,
@@ -56,9 +59,6 @@ test('worker requests have access only to the bundled worker entries, never othe
 });
 
 test('unclassified contents are denied all renderer and frame requests', () => {
-  const css = asset('assets/app.css');
-  const font = asset('assets/font.woff2');
-  const image = asset('assets/icon.png');
   for (const type of ['stylesheet', 'font', 'image', 'script', 'xhr', 'other', 'media', 'object', 'webSocket'] as const) {
     assert.ok(!allow(css, type, undefined, 9), type);
     assert.ok(!allow(css, type, undefined, undefined), type);
@@ -67,44 +67,35 @@ test('unclassified contents are denied all renderer and frame requests', () => {
   assert.ok(allow(entry, 'mainFrame', undefined, undefined));
   assert.ok(!allow(asset('index.html?view=history'), 'mainFrame', undefined, undefined));
   assert.ok(!allow('about:blank', 'mainFrame', undefined, 9));
-  assert.ok(!allow(css, 'stylesheet', undefined, undefined));
   assert.ok(!allow(font, 'font', undefined, undefined));
   assert.ok(!allow(image, 'image', undefined, undefined));
 });
 
+function assertBundledAssets(role: 'main' | 'detached', id: number) {
+  assert.ok(allow(css, 'stylesheet', role, id));
+  assert.ok(allow(font, 'font', role, id));
+  assert.ok(allow(image, 'image', role, id));
+  assert.ok(allow('data:image/png;base64,AAAA', 'image', role, id));
+  assert.ok(allow('data:font/woff2;base64,AAAA', 'font', role, id));
+  assert.ok(!allow('data:text/css,body{}', 'stylesheet', role, id));
+  assert.ok(!allow(asset('../main.cjs'), 'image', role, id));
+}
+
 test('main contents allow approved renderer assets but deny navigation and unexpected resource types', () => {
-  const css = asset('assets/app.css');
-  const font = asset('assets/font.woff2');
-  const image = asset('assets/icon.png');
   assert.ok(allow(entry, 'mainFrame', 'main', 1));
   assert.ok(!allow(asset('index.html?view=history'), 'mainFrame', 'main', 1));
   assert.ok(!allow(asset('index.html'), 'mainFrame', 'detached', 2));
   assert.ok(!allow('about:blank', 'mainFrame', 'main', 1));
-  assert.ok(allow(css, 'stylesheet', 'main', 1));
-  assert.ok(allow(font, 'font', 'main', 1));
-  assert.ok(allow(image, 'image', 'main', 1));
-  assert.ok(allow('data:image/png;base64,AAAA', 'image', 'main', 1));
-  assert.ok(allow('data:font/woff2;base64,AAAA', 'font', 'main', 1));
-  assert.ok(!allow('data:text/css,body{}', 'stylesheet', 'main', 1));
-  assert.ok(!allow(asset('../main.cjs'), 'image', 'main', 1));
+  assertBundledAssets('main', 1);
   for (const type of ['subFrame', 'xhr', 'webSocket', 'object', 'ping'] as const) {
     assert.ok(!allow(css, type, 'main', 1), type);
   }
 });
 
 test('detached contents allow only about:blank frames and approved styles, fonts and images', () => {
-  const css = asset('assets/app.css');
-  const font = asset('assets/font.woff2');
-  const image = asset('assets/icon.png');
   assert.ok(allow('about:blank', 'mainFrame', 'detached', 2));
   assert.ok(!allow(`${entry}#fragment`, 'mainFrame', 'detached', 2));
-  assert.ok(allow(css, 'stylesheet', 'detached', 2));
-  assert.ok(allow(font, 'font', 'detached', 2));
-  assert.ok(allow(image, 'image', 'detached', 2));
-  assert.ok(allow('data:image/png;base64,AAAA', 'image', 'detached', 2));
-  assert.ok(allow('data:font/woff2;base64,AAAA', 'font', 'detached', 2));
-  assert.ok(!allow('data:text/css,body{}', 'stylesheet', 'detached', 2));
-  assert.ok(!allow(asset('../main.cjs'), 'image', 'detached', 2));
+  assertBundledAssets('detached', 2);
   assert.ok(!allow(asset('../main.cjs'), 'stylesheet', 'detached', 2));
   for (const type of ['script', 'subFrame', 'xhr', 'other', 'webSocket', 'media', 'object', 'ping'] as const) {
     assert.ok(!allow(css, type, 'detached', 2), type);

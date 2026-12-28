@@ -14,31 +14,46 @@ import {
   verifyWindowsVersionInfo,
 } from './windows-version.mjs';
 
+const nightly = '0.1.1-nightly.49065387588';
+
 test('parseNumericVersion extracts 16-bit components for stable and nightly versions', () => {
   assert.deepEqual(parseNumericVersion('0.1.0'), {major: 0, minor: 1, patch: 0, build: 0});
-  assert.deepEqual(parseNumericVersion('0.1.1-nightly.49065387588'), {major: 0, minor: 1, patch: 1, build: 0});
+  assert.deepEqual(parseNumericVersion(nightly), {major: 0, minor: 1, patch: 1, build: 0});
   assert.deepEqual(parseNumericVersion('12.34.56+meta.1'), {major: 12, minor: 34, patch: 56, build: 0});
 });
 
 test('parseNumericVersion rejects invalid or out-of-range versions', () => {
   assert.throws(() => parseNumericVersion(''), /non-empty string/);
   assert.throws(() => parseNumericVersion('1.2'), /Invalid semantic version/);
-  assert.throws(() => parseNumericVersion('65536.0.0'), /16-bit range/);
-  assert.throws(() => parseNumericVersion('0.65536.0'), /16-bit range/);
-  assert.throws(() => parseNumericVersion('0.0.65536'), /16-bit range/);
+  for (const version of ['65536.0.0', '0.65536.0', '0.0.65536']) {
+    assert.throws(() => parseNumericVersion(version), /16-bit range/, version);
+  }
 });
 
-test('readPackagedManifest validates productName, version, and RELEASE_VERSION', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'omgui-manifest-'));
+function withVersionDirectory(label, run) {
+  const dir = mkdtempSync(join(tmpdir(), label));
   try {
-    const manifestPath = join(dir, 'package.json');
-    writeFileSync(
-      manifestPath,
-      JSON.stringify({name: 'omgui', productName: PRODUCT_NAME, version: '0.1.1-nightly.49065387588'}),
-    );
+    run(dir);
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+function writeManifest(dir) {
+  const manifestPath = join(dir, 'package.json');
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({name: 'omgui', productName: PRODUCT_NAME, version: nightly}),
+  );
+  return manifestPath;
+}
+
+test('readPackagedManifest validates productName, version, and RELEASE_VERSION', () => {
+  withVersionDirectory('omgui-manifest-', dir => {
+    const manifestPath = writeManifest(dir);
     assert.deepEqual(
-      readPackagedManifest(manifestPath, '0.1.1-nightly.49065387588'),
-      {productName: PRODUCT_NAME, version: '0.1.1-nightly.49065387588'},
+      readPackagedManifest(manifestPath, nightly),
+      {productName: PRODUCT_NAME, version: nightly},
     );
     assert.throws(() => readPackagedManifest(manifestPath, '0.1.0'), /does not match release/);
     writeFileSync(
@@ -46,22 +61,15 @@ test('readPackagedManifest validates productName, version, and RELEASE_VERSION',
       JSON.stringify({name: 'omgui', productName: 'Electron', version: '0.1.0'}),
     );
     assert.throws(() => readPackagedManifest(manifestPath, ''), /does not match Oh My GUI/);
-  } finally {
-    rmSync(dir, {recursive: true, force: true});
-  }
+  });
 });
 
 test('resolveTargetMetadata uses manifest or explicit version and fails closed', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'omgui-target-'));
-  try {
-    const manifestPath = join(dir, 'package.json');
-    writeFileSync(
-      manifestPath,
-      JSON.stringify({name: 'omgui', productName: PRODUCT_NAME, version: '0.1.1-nightly.49065387588'}),
-    );
+  withVersionDirectory('omgui-target-', dir => {
+    const manifestPath = writeManifest(dir);
     assert.deepEqual(
       resolveTargetMetadata({manifest: manifestPath, releaseVersion: ''}),
-      {productName: PRODUCT_NAME, version: '0.1.1-nightly.49065387588'},
+      {productName: PRODUCT_NAME, version: nightly},
     );
     assert.throws(
       () => resolveTargetMetadata({manifest: manifestPath, version: '0.1.0', releaseVersion: ''}),
@@ -76,21 +84,23 @@ test('resolveTargetMetadata uses manifest or explicit version and fails closed',
       /does not match release/,
     );
     assert.throws(() => resolveTargetMetadata({releaseVersion: ''}), /Either --manifest or --version is required/);
-  } finally {
-    rmSync(dir, {recursive: true, force: true});
-  }
+  });
 });
 
-test('assertWindowsVersionInfo validates ProductName, full ProductVersion, and numeric product version', () => {
-  const version = '0.1.1-nightly.49065387588';
-  const valid = {
+function productFields(version, build) {
+  return {
     ProductName: PRODUCT_NAME,
     ProductVersion: version,
     ProductMajorPart: 0,
     ProductMinorPart: 1,
-    ProductBuildPart: 1,
+    ProductBuildPart: build,
     ProductPrivatePart: 0,
   };
+}
+
+test('assertWindowsVersionInfo validates ProductName, full ProductVersion, and numeric product version', () => {
+  const version = nightly;
+  const valid = productFields(version, 1);
   assertWindowsVersionInfo(valid, {version});
   assert.throws(() => assertWindowsVersionInfo({...valid, ProductName: 'Electron'}, {version}), /ProductName mismatch/);
   assert.throws(() => assertWindowsVersionInfo({...valid, ProductVersion: '0.1.1.0'}, {version}), /ProductVersion mismatch/);
@@ -99,14 +109,7 @@ test('assertWindowsVersionInfo validates ProductName, full ProductVersion, and n
 
 test('verifyWindowsVersionInfo delegates to the supplied version reader', () => {
   const version = '0.1.0';
-  const expected = {
-    ProductName: PRODUCT_NAME,
-    ProductVersion: version,
-    ProductMajorPart: 0,
-    ProductMinorPart: 1,
-    ProductBuildPart: 0,
-    ProductPrivatePart: 0,
-  };
+  const expected = productFields(version, 0);
   const actual = verifyWindowsVersionInfo('C:\\missing\\omgui.exe', {version, read: () => expected});
   assert.deepEqual(actual, expected);
 });
@@ -124,23 +127,17 @@ function readAllFileVersionFields(exePath) {
 }
 
 if (process.platform === 'win32') test('setWindowsVersionInfo updates ProductName and ProductVersion while preserving file identity fields', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'omgui-pe-'));
-  try {
+  withVersionDirectory('omgui-pe-', dir => {
     const exePath = join(dir, 'omgui.exe');
-    const version = '0.1.1-nightly.49065387588';
+    const version = nightly;
     copyFileSync(process.execPath, exePath);
     const before = readAllFileVersionFields(exePath);
     setWindowsVersionInfo(exePath, {version});
     const info = verifyWindowsVersionInfo(exePath, {version});
     const after = readAllFileVersionFields(exePath);
-    assert.equal(info.ProductName, PRODUCT_NAME);
-    assert.equal(info.ProductVersion, version);
-    assert.equal(info.ProductMajorPart, 0);
-    assert.equal(info.ProductMinorPart, 1);
-    assert.equal(info.ProductBuildPart, 1);
-    assert.equal(info.ProductPrivatePart, 0);
+    for (const [field, expected] of Object.entries(productFields(version, 1))) {
+      assert.equal(info[field], expected, field);
+    }
     assert.deepEqual(after, before);
-  } finally {
-    rmSync(dir, {recursive: true, force: true});
-  }
+  });
 });

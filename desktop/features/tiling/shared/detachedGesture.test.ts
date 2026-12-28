@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import {allowsDetachedGesture, isDetachedGestureAction} from '../../../app/composition/detachedGestures';
 import {createDetachedGestureGrants, DETACHED_GESTURE_MS} from './detachedGesture';
 
-function clock() {
+function gestureFixture() {
   let at = 1_000;
   return {
-    now: () => at,
+    grants: createDetachedGestureGrants(allowsDetachedGesture, () => at),
     advance(ms: number) {
       at += ms;
     },
@@ -14,8 +14,7 @@ function clock() {
 }
 
 test('a detached tile gesture needs native input and only authorizes that tile action once', () => {
-  const time = clock();
-  const grants = createDetachedGestureGrants(allowsDetachedGesture, time.now);
+  const {grants} = gestureFixture();
   grants.register(7, 'surfaces');
 
   assert.equal(grants.authorize(7, 'surfacesOpenFile'), false, 'no native input yet');
@@ -29,17 +28,16 @@ test('a detached tile gesture needs native input and only authorizes that tile a
 });
 
 test('detached tile gestures expire quickly and are discarded on blur or close', () => {
-  const time = clock();
-  const grants = createDetachedGestureGrants(allowsDetachedGesture, time.now);
+  const {grants, advance} = gestureFixture();
   grants.register(1, 'peers');
   grants.register(2, 'profiles');
 
   grants.nativeInput(1);
-  time.advance(DETACHED_GESTURE_MS);
+  advance(DETACHED_GESTURE_MS);
   assert.equal(grants.authorize(1, 'peersCopyKey'), false, 'expired');
 
   grants.nativeInput(2);
-  time.advance(DETACHED_GESTURE_MS - 1);
+  advance(DETACHED_GESTURE_MS - 1);
   assert.equal(grants.authorize(2, 'profilesExport'), true);
 
   grants.nativeInput(1);
@@ -53,8 +51,7 @@ test('detached tile gestures expire quickly and are discarded on blur or close',
 });
 
 test('native input in one popup cannot authorize another popup', () => {
-  const time = clock();
-  const grants = createDetachedGestureGrants(allowsDetachedGesture, time.now);
+  const {grants} = gestureFixture();
   grants.register(1, 'surfaces');
   grants.register(2, 'peers');
 
@@ -64,41 +61,28 @@ test('native input in one popup cannot authorize another popup', () => {
 });
 
 test('each detached tile owns only its narrowed gesture actions', () => {
-  assert.equal(allowsDetachedGesture('tools', 'toolsSaveLimits'), true);
-  assert.equal(allowsDetachedGesture('sandbox', 'toolsPluginRun'), false);
-  assert.equal(allowsDetachedGesture('sandbox', 'sandboxSave'), true);
-  assert.equal(allowsDetachedGesture('sandbox', 'sandboxRunApply'), true);
-  assert.equal(allowsDetachedGesture('tools', 'sandboxRunApply'), true);
-  assert.equal(allowsDetachedGesture('surfaces', 'sandboxRunApply'), false);
-  assert.equal(allowsDetachedGesture('terminal', 'toolsAddServer'), false);
-  assert.equal(allowsDetachedGesture('surfaces', 'surfacesOpenLink'), true);
-  assert.equal(allowsDetachedGesture('surfaces', 'surfacesFrame'), false);
-  assert.equal(allowsDetachedGesture('surfaces', 'surfacesOpenSessionFile'), true);
-  assert.equal(allowsDetachedGesture('chat', 'surfacesOpenSessionFile'), true);
-  for (const action of ['surfacesOpenUrl', 'surfacesOpenFile', 'surfacesOpenAvailable', 'surfacesConnect', 'surfacesClose', 'surfacesPreview']) {
-    assert.equal(allowsDetachedGesture('chat', action), false, action);
+  const remote = ['remoteShellOpen', 'remoteShellSubmit', 'remoteShellKey', 'remoteShellAnswerHostKey'];
+  const rust = ['processManagerRustTrust', 'processManagerRustRevoke'];
+  for (const [tile, allowed, denied] of [
+    ['tools', ['toolsSaveLimits', 'sandboxRunApply'], []],
+    ['sandbox', ['sandboxSave', 'sandboxRunApply'], ['toolsPluginRun']],
+    ['surfaces', ['surfacesOpenLink', 'surfacesOpenSessionFile'], ['sandboxRunApply', 'surfacesFrame']],
+    ['chat', ['surfacesOpenSessionFile'], [
+      'surfacesOpenUrl', 'surfacesOpenFile', 'surfacesOpenAvailable', 'surfacesConnect', 'surfacesClose', 'surfacesPreview',
+      ...rust,
+    ]],
+    ['terminal', remote, [
+      'toolsAddServer', 'surfacesOpenSessionFile', 'terminalStart', 'terminalSubmit', 'peersCopyKey', 'surfacesOpenFile',
+    ]],
+    ['screen.peers', [], ['peersRenewGrant']],
+    ['peers', ['peersRenewGrant', 'peersAnswerRemoteDecision'], ['remoteShellOpen']],
+    ['remote-shell', [], [...remote, 'peersCopyKey']],
+    ['process-manager', rust, ['processManagerConfirmStop']],
+    ['profiles', ['profilesDelete'], ['profilesSwitch']],
+  ] as const) {
+    for (const action of allowed) assert.equal(allowsDetachedGesture(tile, action), true, tile + ' allows ' + action);
+    for (const action of denied) assert.equal(allowsDetachedGesture(tile, action), false, tile + ' denies ' + action);
   }
-  assert.equal(allowsDetachedGesture('terminal', 'surfacesOpenSessionFile'), false);
-  assert.equal(allowsDetachedGesture('screen.peers', 'peersRenewGrant'), false);
-  assert.equal(allowsDetachedGesture('peers', 'peersRenewGrant'), true);
-  assert.equal(allowsDetachedGesture('peers', 'peersAnswerRemoteDecision'), true);
-  assert.equal(allowsDetachedGesture('peers', 'remoteShellOpen'), false);
-  for (const action of ['remoteShellOpen', 'remoteShellSubmit', 'remoteShellKey', 'remoteShellAnswerHostKey']) {
-    assert.equal(allowsDetachedGesture('terminal', action), true);
-    assert.equal(allowsDetachedGesture('remote-shell', action), false);
-  }
-  for (const action of ['terminalStart', 'terminalSubmit', 'peersCopyKey']) {
-    assert.equal(allowsDetachedGesture('terminal', action), false);
-  }
-  assert.equal(allowsDetachedGesture('remote-shell', 'peersCopyKey'), false);
-  for (const action of ['processManagerRustTrust', 'processManagerRustRevoke']) {
-    assert.equal(allowsDetachedGesture('process-manager', action), true);
-    assert.equal(allowsDetachedGesture('chat', action), false);
-  }
-  assert.equal(allowsDetachedGesture('process-manager', 'processManagerConfirmStop'), false);
-  assert.equal(allowsDetachedGesture('profiles', 'profilesDelete'), true);
-  assert.equal(allowsDetachedGesture('profiles', 'profilesSwitch'), false);
-  assert.equal(allowsDetachedGesture('terminal', 'surfacesOpenFile'), false);
   for (const action of ['terminalStart', 'deleteSession', 'authorizeTileWindow', 'surfacesFrame', 'profilesCreate']) {
     assert.equal(isDetachedGestureAction(action), false);
   }
@@ -110,13 +94,13 @@ test('tiles that show profile buttons may borrow a gesture only to prepare a run
     assert.equal(allowsDetachedGesture(tile, 'profilesRunButtonShell'), false, tile);
     assert.equal(allowsDetachedGesture(tile, 'profilesFinishButton'), false, tile);
   }
-  assert.equal(allowsDetachedGesture('composer', 'profilesPrepareButton'), false);
-  assert.equal(allowsDetachedGesture('buttons', 'profilesPrepareButton'), false);
-  assert.equal(allowsDetachedGesture('terminal', 'profilesPrepareButton'), false);
+  for (const tile of ['composer', 'buttons', 'terminal']) {
+    assert.equal(allowsDetachedGesture(tile, 'profilesPrepareButton'), false, tile);
+  }
 });
 
 test('a numbered tile borrows only its own kind’s gestures after native input', () => {
-  const grants = createDetachedGestureGrants(allowsDetachedGesture, clock().now);
+  const {grants} = gestureFixture();
   grants.register(7, 'surfaces#2');
   grants.register(8, 'surfaces#02');
   grants.nativeInput(7);
