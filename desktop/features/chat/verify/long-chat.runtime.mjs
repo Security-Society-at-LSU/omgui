@@ -2,7 +2,7 @@ import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {clickButton, expectPage, press, ready, selectSession, type, typeMessage, wheel} from '../../../../tooling/driver/ui.mjs';
-import {assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
+import {verifyJournal} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {orchard, station} from '../../../../tooling/driver/fixtures/codex.mjs';
 import {longChatTurn, orchardHistory} from '../../../../tooling/driver/fixtures/chat.mjs';
 
@@ -16,11 +16,8 @@ export async function seedOrchard({native, data, orchardId, expectReply}) {
   }
 }
 
-export async function verify({fixture, journal, open, root}) {
-  await fixture();
-  await journal(25_000);
-  await open();
-  await assertStopped(root);
+export async function verify(context) {
+  await verifyJournal(context, 25_000);
 }
 
 function atBottom({transcript}) {

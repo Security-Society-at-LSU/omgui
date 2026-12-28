@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {catalog, model} from '../../../../tooling/driver/fixtures/omp.mjs';
+import {expectPage, press, ready, typeMessage} from '../../../../tooling/driver/ui.mjs';
 
 const commandPrompt = 'Check the orchard irrigation lines';
 const filePrompt = 'Write the orchard checklist and add a pressure check';
@@ -141,8 +143,18 @@ function trackMidLineReveals(streams) {
   observer.observe(document.body, {subtree: true, childList: true, characterData: true});
 }
 
-export async function exerciseLiveTools(window, mode, {expectPage, typeMessage, press}) {
-  const contents = window.webContents;
+export function before({nativeTheme}) {
+  nativeTheme.themeSource = process.argv.includes('--dark') ? 'dark' : 'light';
+}
+
+export async function verify({fixture, open}) {
+  await fixture('omp', new URL(import.meta.url));
+  await open();
+}
+
+export async function exerciseLiveTools({window, root, electron: {dialog}}, mode) {
+  dialog.showOpenDialog = async () => ({canceled: false, filePaths: [join(root, 'orchard')]});
+  const contents = await ready(window);
   await expectPage(contents, 'the available omp harness', ({harness, ready}) => ready(harness) && /omp/i.test(harness.innerText));
   const scheme = process.argv.includes('--dark') ? 'dark' : 'light';
   await expectPage(contents, `the ${scheme} workspace theme`, (_, expected) => document.documentElement.dataset.theme === expected, scheme);

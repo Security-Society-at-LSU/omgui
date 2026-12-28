@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {activityTurn, orchard, station} from '../../../../tooling/driver/fixtures/codex.mjs';
-import {assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
+import {verifyJournal} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {click, clickButton, expectPage, press, ready, selectSession, type, typeMessage} from '../../../../tooling/driver/ui.mjs';
 
 let pending;
@@ -16,11 +16,8 @@ export function before({ipcMain}) {
   };
 }
 
-export async function verify({root, fixture, journal, open}) {
-  await fixture();
-  await journal();
-  await open();
-  const frames = await assertStopped(root);
+export async function verify(context) {
+  const frames = await verifyJournal(context);
   const prompts = frames.filter(frame => frame.method === 'turn/start').map(frame => frame.params.input[0].text);
   assert.deepEqual(prompts, [activityTurn.prompt, station.prompt], 'Each Enter should submit exactly once');
 }
