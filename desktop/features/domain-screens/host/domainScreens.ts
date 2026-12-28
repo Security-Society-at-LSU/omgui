@@ -1,6 +1,6 @@
-import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
+import type {BrowserWindow} from 'electron';
 import {domainScreensRequests as requests, type AgentTarget} from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import {windowDialogs, type DesktopHandle, type ShowConfirmation} from '../../../app/host/api';
 import type {SessionRootNative} from '../../projects/host/api';
 
 export interface DomainScreensNative extends SessionRootNative {
@@ -20,20 +20,11 @@ export interface DomainScreensNative extends SessionRootNative {
 
 export function registerDomainScreens(handle: DesktopHandle, native: DomainScreensNative, dataDir: string,
   preferencesProject: (window: BrowserWindow, token: string | null) => string | null,
-  showConfirmation: (window: BrowserWindow, options: MessageBoxOptions) => Promise<MessageBoxReturnValue>,
+  showConfirmation: ShowConfirmation,
 ) {
-  const prompting = new WeakSet<BrowserWindow>();
-  async function confirm(window: BrowserWindow, title: string, detail: string, label: string) {
-    if (prompting.has(window)) throw new Error('A confirmation is already open');
-    prompting.add(window);
-    const frame = window.webContents.mainFrame;
-    try {
-      const answer = await showConfirmation(window, {type: 'warning', title, message: title, detail,
-        buttons: ['Cancel', label], cancelId: 0, defaultId: 0, noLink: true});
-      return answer.response === 1 && !window.isDestroyed() && !window.webContents.isDestroyed() && window.webContents.mainFrame === frame;
-    } finally {
-      prompting.delete(window);
-    }
+  const dialogs = windowDialogs('A confirmation is already open', showConfirmation);
+  function confirm(window: BrowserWindow, title: string, detail: string, button: string) {
+    return dialogs.confirm(window, {title, message: title, detail, button});
   }
   async function project(window: BrowserWindow, target: AgentTarget) {
     if (target.projectToken !== null) return preferencesProject(window, target.projectToken);

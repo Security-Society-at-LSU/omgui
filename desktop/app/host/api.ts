@@ -1,5 +1,35 @@
-import type {BrowserWindow} from 'electron';
+import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
 import type {Request} from '../shared/request';
+
+export interface Confirmation {title: string; message: string; detail: string; button: string}
+export type ShowConfirmation = (window: BrowserWindow, options: MessageBoxOptions) => Promise<MessageBoxReturnValue>;
+
+export function windowDialogs(busy: string, show: ShowConfirmation) {
+  const prompting = new WeakSet<BrowserWindow>();
+  async function run<T, R>(window: BrowserWindow, open: () => Promise<T>, select: (answer: T) => R, canceled: R): Promise<R> {
+    if (prompting.has(window)) throw new Error(busy);
+    prompting.add(window);
+    try {
+      const frame = window.webContents.mainFrame;
+      const result = select(await open());
+      if (!result || window.isDestroyed() || window.webContents.isDestroyed() || window.webContents.mainFrame !== frame) return canceled;
+      return result;
+    } finally {
+      prompting.delete(window);
+    }
+  }
+  return {
+    prompt<T extends object>(window: BrowserWindow, open: () => Promise<T>) {
+      return run<T, T | null>(window, open, answer => answer, null);
+    },
+    confirm(window: BrowserWindow, {title, message, detail, button}: Confirmation) {
+      return run(window, () => show(window, {
+        type: 'warning', title, message, detail,
+        buttons: ['Cancel', button], defaultId: 0, cancelId: 0, noLink: true,
+      }), answer => answer.response === 1, false);
+    },
+  };
+}
 
 export type ClientHandle<Owner extends object = object> = <Args extends unknown[], Result extends Promise<unknown>>(
   request: Request<Args, Result>,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import {bridgeRequests, requests} from '../composition/ipc';
+import {windowDialogs} from './api';
 import {webActions} from './webActions';
 
 function setup() {
@@ -89,4 +90,92 @@ test('alternate browser handlers cannot be combined with desktop effects', async
   await assert.rejects(actions.invoke({}, requests.listSessions.channel, []), /requires the desktop app/);
   assert.equal(run.mock.callCount(), 0);
   assert.deepEqual(effects, []);
+});
+
+const notice = {title: 'Title', message: 'Message', detail: 'Detail', button: 'Confirm'};
+
+function dialogOwner() {
+  const state = {closed: false, destroyed: false};
+  const webContents = {mainFrame: {}, isDestroyed: () => state.destroyed};
+  const window = {webContents, isDestroyed: () => state.closed} as unknown as BrowserWindow;
+  return {window, webContents, state};
+}
+
+test('a window admits one dialog per feature across folder and warning prompts', async () => {
+  const a = dialogOwner();
+  const b = dialogOwner();
+  const show = mock.fn(async () => ({response: 1, checkboxChecked: false}));
+  const first = windowDialogs('Already selecting', show);
+  const second = windowDialogs('Already confirming', show);
+  let finish!: (answer: {path: string}) => void;
+  const pending = first.prompt(a.window, () => new Promise<{path: string}>(resolve => { finish = resolve; }));
+  await assert.rejects(first.confirm(a.window, notice), {message: 'Already selecting'});
+  assert.equal(show.mock.callCount(), 0);
+  assert.equal(await first.confirm(b.window, notice), true);
+  assert.equal(await second.confirm(a.window, notice), true);
+  a.webContents.mainFrame = {};
+  finish({path: 'stale'});
+  assert.equal(await pending, null);
+  assert.equal(await first.confirm(a.window, notice), true);
+  assert.equal(show.mock.callCount(), 3);
+});
+
+test('warnings default to cancellation and require the original live frame at settlement', async () => {
+  const owner = dialogOwner();
+  let response = 1;
+  const policy = windowDialogs('Busy', async (window, options) => {
+    assert.equal(window, owner.window);
+    assert.deepEqual(options, {
+      type: 'warning', title: notice.title, message: notice.message, detail: notice.detail,
+      buttons: ['Cancel', notice.button], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    return {response, checkboxChecked: false};
+  });
+  const ask = () => policy.confirm(owner.window, notice);
+  const pending = ask();
+  const overlapping = policy.prompt(owner.window, async () => assert.fail('Opened during a warning'));
+  owner.webContents.mainFrame = {};
+  await assert.rejects(overlapping, {message: 'Busy'});
+  assert.equal(await pending, false);
+  for (const flag of ['closed', 'destroyed'] as const) {
+    const closing = ask();
+    owner.state[flag] = true;
+    assert.equal(await closing, false);
+    owner.state[flag] = false;
+  }
+  for (const answer of [0, 2, -1, 1]) {
+    response = answer;
+    assert.equal(await ask(), response === 1);
+  }
+});
+
+test('native dialog failures propagate and release the owner for a retry', async () => {
+  const {window} = dialogOwner();
+  let attempt = 0;
+  const policy = windowDialogs('Busy', () => {
+    attempt++;
+    if (attempt === 1) throw new Error('Synchronous open failure');
+    if (attempt === 2) return Promise.reject(new Error('Rejected dialog'));
+    return Promise.resolve({response: 1, checkboxChecked: false});
+  });
+  await assert.rejects(policy.confirm(window, notice), /Synchronous open failure/);
+  await assert.rejects(policy.confirm(window, notice), /Rejected dialog/);
+  assert.equal(await policy.confirm(window, notice), true);
+});
+
+test('a failed frame capture cannot open a dialog or strand the reservation', async () => {
+  const {window, webContents} = dialogOwner();
+  const frame = webContents.mainFrame;
+  let available = false;
+  Object.defineProperty(webContents, 'mainFrame', {get() {
+    if (!available) throw new Error('No live frame');
+    return frame;
+  }});
+  const show = mock.fn(async () => ({response: 1, checkboxChecked: false}));
+  const policy = windowDialogs('Busy', show);
+  await assert.rejects(policy.confirm(window, notice), /No live frame/);
+  assert.equal(show.mock.callCount(), 0);
+  available = true;
+  assert.equal(await policy.confirm(window, notice), true);
+  assert.equal(show.mock.callCount(), 1);
 });

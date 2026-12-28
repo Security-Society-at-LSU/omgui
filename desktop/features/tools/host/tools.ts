@@ -5,7 +5,7 @@ import {
   type PluginOutcome, type PluginPreview, type SandboxRunDetail, type SandboxSettings,
   type SandboxSnapshot, type ToolsSnapshot,
 } from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import {windowDialogs, type Confirmation, type DesktopHandle} from '../../../app/host/api';
 import {addPlan, cancelPlan, claimPlan, prunePlans, type PendingPlan} from './toolsPlans';
 
 const AGY_MARKETPLACE = 'https://antigravity.google/docs/marketplace/#browse-marketplace-plugins';
@@ -42,8 +42,6 @@ export const TOOLS_NATIVE_EXPORTS = [
   'toolsPluginDetails', 'toolsPluginPreview', 'toolsPluginCancel', 'toolsPluginRun', 'sandboxSnapshot', 'sandboxSave',
   'sandboxRunDetail', 'sandboxRunApply',
 ] as const satisfies readonly (keyof ToolsNative)[];
-
-interface Confirmation {title: string; message: string; detail: string; button: string}
 
 function dialogText(text: string): string {
   return text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu, ' ');
@@ -146,7 +144,7 @@ function json<T>(source: string): T {
 const PLAN_TTL_MS = 5 * 60_000;
 
 export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDir: string, openExternal: (url: string) => Promise<void>): void {
-  const prompting = new WeakSet<BrowserWindow>();
+  const {confirm} = windowDialogs('A tools dialog is already open', (window, options) => dialog.showMessageBox(window, options));
   const plans = new WeakMap<BrowserWindow, Map<number, PendingPlan<PluginPreview>>>();
 
   function surfacePlans(window: BrowserWindow): Map<number, PendingPlan<PluginPreview>> {
@@ -160,21 +158,6 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
 
   function dropNative(ids: readonly number[]): void {
     for (const id of ids) void native.toolsPluginCancel(dataDir, id).catch(() => {});
-  }
-
-  async function confirm(window: BrowserWindow, confirmation: Confirmation): Promise<boolean> {
-    if (prompting.has(window)) throw new Error('A tools dialog is already open');
-    const frame = window.webContents.mainFrame;
-    prompting.add(window);
-    try {
-      const answer = await dialog.showMessageBox(window, {
-        type: 'warning', title: confirmation.title, message: confirmation.message, detail: confirmation.detail,
-        buttons: ['Cancel', confirmation.button], defaultId: 0, cancelId: 0, noLink: true,
-      });
-      return answer.response === 1 && !window.isDestroyed() && !window.webContents.isDestroyed() && window.webContents.mainFrame === frame;
-    } finally {
-      prompting.delete(window);
-    }
   }
 
   handle(requests.toolsSnapshot, async (_window, project, harness) =>
