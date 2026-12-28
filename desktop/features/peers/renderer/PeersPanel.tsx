@@ -7,7 +7,7 @@ import {
   Selector, Text, TextArea, TextInput, VStack, type ButtonVariant,
 } from '@astryxdesign/core';
 import {FolderIcon, LaptopIcon, PlusIcon} from 'lucide-react';
-import {PEERS_REFRESH_MS, PERMISSIONS, REMOTE_SESSION_REFRESH_MS} from '../shared/peers';
+import {PEERS_REFRESH_MS, PERMISSIONS, REMOTE_SESSION_REFRESH_MS} from '../shared/api';
 import type {PeerRow, PeersScreen, PeersSnapshot, Permission, RemoteSessionRow, ResourceRow, SharedFolderRow, StatusLine} from '../shared/api';
 import {isLatestNotice, type Transcript} from '../../transcript/shared/api';
 import {remoteFeed} from '../../../ui/remoteFeed';

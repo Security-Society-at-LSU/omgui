@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import {
   SESSION_ACTIVITY_MAX_QUESTION_LENGTH, parseAgentTranscriptPayload, parseAgentTranscriptPreview, parseBtwRecord,
   parseBtwSnapshot, parseHarnessesOverview, parseNodeId, parseRewindResult, parseSessionActivitySnapshot,
-  parseSessionTreeSnapshot,
-} from './sessionActivity';
+  parseSessionTreeSnapshot, type AgentSummary, type AgentDetailsView,
+} from './api';
 import {sessionActivityRequests} from './wiring';
 
 const sessionId = '0123456789abcdef0123456789abcdef';
@@ -99,7 +99,7 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
           cost: 0.012,
           costLabel: '$0.0120',
           activity: 'reading auth.rs',
-        },
+        } satisfies AgentSummary,
         details: {
           sections: [
             {
@@ -110,7 +110,7 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
               ],
             },
           ],
-        },
+        } satisfies AgentDetailsView,
       },
     ],
     jobs: [
@@ -135,6 +135,13 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
   assert.equal(parsed.waitBlocked, true);
   assert.equal(parsed.agents[0]?.details?.sections[0]?.title, 'Identity');
   assert.equal(parsed.jobs[0]?.exitCode, 101);
+
+  const projected = parseSessionActivitySnapshot(JSON.stringify({
+    ...payload, agents: [{...payload.agents[0], privateField: true}], jobs: [{...payload.jobs[0], privateField: true}],
+  }));
+  assert.deepEqual(projected, payload);
+  assert.equal(Object.hasOwn(projected.agents[0], 'exitCode'), false);
+  assert.equal(Object.hasOwn(projected.jobs[0], 'fullOutput'), false);
 
   assert.throws(() => parseSessionActivitySnapshot(JSON.stringify({...payload, waitBlocked: 'yes'})));
   assert.throws(() =>

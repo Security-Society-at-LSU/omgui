@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {isValidControlId, isValidProfileSlug, type ProfileButton, type ProfileLayout, type ProfilesSnapshot} from './api';
 import {
-  parsePreparedButton, parseProfileButtonContext, parseProfileCreateResult, parseProfileLayout,
-  parseProfilesSnapshot,
-} from './profiles';
+  isValidControlId, isValidProfileSlug, parsePreparedButton, parseProfileButtonContext, parseProfileCreateResult, parseProfileLayout,
+  parseProfileExportResult, parseProfileImportResult, parseProfilesSnapshot, MAX_CONTROL_ID,
+  type ProfileButton, type ProfileLayout, type ProfilesSnapshot, type ProfileWindowTab,
+  type ProfileCreateResult, type ProfileExportResult, type ProfileImportResult,
+} from './api';
 import {profilesRequests} from './wiring';
 
 const layout: ProfileLayout = {
@@ -40,7 +41,14 @@ function clone(value: ProfilesSnapshot): ProfilesSnapshot {
 
 test('profile snapshots round-trip and every control id must be a lowercase slug', () => {
   assert.deepEqual(parseProfilesSnapshot(clone(snapshot)), snapshot);
+  const extra = {...button, workspace: '/not-authorized'};
+  assert.throws(() => parseProfilesSnapshot({...snapshot, active: {...snapshot.active, buttons: [extra]}}),
+    /Invalid profile button/);
+  assert.deepEqual(parseProfilesSnapshot({...snapshot, active: null, activeError: 'Missing'}).active, null);
   assert.equal(isValidControlId('button-1'), true);
+  assert.equal(MAX_CONTROL_ID, 128);
+  assert.ok(isValidControlId('x'.repeat(MAX_CONTROL_ID)));
+  assert.equal(isValidControlId('x'.repeat(MAX_CONTROL_ID + 1)), false);
   assert.equal(isValidControlId('Button'), false);
   assert.equal(isValidControlId(''), false);
   assert.equal(isValidProfileSlug('work'), true);
@@ -108,6 +116,8 @@ test('profile layouts are bounded and ratios are clamped to the Electron limits'
     hidden: [{tabs: ['btw'], active: 0, beside: '', besideEnd: null, axis: 'row', after: true, ratio: 0.5}],
   }), /Invalid hidden anchor/);
   assert.throws(() => parseProfileLayout({...layout, hidden: [{tabs: []}]}), /Invalid hidden stack/);
+  const windows: ProfileWindowTab[] = [{tab: 'files', width: 680, height: 420}];
+  assert.deepEqual(parseProfileLayout({...layout, windows}).windows, windows);
   assert.throws(() => parseProfileLayout({...layout, windows: [{tab: 'files', width: 0, height: 10}]}),
     /Invalid detached window/);
 });
@@ -133,10 +143,19 @@ test('profile requests enforce their arity and payload shapes before IPC', () =>
 
 test('create results wrap a parsed snapshot and reject malformed nests', () => {
   assert.deepEqual(parseProfileCreateResult({createdSlug: 'work', snapshot: clone(snapshot)}),
-    {createdSlug: 'work', snapshot});
+    {createdSlug: 'work', snapshot} satisfies ProfileCreateResult);
   assert.throws(() => parseProfileCreateResult({createdSlug: 'Work', snapshot: clone(snapshot)}), /Invalid profile slug/);
   assert.throws(() => parseProfileCreateResult({createdSlug: 'work', snapshot: {...clone(snapshot), notices: [1]}}),
     /Invalid profile notices/);
+});
+
+test('profile file results keep their warnings and validate imported layouts', () => {
+  const exported: ProfileExportResult = {path: 'work.zip', warnings: ['Skipped a missing icon']};
+  const imported: ProfileImportResult = {slug: 'work', warnings: [], snapshot};
+  assert.deepEqual(parseProfileExportResult(exported), exported);
+  assert.deepEqual(parseProfileImportResult(imported), imported);
+  assert.throws(() => parseProfileExportResult({...exported, warnings: [0]}), TypeError);
+  assert.throws(() => parseProfileImportResult({...imported, snapshot: {...snapshot, activeSlug: 'Work'}}), TypeError);
 });
 
 test('button context only accepts bounded session and project identifiers, never workspace authority', () => {

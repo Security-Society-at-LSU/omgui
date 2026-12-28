@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
   parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfaceInput, parseSurfacePreview,
-  parseSurfacePreviewTarget, parseSurfaceUrl, parseSurfacesSnapshot,
-} from './surfaces';
+  parseSurfacePreviewTarget, parseSurfaceUrl, parseSurfacesSnapshot, type SurfaceOffer, type SurfaceButton,
+} from './api';
 import {surfacesRequests} from './wiring';
 
 const entry = {
@@ -18,11 +18,14 @@ const snapshot = {
   virtualDisplayUnavailable: 'needs Linux (Xvfb)',
   capturePending: false,
   open: [entry],
-  available: [{uri: 'surface://vm/localhost:5900', name: 'localhost:5900', server: 'vm', mode: 'pixel', width: 0, height: 0}],
+  available: [{uri: 'surface://vm/localhost:5900', name: 'localhost:5900', server: 'vm', mode: 'pixel', width: 0, height: 0}] satisfies SurfaceOffer[],
 };
 
 test('surfaces snapshots parse, and an unchanged wait reads as null', () => {
   assert.deepEqual(parseSurfacesSnapshot(JSON.stringify(snapshot)), snapshot);
+  const open = [{...entry, privateField: 1}];
+  const available = snapshot.available.map(offer => ({...offer, shared: true, version: 99}));
+  assert.deepEqual(parseSurfacesSnapshot(JSON.stringify({...snapshot, open, available})), snapshot);
   assert.equal(parseSurfacesSnapshot(null), null);
   assert.equal(parseSurfacesSnapshot(undefined), null);
   assert.deepEqual(parseSurfacesSnapshot(JSON.stringify({...snapshot, browser: null}))?.browser, null);
@@ -76,6 +79,11 @@ test('page addresses keep to web pages', () => {
 
 test('input keeps to the surface protocol', () => {
   const modifiers = {shift: false, ctrl: false, alt: true, meta: false};
+  const buttons: SurfaceButton[] = ['left', 'middle', 'right', 'back', 'forward'];
+  for (const button of buttons) {
+    const pressed = {kind: 'mouseButton', x: 1, y: 2, button, pressed: true, modifiers};
+    assert.deepEqual(parseSurfaceInput(pressed), pressed);
+  }
   for (const input of [
     {kind: 'mouseMove', x: 0, y: 8192},
     {kind: 'mouseButton', x: 1, y: 2, button: 'back', pressed: true, modifiers},

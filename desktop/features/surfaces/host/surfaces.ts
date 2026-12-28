@@ -1,7 +1,9 @@
 import type {BrowserWindow} from 'electron';
 import {extname} from 'node:path';
-import {SURFACE_HTML_EXTENSIONS} from '../shared/api';
-import {parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot} from '../shared/surfaces';
+import {
+  parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot,
+  SURFACE_HTML_EXTENSIONS,
+} from '../shared/api';
 import {surfacesRequests} from '../shared/wiring';
 import type {DesktopHandle} from '../../../app/host/api';
 

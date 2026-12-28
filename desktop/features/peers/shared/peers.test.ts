@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import {
   CHOSEN_FOLDER, isPeerKeyShape, parseFolderFileText, parseFolderPath, parseGrantRequest, parsePeersFork,
   parsePeersScan, parsePeersSnapshot, parsePeerKey, PERMISSIONS,
-} from './peers';
-import type {PeersSnapshot} from './api';
+} from './api';
+import type {FolderEntry, PeersNode, PeersSnapshot, PeersTailscale} from './api';
 
 const key = 'a'.repeat(64);
 const other = 'b'.repeat(64);
@@ -15,12 +15,12 @@ function snapshot(): Record<string, unknown> {
     node: {
       running: true, startError: null, notice: null, key, name: 'this node', appVersion: '1.2.3',
       keySource: 'OS keychain', endpoint: {text: 'UDP 1, TCP 2', tone: 'ok'}, lan: {text: 'on', tone: 'ok'}, listening: true,
-    },
+    } satisfies PeersNode,
     tailscale: {
       mode: 'off', hostname: '', sshRouting: false, applying: false, notice: null, systemDetected: false, ready: false,
       builtin: {state: 'stopped', text: 'Stopped', tone: 'faint', hasAuthUrl: false},
       system: {text: 'off: not detected', tone: 'faint'}, systemOff: true,
-    },
+    } satisfies PeersTailscale,
     peers: [{
       key: other, name: 'peer', source: 'LAN (mDNS)', online: true, lastSeenMs: 1_699_999_000_000, lastSeen: 'now',
       appVersion: '1.3.0', relation: 'behind', transport: 'direct (QUIC)', protocol: 'Shared protocol available', hasAddress: true,
@@ -42,12 +42,16 @@ test('parses a peer snapshot and each screen shape', () => {
   assert.equal(parsed.remoteSessions[0]?.canDrive, true);
   assert.equal(parsed.resources[0]?.initial, 'fork');
   assert.deepEqual(parsed.screen, {kind: 'panel'});
+  const peers = parsed.peers.map(row => ({...row, privateField: true}));
+  assert.deepEqual(parsePeersSnapshot(JSON.stringify({...snapshot(), peers})), parsed);
+  assert.deepEqual(parsePeersSnapshot(JSON.stringify({...snapshot(), node: {running: false}})).node,
+    {running: false, startError: null, notice: null});
 
   const folder = parsePeersSnapshot(JSON.stringify({
     ...snapshot(),
     screen: {
       kind: 'folder', id: '1', peer: other, peerName: 'peer', folder: '/srv/share', canWrite: true, path: 'docs',
-      entries: [{name: 'notes.md', dir: false, size: 12}, {name: 'images', dir: true, size: 0}],
+      entries: [{name: 'notes.md', dir: false, size: 12}, {name: 'images', dir: true, size: 0}] satisfies FolderEntry[],
       file: {path: 'docs/notes.md', size: 12, binary: false},
     },
   }));

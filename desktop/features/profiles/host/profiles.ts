@@ -2,11 +2,10 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
   SaveDialogOptions, SaveDialogReturnValue, WebFrameMain,
 } from 'electron';
-import {importedPolicyViolation, type PreparedButton} from '../shared/api';
 import {
-  isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
-  parseProfilesSnapshot,
-} from '../shared/profiles';
+  importedPolicyViolation, isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
+  parseProfilesSnapshot, type PreparedButton,
+} from '../shared/api';
 import {profilesRequests} from '../shared/wiring';
 import type {DesktopHandle} from '../../../app/host/api';
 

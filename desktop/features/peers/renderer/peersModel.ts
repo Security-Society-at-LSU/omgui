@@ -1,4 +1,4 @@
-import {isPeerKeyShape, MAX_GRANT_HOURS} from '../shared/peers';
+import {isPeerKeyShape, MAX_GRANT_HOURS} from '../shared/api';
 import type {GrantRequest, PeerRow, Permission, ResourceRow} from '../shared/api';
 
 export type PeerSort = 'name' | 'online' | 'seen' | 'version';

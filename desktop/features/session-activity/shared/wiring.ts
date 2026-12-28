@@ -1,7 +1,7 @@
 import {requestsFor} from '../../../app/shared/request';
 import type {SessionActivityApi} from './api';
 import {parseSessionId} from '../../../app/shared/sessionId';
-import {parseNodeId, parseHarnessId, SESSION_ACTIVITY_MAX_QUESTION_LENGTH} from './sessionActivity';
+import {parseNodeId, parseHarnessId, SESSION_ACTIVITY_MAX_QUESTION_LENGTH} from './api';
 import {isTimelineRevision} from './sessionTimeline';
 import {nonBlankInput} from '../../../app/shared/validation';
 

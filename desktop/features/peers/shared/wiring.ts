@@ -1,4 +1,4 @@
-import {arg, MAX_KEY, parsePeerKey, parseGrantRequest, oneOf, MAX_TEXT, screenId, parseFolderPath, MAX_FILE_TEXT} from './peers';
+import {arg, MAX_KEY, parsePeerKey, parseGrantRequest, oneOf, MAX_TEXT, screenId, parseFolderPath, MAX_FILE_TEXT} from './api';
 import {requestsFor} from '../../../app/shared/request';
 import type {PeersApi, GrantRequest, TailscaleMode} from './api';
 import {flag, text} from '../../../app/shared/validation';

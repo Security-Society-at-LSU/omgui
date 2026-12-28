@@ -5,7 +5,7 @@ import type {SurfacesApi, SurfacePreviewTarget, BrowserCapture, SurfaceInput} fr
 import {
   parseSurfaceUri, parseSurfaceUrl, parseSurfacePreviewTarget, parseSurfaceSessionPath, parseCapture,
   parseSurfaceInput, MAX_PAGES, finite, MAX_LINKS,
-} from './surfaces';
+} from './api';
 
 const MAX_SURFACES_WAIT_MS = 30_000;
 const MAX_ADDRESS = 255;

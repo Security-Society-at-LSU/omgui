@@ -4,7 +4,7 @@ import {exactRecord as hasExactKeys, record} from '../../../app/shared/validatio
 import {
   parseProfileName, parseProfileSlug, parseProfileLayout, parseControlId, parseButton, parsePlace, MAX_ACTIONS,
   parseProfileButtonContext, parsePlanId,
-} from './profiles';
+} from './api';
 
 const request = requestsFor<ProfilesApi>({
   gesture: {
