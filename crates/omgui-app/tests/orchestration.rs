@@ -354,10 +354,10 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     assert_eq!(probe().await["targets"], json!([]));
     assert_eq!(probes(), (1, 1));
     std::fs::remove_file(failure).unwrap();
-    assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
-    assert_eq!(probes(), (2, 2));
-    assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
-    assert_eq!(probes(), (2, 2));
+    for phase in ["retry after help failure", "reuse verified target"] {
+        assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]), "{phase}");
+        assert_eq!(probes(), (2, 2), "{phase}");
+    }
     app.shutdown().await.unwrap();
 }
 

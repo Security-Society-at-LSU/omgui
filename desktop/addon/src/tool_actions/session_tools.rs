@@ -226,117 +226,100 @@ mod tests {
         assert_eq!(names, ["remote_file", "git__push"]);
     }
 
-    #[tokio::test]
-    async fn revoked_workspace_scope_cannot_authorize_a_replacement_with_the_same_session_id() {
+    async fn check_workspace_binding(node: u8, direct: bool, reject: bool) {
         use crate::tool_actions::tools::Runtime;
         use omgui_bus_api::NodeKey;
         use omgui_core_api::SessionMode;
         use omgui_harness::testing::ScriptedAdapter;
 
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([4; 32]), "node".into()).unwrap());
-        app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([node; 32]), "node".into()).unwrap());
+        let adapter = ScriptedAdapter::new("scripted");
+        let adapter = if reject { adapter.rejecting_plan_resume() } else { adapter };
+        app.register_adapter(Arc::new(adapter), &["always-ask"]);
         let runtime = Runtime::default();
-        let scope = || Arc::new(ToolScope {
-            app: app.clone(), session: "one".into(), harness: "scripted".into(), project: None,
-            policy: ProjectTools::default(), closed: runtime.session_tools.child_token(),
-        });
-        let config = || SessionConfig {
-            session_id: "one".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
+        let ctx = CallCtx { session_id: "one".into(), ..Default::default() };
+        let prepare = async || {
+            let scope = Arc::new(ToolScope {
+                app: app.clone(), session: ctx.session_id.clone(), harness: "scripted".into(), project: None,
+                policy: ProjectTools::default(), closed: runtime.session_tools.child_token(),
+            });
+            let mut config = SessionConfig {
+                session_id: ctx.session_id.clone(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
+            };
+            let mut tool = spec("workspace_tool");
+            if direct || reject {
+                tool.run = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("authorized")) }));
+            }
+            let guard = scope.clone().install(&mut config, vec![tool], direct).await.unwrap();
+            assert_eq!(config.host_tools.len(), usize::from(direct));
+            assert_eq!(config.mcp_servers.len(), usize::from(!direct));
+            (config, guard, scope)
         };
-        let ctx = CallCtx { session_id: "one".into(), ..CallCtx::default() };
-        let first = scope();
-        let mut start = config();
-        let host = first.clone().install(&mut start, vec![spec("workspace_tool")], false).await.unwrap();
-        let transport = start.mcp_servers[0].transport.clone();
-        app.start_with_tools("scripted", start, Some(host)).await.unwrap();
-        let manager = omgui_mcp::Manager::new(omgui_mcp::Options::default()).unwrap();
-        manager.add(omgui_mcp::ServerSpec::new("workspace", transport).unwrap()).unwrap();
-        await_ready(&manager).await;
-        let tools = manager.tools("workspace", &omgui_mcp::allow_all).unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "workspace_tool");
-        manager.shutdown().await;
-        assert!(!first.allows(None));
-        assert!(!first.allows(Some(&CallCtx { session_id: "two".into(), ..CallCtx::default() })));
-        assert!(first.allows(Some(&ctx)));
-        first.clone().check(&ctx).await.unwrap();
-        app.set_mode("one", SessionMode::Plan).await.unwrap();
-        assert_eq!(first.clone().check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
-        app.set_mode("one", SessionMode::Normal).await.unwrap();
-        first.clone().check(&ctx).await.unwrap();
-        app.retire("one", &app.binding("one").unwrap()).unwrap().await.unwrap();
-        let next = scope();
-        let mut resume = config();
-        let host = next.clone().install(&mut resume, vec![spec("workspace_tool")], false).await.unwrap();
-        app.resume_with_tools("one", resume, Some(host)).await.unwrap();
-        assert!(!first.allows(Some(&ctx)));
-        assert_eq!(first.check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
-        assert!(next.allows(Some(&ctx)));
-        next.clone().check(&ctx).await.unwrap();
+        let (start, guard, original) = prepare().await;
+        let direct_tool = start.host_tools.first().cloned();
+        let transport = (!direct && !reject).then(|| start.mcp_servers[0].transport.clone());
+        app.start_with_tools("scripted", start, Some(guard)).await.unwrap();
+        let _discovery = if let Some(transport) = transport {
+            let manager = omgui_mcp::Manager::new(omgui_mcp::Options::default()).unwrap();
+            manager.add(omgui_mcp::ServerSpec::new("workspace", transport).unwrap()).unwrap();
+            await_ready(&manager).await;
+            let tools = manager.tools("workspace", &omgui_mcp::allow_all).unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].name, "workspace_tool");
+            manager.shutdown().await;
+            Some((manager, tools))
+        } else {
+            None
+        };
+        assert!(!original.allows(None));
+        assert!(!original.allows(Some(&CallCtx { session_id: "two".into(), ..CallCtx::default() })));
+        assert!(original.allows(Some(&ctx)));
+        original.clone().check(&ctx).await.unwrap();
+        let swap = app.set_mode("one", SessionMode::Plan).await;
+        if reject {
+            assert_eq!(swap.unwrap_err().code, Errc::Unsupported);
+        } else {
+            swap.unwrap();
+            if let Some(tool) = &direct_tool {
+                assert_eq!((tool.run)(ctx.clone(), serde_json::json!({})).await.unwrap_err().code, Errc::PermissionDenied);
+            } else {
+                assert_eq!(original.clone().check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
+            }
+            app.set_mode("one", SessionMode::Normal).await.unwrap();
+            if let Some(tool) = &direct_tool {
+                assert_eq!((tool.run)(ctx.clone(), serde_json::json!({})).await.unwrap().joined_text(), "authorized");
+            } else {
+                original.clone().check(&ctx).await.unwrap();
+            }
+            app.retire("one", &app.binding("one").unwrap()).unwrap().await.unwrap();
+        }
+        assert!(original.closed.is_cancelled());
+        let (resume, guard, replacement) = prepare().await;
+        app.resume_with_tools("one", resume, Some(guard)).await.unwrap();
+        assert!(replacement.allows(Some(&ctx)));
+        assert!(!original.allows(Some(&ctx)));
+        assert_eq!(original.check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
+        replacement.clone().check(&ctx).await.unwrap();
+        if let Some(stale) = direct_tool {
+            assert_eq!((stale.run)(ctx.clone(), serde_json::json!({})).await.unwrap_err().code, Errc::PermissionDenied);
+        }
         omgui_napi::Resource::shutdown(&runtime).await.unwrap();
-        assert!(!next.allows(Some(&ctx)));
-        assert_eq!(next.check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
+        assert!(replacement.closed.is_cancelled());
+        assert!(!replacement.allows(Some(&ctx)));
+        assert_eq!(replacement.check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
         app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn workspace_tools_expire_on_failed_plan_swaps_and_cannot_follow_the_next_binding() {
-        use crate::tool_actions::tools::Runtime;
-        use omgui_bus_api::NodeKey;
-        use omgui_core_api::SessionMode;
-        use omgui_harness::testing::ScriptedAdapter;
+    async fn revoked_workspace_scope_cannot_authorize_a_replacement_with_the_same_session_id() {
+        check_workspace_binding(4, false, false).await;
+    }
 
+    #[tokio::test]
+    async fn workspace_tools_expire_on_failed_plan_swaps_and_cannot_follow_the_next_binding() {
         for (direct, reject) in [(true, false), (true, true), (false, true)] {
-            let dir = tempfile::tempdir().unwrap();
-            let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([6; 32]), "node".into()).unwrap());
-            let adapter = ScriptedAdapter::new("scripted");
-            let adapter = if reject { adapter.rejecting_plan_resume() } else { adapter };
-            app.register_adapter(Arc::new(adapter), &["always-ask"]);
-            let runtime = Runtime::default();
-            let ctx = CallCtx { session_id: "one".into(), ..Default::default() };
-            let prepare = async || {
-                let scope = Arc::new(ToolScope {
-                    app: app.clone(), session: ctx.session_id.clone(), harness: "scripted".into(), project: None,
-                    policy: ProjectTools::default(), closed: runtime.session_tools.child_token(),
-                });
-                let mut config = SessionConfig {
-                    session_id: ctx.session_id.clone(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
-                };
-                let mut tool = spec("workspace_tool");
-                tool.run = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("authorized")) }));
-                let guard = scope.clone().install(&mut config, vec![tool], direct).await.unwrap();
-                assert_eq!(config.host_tools.len(), usize::from(direct));
-                assert_eq!(config.mcp_servers.len(), usize::from(!direct));
-                (config, guard, scope)
-            };
-            let (start, guard, original) = prepare().await;
-            let direct_tool = start.host_tools.first().cloned();
-            app.start_with_tools("scripted", start, Some(guard)).await.unwrap();
-            original.clone().check(&ctx).await.unwrap();
-            let swap = app.set_mode("one", SessionMode::Plan).await;
-            if reject {
-                assert_eq!(swap.unwrap_err().code, Errc::Unsupported);
-            } else {
-                swap.unwrap();
-                let tool = direct_tool.as_ref().unwrap();
-                assert_eq!((tool.run)(ctx.clone(), serde_json::json!({})).await.unwrap_err().code, Errc::PermissionDenied);
-                app.set_mode("one", SessionMode::Normal).await.unwrap();
-                assert_eq!((tool.run)(ctx.clone(), serde_json::json!({})).await.unwrap().joined_text(), "authorized");
-                app.retire("one", &app.binding("one").unwrap()).unwrap().await.unwrap();
-            }
-            assert!(original.closed.is_cancelled());
-            let (resume, guard, replacement) = prepare().await;
-            app.resume_with_tools("one", resume, Some(guard)).await.unwrap();
-            replacement.clone().check(&ctx).await.unwrap();
-            assert!(!original.allows(Some(&ctx)));
-            assert_eq!(original.check(&ctx).await.unwrap_err().code, Errc::PermissionDenied);
-            if let Some(stale) = direct_tool {
-                assert_eq!((stale.run)(ctx.clone(), serde_json::json!({})).await.unwrap_err().code, Errc::PermissionDenied);
-            }
-            omgui_napi::Resource::shutdown(&runtime).await.unwrap();
-            assert!(replacement.closed.is_cancelled());
-            app.shutdown().await.unwrap();
+            check_workspace_binding(6, direct, reject).await;
         }
     }
 }

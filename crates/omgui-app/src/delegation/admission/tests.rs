@@ -305,20 +305,21 @@ async fn delegated_starts_overlap_and_cancel_independently() {
     app.shutdown().await.unwrap();
 }
 
+async fn expect_child_limit(app: &Application, name: &str) {
+    let (_, args) = delegate_call(app, name);
+    assert_eq!(app.delegate("parent", serde_json::from_value(args).unwrap()).await.err(), Some("too_many_children"));
+}
+
 #[tokio::test]
 async fn overlapping_starts_hold_the_child_and_live_limits() {
     let (_dir, app, adapter, gate) = gated(false).await;
     app.config().edit(|config| { config.interop.max_children = 2; config.interop.max_live = 3; }).unwrap();
-    let refused = async |name: &str| {
-        let (_, args) = delegate_call(&app, name);
-        app.delegate("parent", serde_json::from_value(args).unwrap()).await.err()
-    };
     let (_, first, _) = delegate(&app, "first").await;
     let (_, second, _) = delegate(&app, "second").await;
-    assert_eq!(refused("over the child limit").await, Some("too_many_children"));
+    expect_child_limit(&app, "over the child limit").await;
     for id in [&first, &second] { tool(&app, "task_cancel", json!({"id": id})).await; }
     delegate(&app, "third").await;
-    assert_eq!(refused("cancelled starts still hold live slots").await, Some("too_many_children"));
+    expect_child_limit(&app, "cancelled starts still hold live slots").await;
     entered(&adapter, 3).await;
     gate.add_permits(3);
     until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
@@ -339,8 +340,7 @@ async fn a_cancelled_start_keeps_its_slot_until_its_process_closes() {
     gate.add_permits(2);
     until(|| (adapter.seen().configs.len() == 1).then_some(())).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let (_, args) = delegate_call(&app, "too early");
-    assert_eq!(app.delegate("parent", serde_json::from_value(args).unwrap()).await.err(), Some("too_many_children"));
+    expect_child_limit(&app, "too early").await;
     closing.add_permits(1);
     until(|| app.with_orchestration(|runtime| runtime.state.interop.starting.is_empty().then_some(()))).await;
     delegate(&app, "after it closes").await;

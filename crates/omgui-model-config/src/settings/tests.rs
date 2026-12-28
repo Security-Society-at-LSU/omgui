@@ -122,8 +122,7 @@ fn saves_touch_only_changed_keys_and_read_back() {
         ),
     ];
     for (i, (edit, edited, present, absent)) in cases.into_iter().enumerate() {
-        let (_dir, mut config, mut models, before) = load();
-        let mut after = before;
+        let (_dir, mut config, mut models, mut after) = load();
         edit(&mut config, &mut models, &mut after);
         assert_eq!((config.is_edited(), models.text() != MODELS), edited, "case {i}");
         let text = format!("{}{}", config.text(), models.text());
@@ -161,26 +160,25 @@ fn refused_values_name_their_location() {
 
 #[test]
 fn custom_model_auth_transitions_preserve_model_metadata_and_refuse_missing_keys() {
-    let (_dir, config, mut models, mut before) = load();
+    let (_dir, config, mut models, mut expected) = load();
     for (auth, key) in [
         (AuthMode::None, None),
         (AuthMode::ApiKey, Some(ApiKeySetting::EnvVar("LOCAL_API_KEY".into()))),
         (AuthMode::OAuth, None),
     ] {
-        let mut after = before.clone();
-        after.custom_providers[0].auth = auth;
-        after.custom_providers[0].api_key = key;
-        set_custom_provider(&mut models, provider_input(&after.custom_providers[0])).unwrap();
-        assert_eq!(read(&config, &models), after);
+        let provider = &mut expected.custom_providers[0];
+        provider.auth = auth;
+        provider.api_key = key;
+        set_custom_provider(&mut models, provider_input(provider)).unwrap();
+        assert_eq!(read(&config, &models), expected);
         assert!(models.text().contains("name: Model One"));
         assert!(!models.text().contains("!op"));
-        before = after;
     }
-    let mut missing = before.clone();
-    missing.custom_providers[0].auth = AuthMode::ApiKey;
-    let errors = set_custom_provider(&mut models, provider_input(&missing.custom_providers[0])).unwrap_err();
+    let mut missing = expected.custom_providers[0].clone();
+    missing.auth = AuthMode::ApiKey;
+    let errors = set_custom_provider(&mut models, provider_input(&missing)).unwrap_err();
     assert!(errors[0].message.contains("environment variable"));
-    assert_eq!(read(&config, &models), before);
+    assert_eq!(read(&config, &models), expected);
 }
 
 #[test]

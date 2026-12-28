@@ -730,6 +730,15 @@ mod tests {
         app.shutdown().await.unwrap();
     }
 
+    fn assert_failed_child(runtime: &Runtime<'_>, follow_up: bool) {
+        assert!(!runtime.state.sent.contains_key("child"));
+        assert!(!runtime.state.interop.live.contains_key("child"));
+        let idle = &runtime.state.interop.idle["child"];
+        assert_eq!(idle.follow_up, follow_up);
+        assert_eq!(idle.status.borrow()["status"], "failed");
+        assert_eq!(crate::delegation::running_counts(runtime, "parent", ""), (0, 0));
+    }
+
     #[tokio::test]
     async fn rejected_direct_follow_up_returns_the_child_to_idle_without_a_second_notice() {
         let (_dir, app, harness) = scripted(&["parent", "child"]).await;
@@ -745,14 +754,7 @@ mod tests {
         let error = app.send_with_mode("child", prompt, None).await.err().unwrap().into_error();
         assert_eq!(error.code, Errc::Closed);
         assert_eq!(harness.seen().prompts.len(), 1);
-        app.with_orchestration(|runtime| {
-            assert!(!runtime.state.sent.contains_key("child"));
-            assert!(!runtime.state.interop.live.contains_key("child"));
-            let idle = &runtime.state.interop.idle["child"];
-            assert!(idle.follow_up);
-            assert_eq!(idle.status.borrow()["status"], "failed");
-            assert_eq!(crate::delegation::running_counts(runtime, "parent", ""), (0, 0));
-        });
+        app.with_orchestration(|runtime| assert_failed_child(runtime, true));
         assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
         assert_eq!(parent.with_dom(|dom| dom.get(initial).unwrap().text.clone()), "completed");
         app.shutdown().await.unwrap();
@@ -775,11 +777,7 @@ mod tests {
         assert!(failed["text"].as_str().unwrap().contains("binding was replaced"));
         drop(failed);
         assert!(harness.seen().prompts.is_empty());
-        app.with_orchestration(|runtime| {
-            assert!(!runtime.state.sent.contains_key("child"));
-            assert!(!runtime.state.interop.live.contains_key("child"));
-            assert!(runtime.state.interop.idle.contains_key("child"));
-        });
+        app.with_orchestration(|runtime| assert_failed_child(runtime, false));
         app.shutdown().await.unwrap();
     }
 

@@ -240,26 +240,32 @@ fn claude_rate_failure_distinguishes_proxy_cooldown_and_overload() {
     }
 }
 
+const STOPPED_TOOL: &str = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
+
+fn tool_result(mapper: &mut Mapper, name: &str, input: Value, pending: bool, text: &str, error: bool) -> Option<Output> {
+    let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
+    mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
+        {"type":"tool_use","id":"tool","name":name,"input":input}
+    ]}})).unwrap();
+    if pending {
+        assert_eq!(mapper.begin_stop(), Some(turn));
+    }
+    mapper.handle(json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"tool","content":text,"is_error":error}
+    ]}})).unwrap()
+}
+
 #[test]
 fn claude_stopped_tool_result_is_cancelled_only_during_a_pending_stop() {
-    let stopped_text = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
     for (pending, text, expected) in [
-        (true, stopped_text, CallStatus::Cancelled),
+        (true, STOPPED_TOOL, CallStatus::Cancelled),
         (true, "Exit code 1\ncommand failed", CallStatus::Error),
-        (false, stopped_text, CallStatus::Error),
+        (false, STOPPED_TOOL, CallStatus::Error),
     ] {
         let sink = Arc::new(omgui_core::MemorySink::new());
         let mut mapper = Mapper::create(sink.clone(), &SessionConfig::default()).unwrap();
-        let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-        mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
-            {"type":"tool_use","id":"tool","name":"Task","input":{"description":"delegate","prompt":"do it"}}
-        ]}})).unwrap();
-        if pending {
-            assert_eq!(mapper.begin_stop(), Some(turn));
-        }
-        mapper.handle(json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"tool","content":text,"is_error":true}
-        ]}})).unwrap();
+        let input = json!({"description":"delegate","prompt":"do it"});
+        let _ = tool_result(&mut mapper, "Task", input, pending, text, true);
         let dom = sink.dom();
         let call = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some("tool")).unwrap();
         assert_eq!(call.str_attr(attr::STATUS), Some(expected.as_str()), "{pending} {text}");
@@ -274,25 +280,16 @@ fn claude_stopped_tool_result_is_cancelled_only_during_a_pending_stop() {
 
 #[test]
 fn claude_stopped_mcp_tool_result_publishes_no_app() {
-    let stopped_text = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
     for (pending, content, error, publishes) in [
-        (true, stopped_text, true, false),
+        (true, STOPPED_TOOL, true, false),
         (true, "ok", false, true),
         (false, "ok", false, true),
     ] {
         let sink = Arc::new(omgui_core::MemorySink::new());
         let mut mapper = Mapper::create(sink, &SessionConfig::default()).unwrap();
         mapper.seed_app_capabilities(&json!(["mcp_tool_ui_meta_v1", "mcp_read_resource_v1"]));
-        let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-        mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
-            {"type":"tool_use","id":"tool","name":"mcp__lab__open","input":{"query":"status"}}
-        ]}})).unwrap();
-        if pending {
-            assert_eq!(mapper.begin_stop(), Some(turn));
-        }
-        let output = mapper.handle(json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"tool","content":content,"is_error":error}
-        ]}})).unwrap();
+        let input = json!({"query":"status"});
+        let output = tool_result(&mut mapper, "mcp__lab__open", input, pending, content, error);
         match output {
             Some(Output::Apps(candidates)) => {
                 assert!(publishes, "{pending} {content}");
