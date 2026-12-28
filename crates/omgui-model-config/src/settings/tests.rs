@@ -70,8 +70,9 @@ fn reads_every_section() {
 #[test]
 fn saves_touch_only_changed_keys_and_read_back() {
     type Edit = fn(&mut OmpConfig, &mut ModelsYml, &mut ModelSettings);
+    type Case<'a> = (Edit, (bool, bool), &'a [&'a str], &'a [&'a str]);
     let (cfg, yml) = ((true, false), (false, true));
-    let cases: [(Edit, (bool, bool), &[&str], &[&str]); 7] = [
+    let cases: [Case<'_>; 7] = [
         (|config, _, _| set_model(config, &catalog(), "anthropic/claude-x", true).unwrap(), (false, false), &[], &[]),
         (|config, _, s| {
             set_model(config, &catalog(), "openai/gpt-y", true).unwrap();
