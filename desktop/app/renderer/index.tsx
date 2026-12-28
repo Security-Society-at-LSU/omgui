@@ -329,6 +329,7 @@ function WorkspaceContent() {
   const [projects, setProjects] = useState<{host: HTMLElement | null}>();
   const openProjects = useCallback((host?: HTMLElement | null) => setProjects({host: host ?? activeHost()}), [activeHost]);
   const sessionsPicker = useRef<HTMLDialogElement>(null);
+  const [sidebars] = useState(() => new Map<string | undefined, {host?: HTMLElement; order: readonly string[]}>());
   const [focusRequest, focusEditor] = useRevision();
   const [{catalog, transcripts, operations, sessionChanges, connect}] = useState(() => createWorkspaceSessions(focusEditor));
   useEffect(connect, [connect]);
@@ -537,15 +538,14 @@ function WorkspaceContent() {
     const project = current === id || !command.startsWith('project.') ? undefined
       : catalog.getRow(current)?.project?.trim() ?? null;
     const doc = host?.ownerDocument ?? document;
-    const sidebar = [...doc.querySelectorAll<HTMLElement>('.session-sidebar:not([data-mobile])')]
-      .find(element => element.checkVisibility({visibilityProperty: true}));
-    const displayed = sidebar && Array.from(sidebar.querySelectorAll<HTMLElement>('[data-sidebar-session]'),
-      row => row.dataset.sidebarSession!);
-    const destination = sessionDestination(sections, current, command, project, displayed);
+    const sidebar = Array.from(workbench.current?.visible ?? [], tile => sidebars.get(tile))
+      .find(view => view?.host?.ownerDocument === doc);
+    const order = sidebar?.order ?? (doc === document ? sidebars.get(undefined)?.order : undefined);
+    const destination = sessionDestination(sections, current, command, project, order);
     if (command === 'session.new') selectChat(null);
     else if (destination !== undefined) select(destination);
     return destination;
-  }, [activeHost, catalog, changePage, createProject, focusEditor, focusSidebarSearch, id, sections, select, selectChat]);
+  }, [activeHost, catalog, changePage, createProject, focusEditor, focusSidebarSearch, id, sections, select, selectChat, sidebars]);
 
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
   const {run: runButton, dialog: buttonDialog} = useButtonRunner(createActionHost, activeProfile);
@@ -863,7 +863,7 @@ function WorkspaceContent() {
   }, [active?.id, active?.project]);
   const tiles: TileRenderers = {
     ...sharedTiles,
-    sidebar: ({host}) => <Sidebar {...sidebarProps} host={host} />,
+    sidebar: ({host, instance}) => <Sidebar {...sidebarProps} host={host} instance={instance} orders={sidebars} />,
     files: useCallback(view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
       files={projectTool('files', view, projectsRevision)} diff={projectTool('diff', view, projectsRevision)} />, [fileViews, setFileView, projectTool, projectsRevision]),
     terminal: useCallback(view => <TerminalTile shown={view.shown} detached={view.detached}
@@ -957,7 +957,8 @@ function WorkspaceContent() {
         {overlay}
         {compact && !tabletSidebar && <Dialog ref={sessionsPicker} aria-label="Sessions" isOpen={picker} onOpenChange={setPicker}
           variant={phone ? 'fullscreen' : 'standard'} width="min(90vw, 23rem)" maxHeight="min(75dvh, 38rem)" padding={0}>
-          <Sidebar {...sidebarProps} mobile={phone ? mobileTools : undefined} onClose={closePicker} />
+          <Sidebar {...sidebarProps} mobile={phone ? mobileTools : undefined} onClose={closePicker}
+            orders={picker && !phone ? sidebars : undefined} />
         </Dialog>}
       </ActivitySessionProvider>
       </SessionFeed>

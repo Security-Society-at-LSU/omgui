@@ -49,6 +49,10 @@ test('shortcuts skip collapsed children and follow the expanded sidebar order', 
   assert.equal(sessionDestination(sections, null, 'session.first', undefined, [parent.id, tail.id]), parent.id);
   assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, tail.id]), tail.id);
   assert.equal(sessionDestination(sections, parent.id, 'session.next', undefined, [parent.id, child.id, tail.id]), child.id);
+  assert.equal(sessionDestination(sections, parent.id, 'session.previous', undefined, [parent.id, tail.id]), tail.id);
+  assert.equal(sessionDestination(sections, child.id, 'session.next', undefined, [parent.id, tail.id]), parent.id);
+  assert.equal(sessionDestination(sections, null, 'session.first', undefined, []), undefined);
+  assert.equal(sessionDestination(sections, null, 'session.first'), child.id);
 });
 
 test('first session follows sidebar order and skips reselecting the first row', () => {

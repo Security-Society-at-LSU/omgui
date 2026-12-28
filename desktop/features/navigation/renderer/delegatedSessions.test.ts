@@ -3,8 +3,6 @@ import {test} from 'node:test';
 import type {SessionRow} from '../../../app/shared/api';
 import {
   MAX_DELEGATED_DEPTH,
-  buildSectionNodes,
-  collectRenderedIds,
   compareDelegatedChildren,
   defaultDelegatedExpanded,
   formatDelegatedSummary,
@@ -12,6 +10,7 @@ import {
   isDelegatedExpanded,
   mostUrgent,
   rowUrgency,
+  sidebarSections,
 } from './delegatedSessions';
 
 function session(overrides: Partial<SessionRow> & {id: string}): SessionRow {
@@ -29,6 +28,8 @@ function session(overrides: Partial<SessionRow> & {id: string}): SessionRow {
   };
 }
 
+const search = {showDelegated: true, showProjects: true, searching: true, expanded: new Map<string, boolean>()};
+
 test('nests delegated children under their parent and sorts children by start time', () => {
   const parent = session({id: 'parent', project: 'Garden', updated: 500});
   const late = session({id: 'c-late', delegated: true, parent: 'parent', project: 'Garden', created: 300, updated: 100});
@@ -39,15 +40,18 @@ test('nests delegated children under their parent and sorts children by start ti
 
   const all = [late, earlyB, parent, crossProject, earlyA, fork];
   const index = indexDelegatedSessions(all, null);
-  const rendered = collectRenderedIds([], [{rows: [late, earlyB, parent, earlyA, fork]}], [crossProject]);
-
-  const projectNodes = buildSectionNodes([late, earlyB, parent, earlyA, fork], index, rendered, null, true);
+  const rows = [late, earlyB, parent, earlyA, fork];
+  const result = sidebarSections({
+    pinned: [], projects: [{project: 'Garden', rows, open: true, active: false}], recent: [crossProject],
+  }, index, null, search);
+  assert.deepEqual(result.order, ['parent', 'c-a', 'c-b', 'c-late', 'fork', 'c-cross']);
+  const projectNodes = result.projects[0].nodes;
   assert.deepEqual(projectNodes.map(node => node.row.id), ['parent', 'fork']);
   assert.deepEqual(projectNodes[0].children.map(child => child.row.id), ['c-a', 'c-b', 'c-late']);
   assert.equal(projectNodes[0].counts.total, 3);
   assert.equal(projectNodes[1].isOrphan, false);
 
-  const [orphan] = buildSectionNodes([crossProject], index, rendered, null, true);
+  const [orphan] = result.recent;
   assert.equal(orphan.row.id, crossProject.id);
   assert.equal(orphan.isOrphan, true);
   assert.deepEqual([late, earlyA, earlyB].sort(compareDelegatedChildren).map(row => row.id), ['c-a', 'c-b', 'c-late']);
@@ -65,15 +69,8 @@ test('renders missing-parent, parentless, cyclic, and search-separated delegated
 
   const all = [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, hiddenParent, matchedChild];
   const index = indexDelegatedSessions(all, null);
-  const rendered = collectRenderedIds([], [], [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild]);
-
-  const nodes = buildSectionNodes(
-    [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild],
-    index,
-    rendered,
-    null,
-    true,
-  );
+  const recent = [missing, parentless, orphanChild, selfCycle, cycleA, cycleB, matchedChild];
+  const {recent: nodes} = sidebarSections({pinned: [], projects: [], recent}, index, null, search);
   assert.deepEqual(nodes.map(node => node.row.id), ['missing', 'parentless', 'self', 'a', 'b', 'matched-child']);
   assert.ok(nodes.every(node => node.isOrphan));
   assert.deepEqual(nodes[0].children.map(child => child.row.id), ['orphan-child']);
@@ -88,14 +85,13 @@ test('keeps pinned delegated children independent and nests unpinned children un
 
   const all = [parent, pinnedChild, unpinnedChild, grandchild];
   const index = indexDelegatedSessions(all, pins);
-  const rendered = collectRenderedIds([pinnedChild], [], [parent, unpinnedChild, grandchild]);
-
-  const pinnedNodes = buildSectionNodes([pinnedChild], index, rendered, pins, true);
+  const sections = {pinned: [pinnedChild], projects: [], recent: [parent, unpinnedChild, grandchild]};
+  const {pinned: pinnedNodes, recent: recentNodes, order} = sidebarSections(sections, index, pins, search);
+  assert.deepEqual(order, ['pinned-child', 'grandchild', 'parent', 'unpinned-child']);
   assert.deepEqual(pinnedNodes.map(node => node.row.id), ['pinned-child']);
   assert.equal(pinnedNodes[0].isPinned, true);
   assert.deepEqual(pinnedNodes[0].children.map(child => child.row.id), ['grandchild']);
 
-  const recentNodes = buildSectionNodes([parent, unpinnedChild, grandchild], index, rendered, pins, true);
   assert.deepEqual(recentNodes.map(node => node.row.id), ['parent']);
   assert.deepEqual(recentNodes[0].children.map(child => child.row.id), ['unpinned-child']);
   assert.equal(recentNodes[0].counts.total, 3);
@@ -111,8 +107,8 @@ test('recursively nests beyond depth three while capping indentDepth at three', 
     session({id: 'd5', delegated: true, parent: 'd4'}),
   ];
   const index = indexDelegatedSessions(rows, null);
-  const rendered = collectRenderedIds([], [], rows);
-  const [root] = buildSectionNodes(rows, index, rendered, null, true);
+  const {recent: [root], order} = sidebarSections({pinned: [], projects: [], recent: rows}, index, null, search);
+  assert.deepEqual(order, rows.map(row => row.id));
 
   const chain: {id: string; depth: number; indentDepth: number}[] = [];
   let current = root;
@@ -148,8 +144,8 @@ test('bubbles urgency Needs you > Running > Done and keeps counts when showDeleg
 
   const all = [parent, doneChild, runningChild, waitingGrandchild];
   const index = indexDelegatedSessions(all, null);
-  const rendered = collectRenderedIds([], [], [parent]);
-  const [hidden] = buildSectionNodes([parent], index, rendered, null, false);
+  const {recent: [hidden]} = sidebarSections({pinned: [], projects: [], recent: [parent]}, index, null,
+    {...search, showDelegated: false});
 
   assert.deepEqual(hidden.children, []);
   assert.deepEqual(hidden.counts, {total: 3, waiting: 1, working: 1, done: 1});
@@ -176,4 +172,30 @@ test('defaults collapsed once all children finish and respects persisted expansi
   assert.equal(isDelegatedExpanded('p-unset', finished, persisted, false), false);
   assert.equal(isDelegatedExpanded('p-unset', running, persisted, false), true);
   assert.equal(isDelegatedExpanded('p-closed', finished, persisted, true), true);
+});
+
+test('each sidebar uses the same visible rows for rendering, search and shortcut order', () => {
+  const parent = session({id: 'parent', project: 'Garden'});
+  const child = session({id: 'child', project: 'Garden', delegated: true, parent: parent.id, waiting: true});
+  const nested = session({id: 'nested', project: 'Garden', delegated: true, parent: child.id});
+  const rows = [nested, child, parent];
+  const group = {project: 'Garden', rows, open: true, active: true};
+  const sections = {pinned: [session({id: 'pin'})], projects: [group], recent: [session({id: 'tail'})]};
+  const index = indexDelegatedSessions(rows, null);
+  const collapsed = {...search, searching: false, expanded: new Map([[parent.id, false]])};
+  const primary = sidebarSections(sections, index, null, collapsed);
+  const detached = sidebarSections(sections, index, null, {...collapsed, expanded: new Map()});
+  assert.deepEqual(primary.order, ['pin', 'parent', 'tail']);
+  assert.equal(primary.projects[0].nodes[0].open, false);
+  assert.deepEqual(primary.projects[0].nodes[0].children, []);
+  assert.deepEqual(detached.order, ['pin', 'parent', 'child', 'tail']);
+  assert.deepEqual(detached.projects[0].nodes[0].children.map(node => node.row.id), ['child']);
+  assert.deepEqual(sidebarSections(sections, index, null, {...collapsed, searching: true}).order,
+    ['pin', 'parent', 'child', 'nested', 'tail']);
+  assert.deepEqual(sidebarSections(sections, index, null, {...collapsed, showProjects: false}).order, ['pin', 'tail']);
+  assert.deepEqual(sidebarSections({...sections, projects: [{...group, open: false}]}, index, null, collapsed).order,
+    ['pin', 'tail']);
+  const mobile = sidebarSections(sections, index, null, {...collapsed, expanded: undefined});
+  assert.deepEqual(mobile.order, ['pin', 'nested', 'child', 'parent', 'tail']);
+  assert.ok(mobile.projects[0].nodes.every(node => node.open === undefined && node.counts.total === 0));
 });

@@ -1,4 +1,5 @@
 import type {SessionRow} from '../../../app/shared/api';
+import type {SessionSections} from '../../sessions/renderer/api';
 
 export const MAX_DELEGATED_DEPTH = 3;
 const DELEGATED_EXPANDED_KEY = 'omgui.sidebar.delegatedExpanded';
@@ -17,6 +18,7 @@ export interface SessionTreeNode {
   depth: number;
   indentDepth: number;
   children: SessionTreeNode[];
+  open: boolean | undefined;
   counts: DelegatedCounts;
   childUrgency: SessionUrgency | undefined;
   isOrphan: boolean;
@@ -155,55 +157,58 @@ export function indexDelegatedSessions(
   return {parentOf, childrenByParent, countsByParent, urgencyByParent};
 }
 
-export function collectRenderedIds(
-  pinned: readonly SessionRow[],
-  projects: readonly {rows: readonly SessionRow[]}[],
-  recent: readonly SessionRow[],
-): Set<string> {
-  const ids = new Set<string>();
-  for (const row of pinned) ids.add(row.id);
-  for (const group of projects) {
-    for (const row of group.rows) ids.add(row.id);
-  }
-  for (const row of recent) ids.add(row.id);
-  return ids;
-}
-
-export function buildSectionNodes(
-  sectionRows: readonly SessionRow[],
-  index: DelegatedIndex,
-  renderedIds: ReadonlySet<string>,
+export function sidebarSections(
+  sections: SessionSections,
+  index: DelegatedIndex | undefined,
   pins: ReadonlySet<string> | null,
-  showDelegated: boolean,
-): SessionTreeNode[] {
-  function buildNode(row: SessionRow, depth: number, isOrphan: boolean): SessionTreeNode {
+  {showDelegated, showProjects, searching, expanded}: {
+    showDelegated: boolean; showProjects: boolean; searching: boolean; expanded?: ReadonlyMap<string, boolean>;
+  },
+) {
+  const order: string[] = [];
+  const matched = index && expanded ? new Set<string>() : undefined;
+  if (matched) {
+    for (const row of sections.pinned) matched.add(row.id);
+    for (const project of sections.projects) for (const row of project.rows) matched.add(row.id);
+    for (const row of sections.recent) matched.add(row.id);
+  }
+
+  function buildNode(row: SessionRow, depth: number): SessionTreeNode {
+    order.push(row.id);
     const isPinned = pins?.has(row.id) === true;
-    const direct = showDelegated ? index.childrenByParent.get(row.id) : undefined;
-    const visibleChildren = direct?.filter(child => renderedIds.has(child.id) && !pins?.has(child.id)) ?? [];
-    const children = visibleChildren.map(child => buildNode(child, depth + 1, false));
-    const counts = index.countsByParent.get(row.id) ?? emptyCounts;
-    const childUrgency = index.urgencyByParent.get(row.id);
+    const direct = matched && showDelegated ? index?.childrenByParent.get(row.id) : undefined;
+    const children = direct?.filter(child => matched?.has(child.id) && !pins?.has(child.id)) ?? [];
+    const summaries = expanded !== undefined || !showDelegated ? index : undefined;
+    const counts = summaries?.countsByParent.get(row.id) ?? emptyCounts;
+    const open = children.length && expanded ? isDelegatedExpanded(row.id, counts, expanded, searching) : undefined;
     return {
       row,
       depth,
       indentDepth: Math.min(depth, MAX_DELEGATED_DEPTH),
-      children,
+      open,
+      children: open ? children.map(child => buildNode(child, depth + 1)) : [],
       counts,
-      childUrgency,
-      isOrphan,
+      childUrgency: summaries?.urgencyByParent.get(row.id),
+      isOrphan: depth === 0 && row.delegated === true && !isPinned,
       isPinned,
     };
   }
 
-  const nodes: SessionTreeNode[] = [];
-  for (const row of sectionRows) {
-    const isPinned = pins?.has(row.id) === true;
-    const parentId = index.parentOf.get(row.id);
-    if (!isPinned && parentId !== undefined && renderedIds.has(parentId)) continue;
-    const isOrphan = row.delegated === true && !isPinned;
-    nodes.push(buildNode(row, 0, isOrphan));
+  function roots(rows: SessionRow[]) {
+    const nodes: SessionTreeNode[] = [];
+    for (const row of rows) {
+      const parent = matched && index?.parentOf.get(row.id);
+      if (parent === undefined || !matched?.has(parent)) nodes.push(buildNode(row, 0));
+    }
+    return nodes;
   }
-  return nodes;
+
+  return {
+    pinned: roots(sections.pinned),
+    projects: showProjects ? sections.projects.map(group => ({...group, nodes: group.open ? roots(group.rows) : []})) : [],
+    recent: roots(sections.recent),
+    order,
+  };
 }
 
 export function loadDelegatedExpanded(): Map<string, boolean> {

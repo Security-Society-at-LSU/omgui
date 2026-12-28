@@ -8,7 +8,7 @@ function* visibleSessions({pinned, projects, recent}: SessionSections) {
 
 export function sessionDestination(
   sections: SessionSections, selection: string | null, command: NavigationCommand, project?: string | null,
-  displayed?: Iterable<string>,
+  order: Iterable<string> = visibleSessions(sections),
 ): string | null | undefined {
   if (command === 'session.new') return null;
   if (command === 'project.next' || command === 'project.previous') {
@@ -20,7 +20,6 @@ export function sessionDestination(
   }
   let first: string | undefined;
   let last: string | undefined;
-  const order = displayed ?? visibleSessions(sections);
   for (const id of order) {
     first ??= id;
     if (command === 'session.first') break;
