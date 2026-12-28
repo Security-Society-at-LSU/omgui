@@ -1,28 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { rename, writeFile } from "node:fs/promises";
+import { readPrivateFile, replacePrivateFile } from "../../../app/host/api";
 import type { LayoutState, LoadedLayout } from "../shared/api";
 import type { RepairedLayout } from "../shared/wiring";
 
 type LayoutFile = { dataDir: string; path: string; maxBytes: number; parse(bytes: Uint8Array): RepairedLayout | null };
-
-async function readLayoutFile(path: string, maxBytes: number): Promise<Buffer | null> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return null;
-    const bytes = Buffer.allocUnsafe(stat.size + 1);
-    let length = 0;
-    while (length < bytes.length) {
-      const { bytesRead } = await file.read(bytes, length, bytes.length - length);
-      if (!bytesRead) break;
-      length += bytesRead;
-    }
-    return length === bytes.length ? null : bytes.subarray(0, length);
-  } finally {
-    await file.close();
-  }
-}
 
 function backupPath(path: string, reason: string): string {
   return `${path}.${reason}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
@@ -53,7 +35,7 @@ async function keepCopy(path: string, bytes: Uint8Array): Promise<string | null>
 export async function loadLayout({ dataDir, path, maxBytes, parse }: LayoutFile): Promise<LoadedLayout> {
   let bytes: Buffer | null = null;
   try {
-    bytes = await readLayoutFile(path, maxBytes);
+    bytes = await readPrivateFile(path, maxBytes, data => data);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { layout: null, recovery: null };
     console.warn("Unable to read the Electron layout:", error);
@@ -68,20 +50,6 @@ export async function loadLayout({ dataDir, path, maxBytes, parse }: LayoutFile)
   return { layout: parsed.layout, recovery: { kind: "repaired", backup } };
 }
 
-export async function saveLayout(dataDir: string, path: string, layout: LayoutState): Promise<void> {
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temp, "wx", 0o600);
-  try {
-    try {
-      await file.writeFile(JSON.stringify(layout));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
-  }
+export function saveLayout(dataDir: string, path: string, layout: LayoutState): Promise<void> {
+  return replacePrivateFile(dataDir, path, "sync", () => JSON.stringify(layout));
 }

@@ -1,5 +1,57 @@
+import {randomUUID} from 'node:crypto';
+import {constants} from 'node:fs';
+import {mkdir, open, rename, rm} from 'node:fs/promises';
 import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
 import type {Request} from '../shared/request';
+
+export async function readPrivateFile<T>(
+  path: string,
+  maxBytes: number,
+  read: (bytes: Buffer) => T,
+  oversized?: () => void,
+): Promise<T | null> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) {
+      if (stat.size > maxBytes) oversized?.();
+      return null;
+    }
+    const bytes = Buffer.allocUnsafe(stat.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const {bytesRead} = await file.read(bytes, length, bytes.length - length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return length === bytes.length ? null : read(bytes.subarray(0, length));
+  } finally {
+    await file.close();
+  }
+}
+
+export async function replacePrivateFile(
+  dataDir: string,
+  path: string,
+  durability: 'sync' | 'close',
+  contents: () => string | Buffer,
+): Promise<void> {
+  await mkdir(dataDir, {recursive: true, mode: 0o700});
+  const temp = `${path}.${randomUUID()}.tmp`;
+  const file = await open(temp, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(contents());
+      if (durability === 'sync') await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temp, path);
+  } catch (error) {
+    await rm(temp, {force: true});
+    throw error;
+  }
+}
 
 export interface Confirmation {title: string; message: string; detail: string; button: string}
 export type ShowConfirmation = (window: BrowserWindow, options: MessageBoxOptions) => Promise<MessageBoxReturnValue>;

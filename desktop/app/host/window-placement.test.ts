@@ -768,3 +768,33 @@ test('a failed placement replacement cleans up and the next bounded snapshot sti
     assert.equal(warnings.length, 1);
   });
 });
+
+test('an oversized placement file reports its limit and a malformed byte stream fails closed', async () => {
+  await withTempDir(async dir => {
+    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
+    const warnings: string[] = [];
+    const controller = createWindowPlacement({
+      parseStoredTileKey,
+      dataDir: dir,
+      screen: makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]),
+      warn: message => warnings.push(message),
+    });
+    const data = JSON.stringify({version: 1, profiles: {default: {
+      main: {bounds: {x: 100, y: 60, width: 960, height: 640}, maximized: false},
+    }}});
+    await writeFile(filePath, data.padEnd(MAX_WINDOW_PLACEMENT_BYTES + 1));
+    await controller.load();
+    assert.equal(controller.hasSavedPlacement(MAIN_WINDOW_TILE_KEY), false);
+    assert.deepEqual(warnings, ['Window placement file exceeds size limit; ignoring saved placement.']);
+    const invalid = Buffer.from(data.replace('"default"', '"invalid"'));
+    invalid[invalid.indexOf('invalid')] = 0xff;
+    await writeFile(filePath, invalid);
+    await controller.load();
+    assert.equal(controller.hasSavedPlacement(MAIN_WINDOW_TILE_KEY), false);
+    assert.equal(warnings[1], 'Unable to read window placement:');
+    await writeFile(filePath, data.padEnd(MAX_WINDOW_PLACEMENT_BYTES));
+    await controller.load();
+    assert.equal(controller.hasSavedPlacement(MAIN_WINDOW_TILE_KEY), true);
+    assert.equal(warnings.length, 2);
+  });
+});

@@ -1,8 +1,6 @@
 import {windowSizeFloor} from './platform';
 import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
-import {randomUUID} from 'node:crypto';
-import {constants} from 'node:fs';
-import {mkdir, open, rename, rm} from 'node:fs/promises';
+import {readPrivateFile, replacePrivateFile} from './api';
 import {join} from 'node:path';
 
 export const WINDOW_PLACEMENT_FILE = 'electron-window-placement.json';
@@ -342,28 +340,11 @@ function boundStoreToByteLimit(
 
 async function readPlacementFile(filePath: string, parseStoredTileKey: TileKeyParser, warn: (message: string, error?: unknown) => void): Promise<Map<string, Map<string, WindowPlacement>>> {
   try {
-    const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_WINDOW_PLACEMENT_BYTES) {
-        if (stat.size > MAX_WINDOW_PLACEMENT_BYTES) {
-          warn('Window placement file exceeds size limit; ignoring saved placement.');
-        }
-        return new Map();
-      }
-      const bytes = Buffer.allocUnsafe(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const {bytesRead} = await file.read(bytes, length, bytes.length - length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      if (length === bytes.length) return new Map();
-      const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes.subarray(0, length));
+    const entries = await readPrivateFile(filePath, MAX_WINDOW_PLACEMENT_BYTES, bytes => {
+      const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
       return parseWindowPlacementStore(JSON.parse(text), parseStoredTileKey);
-    } finally {
-      await file.close();
-    }
+    }, () => warn('Window placement file exceeds size limit; ignoring saved placement.'));
+    return entries ?? new Map();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       warn('Unable to read window placement:', error);
@@ -382,21 +363,7 @@ export async function writePlacementFile(
   if (snapshot.byteLength > limit) {
     throw new RangeError('Window placement exceeds maximum size');
   }
-  await mkdir(dataDir, {recursive: true, mode: 0o700});
-  const temp = `${filePath}.${randomUUID()}.tmp`;
-  const file = await open(temp, 'wx', 0o600);
-  try {
-    try {
-      await file.writeFile(snapshot);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, filePath);
-  } catch (error) {
-    await rm(temp, {force: true});
-    throw error;
-  }
+  return replacePrivateFile(dataDir, filePath, 'sync', () => snapshot);
 }
 
 export function createWindowPlacement(options: WindowPlacementOptions) {

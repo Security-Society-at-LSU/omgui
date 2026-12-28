@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import '../../../app/composition/extensions';
 import { MAX_LAYOUT_BYTES, parseStoredLayout } from '../../../app/composition/ipc';
-import { loadLayout as loadLayoutFile } from './layoutFile';
+import { loadLayout as loadLayoutFile, saveLayout } from './layoutFile';
 
 const loadLayout = (dataDir: string, path: string) => loadLayoutFile({ dataDir, path, maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout });
 
@@ -61,4 +61,34 @@ test('a repaired layout keeps the original file and saves the repair once', asyn
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), layout);
   assert.deepEqual(await loadLayout(dir, path), { layout, recovery: null });
   assert.equal((await readdir(dir)).length, 2);
+});
+
+test('an over-limit layout is moved aside with every byte intact before parsing', async t => {
+  const original = JSON.stringify(layout);
+  const { dir, path } = await layoutFile(t, original);
+  const { recovery } = await loadLayoutFile({
+    dataDir: dir,
+    path,
+    maxBytes: Buffer.byteLength(original) - 1,
+    parse: () => assert.fail('oversized layout reached the parser'),
+  });
+  assert.equal(recovery?.kind, 'unreadable');
+  assert.ok(recovery.backup);
+  assert.equal(await readFile(recovery.backup, 'utf8'), original);
+  assert.deepEqual(await readdir(dir), [basename(recovery.backup)]);
+});
+
+test('failure while encoding a layout retains the old file and removes the temporary', async t => {
+  const original = JSON.stringify(layout);
+  const { dir, path } = await layoutFile(t, original);
+  const broken = {
+    root: { type: 'pane' as const, id: 'main', tabs: ['chat' as const], active: 'chat' as const },
+    focus: 'main',
+    locked: false,
+    maximized: null,
+    toJSON() { throw new Error('layout encoding failed'); },
+  };
+  await assert.rejects(saveLayout(dir, path, broken), /layout encoding failed/);
+  assert.equal(await readFile(path, 'utf8'), original);
+  assert.deepEqual(await readdir(dir), [basename(path)]);
 });
