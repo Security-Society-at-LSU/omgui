@@ -1,8 +1,8 @@
-export interface FilesApi {
-  listProjectFiles(session: string, segments: string[], project: string): Promise<ProjectDirectoryResult>;
-  readProjectFile(session: string, segments: string[], project: string | undefined): Promise<ProjectFileResult>;
-  searchProjectFiles(session: string, query: string, project: string): Promise<ProjectFileSearchResult>;
-}
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
+import {parseSessionId} from '../../../app/shared/sessionId';
+import {parseProjectName} from '../../../app/shared/projectName';
+
+export type FilesApi = ApiFor<typeof filesRequests>;
 
 interface ProjectFileEntry {
   name: string;
@@ -35,7 +35,7 @@ export function isProjectFileSearchQuery(value: unknown): value is string {
     encoder.encode(value).length <= 1024;
 }
 
-export function isProjectFilePath(value: unknown): value is string[] {
+function isProjectFilePath(value: unknown): value is string[] {
   if (!Array.isArray(value) || value.length > 64) return false;
   let bytes = 0;
   for (const segment of value) {
@@ -61,3 +61,23 @@ export function parseTranscriptFileLink(href: string): string[] | undefined {
   }
   return isProjectFilePath(segments) ? segments : undefined;
 }
+
+function filePath(segments: unknown) {
+  if (!isProjectFilePath(segments)) throw new TypeError('Invalid project file path');
+  return segments;
+}
+
+export const filesRequests = defineRequests({
+  listProjectFiles: request<ProjectDirectoryResult, [session: string, segments: string[], project: string]>(3, ([session, segments, project]) =>
+    [parseSessionId(session), filePath(segments), parseProjectName(project)]),
+  readProjectFile: request<ProjectFileResult, [session: string, segments: string[], project: string | undefined]>(3,
+    ([session, segments, project]) => {
+    const path = filePath(segments);
+    if (!path.length) throw new TypeError('Choose a project file');
+    return [parseSessionId(session), path, project === undefined ? undefined : parseProjectName(project)];
+  }),
+  searchProjectFiles: request<ProjectFileSearchResult, [session: string, query: string, project: string]>(3, ([session, query, project]) => {
+    if (!isProjectFileSearchQuery(query)) throw new TypeError('Invalid project file search query');
+    return [parseSessionId(session), query, parseProjectName(project)];
+  }),
+});

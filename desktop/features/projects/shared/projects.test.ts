@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {parseProjectOverview, parseProjectSummaries} from './projects';
-import {projectsRequests} from './wiring';
+import {projectsRequests} from './api';
 
 test('project request parsers validate names, settings edits, new projects and context toggles', () => {
   assert.deepEqual(projectsRequests.listProjects.parse([]), []);
@@ -17,64 +17,37 @@ test('project request parsers validate names, settings edits, new projects and c
   assert.throws(() => projectsRequests.setProjectFolder.parse(['Orchard', '/tmp/other']), /expects 1 arguments/);
 
   const token = '0123456789abcdef0123456789abcdef';
-  assert.deepEqual(projectsRequests.createProject.parse([{
-    name: '  Orchard  ',
-    token,
-    instructions: 'Keep tests deterministic.',
-  }]), [{
-    name: 'Orchard',
-    token,
-    instructions: 'Keep tests deterministic.',
-  }]);
-  assert.throws(() => projectsRequests.createProject.parse([{
-    name: 'Orchard',
-    folder: '/work/orchard',
-    instructions: 'ok',
-  }]), /Invalid new project input/);
-  assert.throws(() => projectsRequests.createProject.parse([{
-    name: 'Orchard',
-    token,
-    instructions: 'ok',
-    extra: true,
-  }]), /Invalid new project input/);
-  assert.throws(() => projectsRequests.createProject.parse([{
-    name: 'Orchard\n',
-    token,
-    instructions: '',
-  }]), /Invalid project name/);
-  assert.throws(() => projectsRequests.createProject.parse([{
-    name: 'Orchard',
-    token: 'bad-token',
-    instructions: '',
-  }]), /Invalid project folder selection/);
+  const project = {name: 'Orchard', token, instructions: 'Keep tests deterministic.'};
+  assert.deepEqual(projectsRequests.createProject.parse([{...project, name: '  Orchard  '}]), [project]);
+  for (const input of [
+    {name: project.name, folder: '/work/orchard', instructions: 'ok'},
+    {...project, instructions: 'ok', extra: true},
+  ]) {
+    assert.throws(() => projectsRequests.createProject.parse([input]), /Invalid new project input/);
+  }
+  assert.throws(() => projectsRequests.createProject.parse([{...project, name: 'Orchard\n', instructions: ''}]),
+    /Invalid project name/);
+  assert.throws(() => projectsRequests.createProject.parse([{...project, token: 'bad-token', instructions: ''}]),
+    /Invalid project folder selection/);
 
   const revision = 'a'.repeat(64);
   const settings = {instructions: '', pinned: [], digestModel: null};
   assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', settings]), /Invalid project settings/);
   assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', {...settings, revision: 'bad'}]), /revision/);
+  const edit = {revision, instructions: 'Rule 1', pinned: [], digestModel: null};
   assert.deepEqual(projectsRequests.saveProjectSettings.parse(['Orchard', {
-    revision,
-    instructions: 'Rule 1',
+    ...edit,
     pinned: [{path: ' README.md ', note: ' Start here '}, {path: 'Cargo.toml'}],
     digestModel: '  @smol  ',
   }]), ['Orchard', {
-    revision,
-    instructions: 'Rule 1',
+    ...edit,
     pinned: [{path: 'README.md', note: 'Start here'}, {path: 'Cargo.toml'}],
     digestModel: '@smol',
   }]);
-  assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', {
-    revision,
-    instructions: 'Rule 1',
-    pinned: [{path: '   '}],
-    digestModel: null,
-  }]), /Invalid pinned file path/);
-  assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', {
-    revision,
-    instructions: 'Rule 1',
-    pinned: [],
-    digestModel: '@smol\n',
-  }]), /Invalid digest model/);
+  assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', {...edit, pinned: [{path: '   '}]}]),
+    /Invalid pinned file path/);
+  assert.throws(() => projectsRequests.saveProjectSettings.parse(['Orchard', {...edit, digestModel: '@smol\n'}]),
+    /Invalid digest model/);
 
   assert.deepEqual(projectsRequests.setProjectSessionIncluded.parse(['s-1', false]), ['s-1', false]);
   assert.throws(() => projectsRequests.setProjectSessionIncluded.parse(['../s-1', true]), /Invalid session ID/);
@@ -82,14 +55,11 @@ test('project request parsers validate names, settings edits, new projects and c
 });
 
 test('project response parsers accept valid summaries and overviews and reject malformed JSON', () => {
-  const summaries = parseProjectSummaries(JSON.stringify([
+  const summaries = [
     {name: 'Orchard', cwd: '/work/orchard', sessions: 2, lastActive: 1_700_000_000_000},
     {name: 'Scratch', cwd: null, sessions: 0, lastActive: 0},
-  ]));
-  assert.deepEqual(summaries, [
-    {name: 'Orchard', cwd: '/work/orchard', sessions: 2, lastActive: 1_700_000_000_000},
-    {name: 'Scratch', cwd: null, sessions: 0, lastActive: 0},
-  ]);
+  ];
+  assert.deepEqual(parseProjectSummaries(JSON.stringify(summaries)), summaries);
   assert.throws(() => parseProjectSummaries('{}'), /Expected a project summary array/);
   assert.throws(() => parseProjectSummaries(JSON.stringify([{name: 'Orchard', cwd: null, sessions: -1, lastActive: 0}])),
     /Invalid project summary at index 0/);

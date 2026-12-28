@@ -13,8 +13,7 @@
     "features/updates/renderer/client.ts",
     "features/updates/renderer/updatesState.ts",
     "features/updates/renderer/wiring.ts",
-    "features/updates/shared/updates.ts",
-    "features/updates/shared/wiring.ts"
+    "features/updates/shared/updates.ts"
   ],
   "references": [
     {

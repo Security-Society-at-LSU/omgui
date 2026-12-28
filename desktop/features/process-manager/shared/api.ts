@@ -1,8 +1,9 @@
 import {type Decoded, int, hexToken, oneOf, project, plainRecord, flag} from '../../../app/shared/validation';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 const MAX_GROUP_ID = '18446744073709551615';
 const MAX_GROUPS = 256;
-export const MAX_TRUSTED_WORKSPACES = 256;
+const MAX_TRUSTED_WORKSPACES = 256;
 const MAX_TEXT_LENGTH = 4_096;
 
 export type WorkloadOwner =
@@ -21,17 +22,7 @@ export type RustSharingStatus = Decoded<typeof rustSharingFields> & {
   environmentOverride: boolean;
 };
 
-export interface ProcessManagerApi {
-  processManagerSnapshot(): Promise<WorkloadSnapshot>;
-  processManagerRustStatus(): Promise<RustSharingStatus>;
-  processManagerRustTrust(): Promise<void>;
-  processManagerRustRevoke(workspaceIndex: number): Promise<void>;
-  processManagerInterrupt(groupId: string): Promise<void>;
-  processManagerPause(groupId: string): Promise<void>;
-  processManagerResume(groupId: string): Promise<void>;
-  processManagerRequestStop(groupId: string): Promise<WorkloadStopTicket>;
-  processManagerConfirmStop(groupId: string, ticket: string): Promise<void>;
-}
+export type ProcessManagerApi = ApiFor<typeof processManagerRequests>;
 
 function counter(value: unknown, label: string) {
   return int(value, 0, Infinity, label);
@@ -234,3 +225,42 @@ export const memorySampleFields = {
 };
 
 export const processGestures = {'process-manager': ['processManagerRustTrust', 'processManagerRustRevoke']} as const;
+
+const workload = 'Controlling a workload requires a user gesture.';
+
+export const processManagerRequests = defineRequests({
+  processManagerSnapshot: request<WorkloadSnapshot>(0, () => []),
+  processManagerRustStatus: request<RustSharingStatus>(0, () => []),
+  processManagerRustTrust: request<void>(0, () => []),
+  processManagerRustRevoke: request<void, [workspaceIndex: number]>(1, ([index]) => [
+    int(index, 0, MAX_TRUSTED_WORKSPACES - 1, 'trusted workspace index'),
+  ]),
+  processManagerInterrupt: request<void, [groupId: string]>(1, ([groupId]) => [
+    parseWorkloadGroupId(groupId),
+  ]),
+  processManagerPause: request<void, [groupId: string]>(1, ([groupId]) => [
+    parseWorkloadGroupId(groupId),
+  ]),
+  processManagerResume: request<void, [groupId: string]>(1, ([groupId]) => [
+    parseWorkloadGroupId(groupId),
+  ]),
+  processManagerRequestStop: request<WorkloadStopTicket, [groupId: string]>(1, ([groupId]) => [
+    parseWorkloadGroupId(groupId),
+  ]),
+  processManagerConfirmStop: request<void, [groupId: string, ticket: string]>(2, ([groupId, ticket]) => [
+    parseWorkloadGroupId(groupId),
+    parseStopTicket(ticket),
+  ]),
+}, {
+  activation: {
+    processManagerInterrupt: workload,
+    processManagerPause: workload,
+    processManagerResume: workload,
+    processManagerRequestStop: workload,
+    processManagerConfirmStop: workload,
+  },
+  gesture: {
+    processManagerRustTrust: 'Changing Rust sharing trust requires a user gesture.',
+    processManagerRustRevoke: 'Changing Rust sharing trust requires a user gesture.',
+  },
+});

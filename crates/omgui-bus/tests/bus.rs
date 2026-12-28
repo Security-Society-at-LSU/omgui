@@ -147,6 +147,24 @@ fn torn_tails_are_cut_and_other_damage_is_refused() {
 }
 
 #[test]
+fn a_valid_checkpoint_missing_the_tail_target_retries_the_original_history() {
+    let patches = history(5);
+    let (dir, store, _) = store(0, &patches[..3]);
+    let journal = store.open("s").unwrap();
+    let mut unrelated = replay(&patches, 2);
+    unrelated.commit(Draft::set(NodeId(1), attr::TITLE, "Other"), 1_700_000_000_002).unwrap();
+    journal.write_snapshot(&unrelated).unwrap();
+    assert!(snapshot_path(dir.path(), 3).exists());
+    assert!(unrelated.apply(&patches[3]).is_err());
+    for patch in &patches[3..] { journal.append(patch).unwrap(); }
+    journal.close().unwrap();
+    let expected = replay(&patches, 5);
+    assert_eq!(store.read("s").unwrap(), expected);
+    assert_eq!(store.read_with_lineage("s").unwrap().0, expected);
+    assert_eq!(store.open("s").unwrap().load_at(4).unwrap(), replay(&patches, 4));
+}
+
+#[test]
 fn damaged_snapshots_fall_back_to_older_ones_then_to_a_full_replay() {
     let flip_body = |s: &PathBuf| flip(s, fs::metadata(s).unwrap().len() - 1);
     type Damage<'a> = &'a (dyn Fn(&[PathBuf]) + 'a);

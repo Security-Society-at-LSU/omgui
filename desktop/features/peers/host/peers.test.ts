@@ -3,7 +3,7 @@ import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Owners} from '../../../app/host/api';
 import type {Request} from '../../../app/shared/request';
-import {peersRequests} from '../shared/wiring';
+import {peersRequests} from '../shared/api';
 import {registerPeers, tailscaleLoginUrl, type PeersNative} from './peers';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -135,18 +135,18 @@ test('parallel owners hold independent native screens and release once per owner
   assert.deepEqual(released, [firstToken, secondToken]);
 });
 
+const key = 'a'.repeat(64);
+const tokenGrant = (resource: string) => ({
+  peer: key, resource, permission: 'view', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false,
+});
+
 test('peer keys reach the host clipboard through the registered handler', async () => {
-  const key = 'a'.repeat(64);
   const {clipboard, call} = harness({});
   await call('peersCopyKey', key);
   assert.deepEqual(clipboard, [key]);
 });
 
 test('a grant may only share the single, window-bound folder picker result', async () => {
-  const key = 'a'.repeat(64);
-  const tokenGrant = (resource: string) => ({
-    peer: key, resource, permission: 'view', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false,
-  });
   const issueGrant = mock.fn(async (_dataDir: string, _owner: string, _input: string, _folder: string | null) => idleSnapshot);
   const {call, callFrom, window} = harness({peersIssueGrant: issueGrant});
 
@@ -181,14 +181,11 @@ test('a grant may only share the single, window-bound folder picker result', asy
 test('a picker token expires without ever reaching the native layer', async () => {
   mock.timers.enable({apis: ['Date'], now: 1_000});
   try {
-    const key = 'a'.repeat(64);
     const issueGrant = mock.fn(async () => idleSnapshot);
     const {call} = harness({peersIssueGrant: issueGrant});
     const picked = await call('peersChooseFolder') as {token: string};
     mock.timers.tick(10 * 60_000 + 1);
-    await assert.rejects(call('peersIssueGrant', {
-      peer: key, resource: picked.token, permission: 'view', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false,
-    }), /Choose a folder to share first/);
+    await assert.rejects(call('peersIssueGrant', tokenGrant(picked.token)), /Choose a folder to share first/);
     assert.equal(issueGrant.mock.callCount(), 0);
   } finally {
     mock.timers.reset();

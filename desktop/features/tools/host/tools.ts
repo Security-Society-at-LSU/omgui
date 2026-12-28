@@ -1,10 +1,11 @@
 import {dialog, type BrowserWindow} from 'electron';
-import {toolsRequests as requests} from '../shared/wiring';
-import type {
-  AuditRow, FormResult, HostLimits, HostLimitsResult, HostPrompt, ImportResult, ImportScan, PluginDetails,
-  PluginListing, PluginOutcome, PluginPreview, SandboxRunDetail, SandboxSettings, SandboxSnapshot, ToolsSnapshot,
+import {
+  toolsRequests as requests, type AuditRow, type FormResult, type HostLimits, type HostLimitsResult,
+  type HostPrompt, type ImportResult, type ImportScan, type PluginDetails, type PluginListing,
+  type PluginOutcome, type PluginPreview, type SandboxRunDetail, type SandboxSettings,
+  type SandboxSnapshot, type ToolsSnapshot,
 } from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import {windowDialogs, type Confirmation, type DesktopHandle} from '../../../app/host/api';
 import {addPlan, cancelPlan, claimPlan, prunePlans, type PendingPlan} from './toolsPlans';
 
 const AGY_MARKETPLACE = 'https://antigravity.google/docs/marketplace/#browse-marketplace-plugins';
@@ -41,8 +42,6 @@ export const TOOLS_NATIVE_EXPORTS = [
   'toolsPluginDetails', 'toolsPluginPreview', 'toolsPluginCancel', 'toolsPluginRun', 'sandboxSnapshot', 'sandboxSave',
   'sandboxRunDetail', 'sandboxRunApply',
 ] as const satisfies readonly (keyof ToolsNative)[];
-
-interface Confirmation {title: string; message: string; detail: string; button: string}
 
 function dialogText(text: string): string {
   return text.replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu, ' ');
@@ -145,7 +144,7 @@ function json<T>(source: string): T {
 const PLAN_TTL_MS = 5 * 60_000;
 
 export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDir: string, openExternal: (url: string) => Promise<void>): void {
-  const prompting = new WeakSet<BrowserWindow>();
+  const {confirm} = windowDialogs('A tools dialog is already open', (window, options) => dialog.showMessageBox(window, options));
   const plans = new WeakMap<BrowserWindow, Map<number, PendingPlan<PluginPreview>>>();
 
   function surfacePlans(window: BrowserWindow): Map<number, PendingPlan<PluginPreview>> {
@@ -161,23 +160,8 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     for (const id of ids) void native.toolsPluginCancel(dataDir, id).catch(() => {});
   }
 
-  async function confirm(window: BrowserWindow, confirmation: Confirmation): Promise<boolean> {
-    if (prompting.has(window)) throw new Error('A tools dialog is already open');
-    const frame = window.webContents.mainFrame;
-    prompting.add(window);
-    try {
-      const answer = await dialog.showMessageBox(window, {
-        type: 'warning', title: confirmation.title, message: confirmation.message, detail: confirmation.detail,
-        buttons: ['Cancel', confirmation.button], defaultId: 0, cancelId: 0, noLink: true,
-      });
-      return answer.response === 1 && !window.isDestroyed() && !window.webContents.isDestroyed() && window.webContents.mainFrame === frame;
-    } finally {
-      prompting.delete(window);
-    }
-  }
-
   handle(requests.toolsSnapshot, async (_window, project, harness) =>
-    json<ToolsSnapshot>(await native.toolsSnapshot(dataDir, project, harness ?? undefined)));
+    json<ToolsSnapshot>(await native.toolsSnapshot(dataDir, project, harness ?? undefined)), {web: true});
   handle(requests.toolsSetEnabled, (_window, project, tools, enabled) =>
     native.toolsSetEnabled(dataDir, project, JSON.stringify(tools), enabled));
   handle(requests.toolsServerAction, async (window, name, action) => {
@@ -202,7 +186,7 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     const notice = await native.toolsSaveLimits(dataDir, alias, JSON.stringify(limits));
     return {status: 'saved', notice: notice ?? null};
   });
-  handle(requests.toolsAudit, async (_window, alias) => json<AuditRow[]>(await native.toolsAudit(dataDir, alias)));
+  handle(requests.toolsAudit, async (_window, alias) => json<AuditRow[]>(await native.toolsAudit(dataDir, alias)), {web: true});
   handle(requests.toolsHostPrompts, async () => json<HostPrompt[]>(await native.toolsHostPrompts(dataDir)));
   handle(requests.toolsAnswerHostPrompt, async (window, id, value) => {
     const prompts = json<HostPrompt[]>(await native.toolsHostPrompts(dataDir));
@@ -212,9 +196,9 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     await native.toolsAnswerHostPrompt(dataDir, String(id), value);
   });
   handle(requests.toolsPlugins, async (_window, harness, project, available) =>
-    json<PluginListing>(await native.toolsPlugins(dataDir, harness, project, available)));
+    json<PluginListing>(await native.toolsPlugins(dataDir, harness, project, available)), {web: true});
   handle(requests.toolsPluginDetails, async (_window, harness, project, plugin, scope) =>
-    json<PluginDetails>(await native.toolsPluginDetails(dataDir, harness, project, plugin, scope ?? undefined)));
+    json<PluginDetails>(await native.toolsPluginDetails(dataDir, harness, project, plugin, scope ?? undefined)), {web: true});
   handle(requests.toolsPluginPreview, async (window, project, action) => {
     const plansForWindow = surfacePlans(window);
     dropNative(prunePlans(plansForWindow, Date.now()));
@@ -244,13 +228,13 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     return json<PluginOutcome>(await native.toolsPluginRun(dataDir, id));
   });
   handle(requests.toolsOpenAgyMarketplace, () => openExternal(AGY_MARKETPLACE));
-  handle(requests.sandboxSnapshot, async (_window, recheck) => json<SandboxSnapshot>(await native.sandboxSnapshot(dataDir, recheck)));
+  handle(requests.sandboxSnapshot, async (_window, recheck) => json<SandboxSnapshot>(await native.sandboxSnapshot(dataDir, recheck)), {web: true});
   handle(requests.sandboxSave, async (window, settings, revision) => {
     if (!await confirm(window, sandboxConfirmation(settings))) return false;
     await native.sandboxSave(dataDir, JSON.stringify(settings), revision);
     return true;
   });
-  handle(requests.sandboxRunDetail, async (_window, run) => json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run)));
+  handle(requests.sandboxRunDetail, async (_window, run) => json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run)), {web: true});
   handle(requests.sandboxRunApply, async (window, run) => {
     const detail = json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run, SANDBOX_REVIEW_FILES));
     if (!detail.pending) throw new Error('This run has no patch left to apply');

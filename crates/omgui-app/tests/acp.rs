@@ -231,12 +231,14 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
 #[tokio::test]
 async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
     let dir = tempfile::tempdir().unwrap();
-    let script = opencode_turn(EDIT_REQUEST) + "exit 0\n";
+    let script = opencode_turn(EDIT_REQUEST) + "await-file permission-observed\nexit 0\n";
     let _guard = opencode_candidate();
     let (_, adapter) = named_agent(dir.path(), "opencode", &script);
     let (session, sink, decision) = edit_approval(&adapter, dir.path()).await;
+    std::fs::write(dir.path().join("permission-observed"), []).unwrap();
     session.wait_closed().await;
     let dom = sink.inner.dom();
+    assert!(dom.iter().any(|node| node.id == decision && node.str_attr(attr::STATUS) == Some("cancelled")));
     assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
     let error = session.answer(decision, allow_once("owner")).await.expect_err("a closed turn grants nothing");
     assert_eq!(error.code, Errc::NotFound);

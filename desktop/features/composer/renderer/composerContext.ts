@@ -1,6 +1,5 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode} from 'react';
 import type {Transcript} from '../../transcript/shared/api';
-import type {BusySendMode} from '../../preferences/shared/api';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import type {SessionKey} from './draftStore';
 import type {Draft} from './promptDraft';
@@ -32,7 +31,6 @@ interface ComposerOptions {
   composerControls?: ReactNode;
 }
 
-export const BusyMessageModeContext = createContext<BusySendMode>('queue');
 export const ComposerContext = createContext<ComposerOptions | null>(null);
 
 export function useComposer() {
@@ -47,10 +45,6 @@ function useSelection<T>(id: SessionKey, operations: Operations, select: (state?
 
 export function useSessionStarting(operations: Operations) {
   return useSelection(null, operations, state => Boolean(state?.starting));
-}
-
-export function useSessionRevision(id: SessionKey, operations: Operations) {
-  return useSelection(id, operations, state => state?.revision);
 }
 
 export function useQueuedSubmission(id: SessionKey, operations: Operations, rowId: string) {

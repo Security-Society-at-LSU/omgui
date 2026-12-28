@@ -45,8 +45,8 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
         "delta@market": [{"scope": "local", "projectPath": nested.to_string_lossy(), "version": "3.0"}],
         "epsilon@market": [{"scope": "local", "version": "9.0"}]
     }));
-    let inventory = list_at(&config, &plugins, &nested);
-    let rows: Vec<_> = inventory.installed.rows.iter().map(|plugin| (plugin.id.as_str(), plugin.scope.as_deref())).collect();
+    let installed_plugins = list_at(&config, &plugins, &nested, false);
+    let rows: Vec<_> = installed_plugins.rows.iter().map(|plugin| (plugin.id.as_str(), plugin.scope.as_deref())).collect();
     assert_eq!(
         rows,
         [
@@ -81,14 +81,15 @@ fn missing_catalogs_keep_other_marketplaces_and_installed_rows() {
         "hosted": {"source": {"source": "claude.ai"}}
     });
     write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
-    let inventory = list_at(&config, &plugins, temp.path());
-    let installed: Vec<_> = inventory.installed.rows.iter().map(|plugin| plugin.id.as_str()).collect();
+    let installed_plugins = list_at(&config, &plugins, temp.path(), false);
+    let available_plugins = list_at(&config, &plugins, temp.path(), true);
+    let installed: Vec<_> = installed_plugins.rows.iter().map(|plugin| plugin.id.as_str()).collect();
     assert_eq!(installed, ["alpha@cached"]);
-    let available: Vec<_> = inventory.available.rows.iter().map(|plugin| plugin.id.as_str()).collect();
+    let available: Vec<_> = available_plugins.rows.iter().map(|plugin| plugin.id.as_str()).collect();
     assert_eq!(available, ["delta@cached", "alpha@file", "delta@file"]);
-    assert!(inventory.available.notices.iter().any(|notice| notice.contains("Skipped 1 invalid")));
-    assert!(inventory.available.notices.iter().any(|notice| notice.contains("catalog for empty")));
-    assert!(inventory.available.notices.iter().any(|notice| notice.as_str() == "No local catalog for marketplace hosted."));
+    assert!(available_plugins.notices.iter().any(|notice| notice.contains("Skipped 1 invalid")));
+    assert!(available_plugins.notices.iter().any(|notice| notice.contains("catalog for empty")));
+    assert!(available_plugins.notices.iter().any(|notice| notice.as_str() == "No local catalog for marketplace hosted."));
 }
 
 #[test]
@@ -98,9 +99,9 @@ fn legacy_registry_is_read_as_user_scope() {
         "legacy@market": {"version": "0.9", "installedAt": "2025-01-01T00:00:00Z", "installPath": temp.path().join("legacy")}
     }});
     write_json(&plugins.join("installed_plugins.json"), &registry);
-    let inventory = list_at(&config, &plugins, temp.path());
-    assert_eq!(inventory.installed.rows.len(), 1);
-    let plugin = &inventory.installed.rows[0];
+    let installed_plugins = list_at(&config, &plugins, temp.path(), false);
+    assert_eq!(installed_plugins.rows.len(), 1);
+    let plugin = &installed_plugins.rows[0];
     assert_eq!((plugin.id.as_str(), plugin.version.as_deref(), plugin.scope.as_deref()), ("legacy@market", Some("0.9"), Some("user")));
 }
 
@@ -109,10 +110,10 @@ fn unsupported_registry_version_and_synced_plugins_are_reported() {
     let (temp, config, plugins) = fixture();
     fs::create_dir_all(plugins.join("synced").join("example")).unwrap();
     fs::write(plugins.join("installed_plugins.json"), br#"{"version":3,"plugins":{}}"#).unwrap();
-    let inventory = list_at(&config, &plugins, temp.path());
-    assert!(inventory.installed.rows.is_empty());
-    assert!(inventory.installed.notices.iter().any(|notice| notice.contains("unsupported version 3")));
-    assert!(inventory.installed.notices.iter().any(|notice| notice.contains("synced from claude.ai")));
+    let installed_plugins = list_at(&config, &plugins, temp.path(), false);
+    assert!(installed_plugins.rows.is_empty());
+    assert!(installed_plugins.notices.iter().any(|notice| notice.contains("unsupported version 3")));
+    assert!(installed_plugins.notices.iter().any(|notice| notice.contains("synced from claude.ai")));
 }
 
 #[test]
@@ -130,8 +131,8 @@ fn catalog_entries_carry_metadata_and_resolve_sources_inside_the_checkout() {
     market["source"]["path"] = ".claude-plugin/marketplace.json".into();
     write_json(&plugins.join("known_marketplaces.json"), &json!({"market": market}));
 
-    let inventory = list_at(&config, &plugins, temp.path());
-    let row = |name: &str| inventory.available.rows.iter().find(|plugin| plugin.name == name).unwrap();
+    let available_plugins = list_at(&config, &plugins, temp.path(), true);
+    let row = |name: &str| available_plugins.rows.iter().find(|plugin| plugin.name == name).unwrap();
     let good = row("good");
     assert_eq!(
         (good.description.as_deref(), good.publisher.as_deref(), good.category.as_deref(), good.homepage.as_deref()),
@@ -150,8 +151,8 @@ fn absolute_catalog_sources_are_shown_but_never_local() {
     let manifest = json!({"plugins": [{"name": "outside", "source": outside.to_string_lossy()}]});
     write_json(&plugins.join("known_marketplaces.json"), &json!({"market": catalog(&checkout, &manifest)}));
 
-    let inventory = list_at(&config, &plugins, temp.path());
-    let row = &inventory.available.rows[0];
+    let available_plugins = list_at(&config, &plugins, temp.path(), true);
+    let row = &available_plugins.rows[0];
     assert_eq!(row.source, Some(crate::Source::Path(outside.clone())));
     assert_eq!(row.local, None);
 }
@@ -173,12 +174,13 @@ fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
     ]});
     write_json(&plugins.join("known_marketplaces.json"), &json!({"market": catalog(&checkout, &manifest)}));
 
-    let inventory = list_at(&config, &plugins, &project);
-    assert_eq!(inventory.installed.rows.len(), 2);
-    for row in inventory.installed.rows {
+    let installed_plugins = list_at(&config, &plugins, &project, false);
+    let available_plugins = list_at(&config, &plugins, &project, true);
+    assert_eq!(installed_plugins.rows.len(), 2);
+    for row in installed_plugins.rows {
         assert_eq!((row.description.as_deref(), row.publisher.as_deref(), row.version.as_deref()), (Some("Nice"), Some("Ada"), Some("1.0")));
     }
-    assert!(inventory.available.rows.is_empty());
+    assert!(available_plugins.rows.is_empty());
 }
 
 #[test]
@@ -192,10 +194,10 @@ fn the_same_name_in_two_catalogs_stays_two_plugins() {
     }
     write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
 
-    let inventory = list_at(&config, &plugins, temp.path());
-    let ids: Vec<_> = inventory.available.rows.iter().map(|plugin| plugin.id.as_str()).collect();
+    let available_plugins = list_at(&config, &plugins, temp.path(), true);
+    let ids: Vec<_> = available_plugins.rows.iter().map(|plugin| plugin.id.as_str()).collect();
     assert_eq!(ids, ["dup@one", "dup@two"]);
-    assert!(inventory.available.rows.iter().all(|row| row.source == Some(crate::Source::Path("./dup".into()))));
+    assert!(available_plugins.rows.iter().all(|row| row.source == Some(crate::Source::Path("./dup".into()))));
 }
 
 #[track_caller]
@@ -215,8 +217,8 @@ fn check_enabled(user: &str, settings: &str, local: Option<&str>, mut entries: V
     if let Some(text) = local {
         write(&project.join(".claude/settings.local.json"), text);
     }
-    let inventory = list_at(&config, &plugins, &project);
-    let actual: Vec<_> = inventory.installed.rows.iter().map(|row| (row.id.as_str(), row.installed)).collect();
+    let installed_plugins = list_at(&config, &plugins, &project, false);
+    let actual: Vec<_> = installed_plugins.rows.iter().map(|row| (row.id.as_str(), row.installed)).collect();
     let expected: Vec<_> = rows.iter().map(|&(id, _, _, enabled)| (id, Installed::Yes { enabled })).collect();
     assert_eq!(actual, expected);
 }
@@ -252,6 +254,39 @@ fn builtin_catalog_rows_are_excluded() {
     let checkout = temp.path().join("checkout");
     let manifest = json!({"plugins":[{"name":"tool","source":"./tool"}]});
     write_json(&plugins.join("known_marketplaces.json"), &json!({"builtin": catalog(&checkout, &manifest)}));
-    let inventory = list_at(&config, &plugins, temp.path());
-    assert!(inventory.available.rows.is_empty());
+    let available_plugins = list_at(&config, &plugins, temp.path(), true);
+    assert!(available_plugins.rows.is_empty());
+}
+
+#[test]
+fn installed_scopes_and_unavailable_catalogs_keep_separate_notices() {
+    let (temp, config, plugins) = fixture();
+    let checkout = temp.path().join("checkout");
+    fs::create_dir_all(checkout.join("alpha")).unwrap();
+    write(&config.join("plugins/synced/plugin.json"), "{}");
+    registry(&plugins, json!({"alpha@market": [{"scope": "user"}]}));
+    let manifest = json!({"plugins": [
+        {"name": "alpha", "source": "./alpha", "description": "first"},
+        {"name": "alpha", "version": 1},
+        {"name": "beta", "description": "listed"},
+        {"name": "beta", "description": "duplicate"}
+    ]});
+    let missing = temp.path().join("missing.json");
+    write_json(&plugins.join("known_marketplaces.json"), &json!({
+        "market": catalog(&checkout, &manifest),
+        "other": {"installLocation": missing, "source": {"source": "file"}}
+    }));
+    let installed = list_at(&config, &plugins, temp.path(), false);
+    assert_eq!(installed.rows.len(), 1);
+    assert_eq!(installed.rows[0].description.as_deref(), Some("first"));
+    assert_eq!(installed.rows[0].local, Some(omgui_exec::paths::canonicalize(checkout.join("alpha")).unwrap()));
+    assert_eq!(installed.notices, ["Plugins synced from claude.ai are not listed: Claude keeps no local install records for them."]);
+    let available = list_at(&config, &plugins, temp.path(), true);
+    assert_eq!(available.rows.len(), 1);
+    assert_eq!(available.rows[0].id, "beta@market");
+    assert_eq!(available.rows[0].description.as_deref(), Some("listed"));
+    assert_eq!(available.notices, [
+        "Skipped 1 invalid entries in catalog market.",
+        "No cached catalog for other. Refresh it in the harness.",
+    ]);
 }

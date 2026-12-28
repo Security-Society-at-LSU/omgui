@@ -27,3 +27,25 @@ test('slot order follows registration, toggles do not reorder contributions, and
   registry.setEnabled('second', false);
   assert.equal(render(), 'nothing');
 });
+
+test('an extension tile resolves only its owner and honors its current registration', () => {
+  const registry = new ExtensionRegistry();
+  const renders: string[] = [];
+  const extensions = ['alpha', 'beta'].map(id => {
+    registry.register({id, manifest: 1, title: id, version: '1', trust: 'bundled', enabledByDefault: true,
+      entry: {runtime: 'native', main: id}, permissions: [],
+      contributes: {tiles: [{id: id + '.panel', title: id, view: {kind: 'builtin', entry: 'body'}}]}}, []);
+    return {id, tiles: {body: ({sessionId}: {sessionId: string | null}) => {
+      renders.push(id);
+      return id + ':' + sessionId;
+    }}};
+  });
+  const {ExtensionTile} = extensionRenderers(extensions, registry);
+  const render = (sessionId: string) => renderToStaticMarkup(<ExtensionTile tile="alpha.panel" sessionId={sessionId} />);
+  assert.equal(render('a'), 'alpha:a');
+  registry.setEnabled('alpha', false);
+  assert.match(render('b'), /disabled/);
+  registry.setEnabled('alpha', true);
+  assert.equal(render('b'), 'alpha:b');
+  assert.deepEqual(renders, ['alpha', 'alpha']);
+});

@@ -172,12 +172,9 @@ fn a_restarted_app_does_not_report_earlier_calls_again() {
 #[test]
 fn an_unfinished_row_is_reported_once_it_finishes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = recorder(dir.path(), None, "1.5.25");
-    let db = create_steps(dir.path(), CONVERSATION, "(1, 3, x'4a080805100718034801'), (2, 1, x'4a080805100718034801')");
+    let (mut recorder, db) = unfinished(dir.path());
     assert_eq!(report(&mut recorder, None).len(), 1, "an unfinished step must not be reported");
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.execute("UPDATE steps SET status = 3 WHERE idx = 2", []).unwrap();
-    drop(connection);
+    finish(&db);
     let written = report(&mut recorder, None);
     assert_eq!(written.iter().map(|line| line["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), [format!("{CONVERSATION}:1"), format!("{CONVERSATION}:2")]);
 }
@@ -444,14 +441,10 @@ async fn live_usage_async_reader_runs_agy_usage_json_with_bounded_timeout() {
     assert!(matches!(fetch_live_with_timeout(&slow, Duration::from_millis(50)).await, Err(LiveUsageError::Timeout)));
 }
 
-fn unfinished(dir: &Path) -> PathBuf {
-    let db = dir.join("conversations").join(format!("{CONVERSATION}.db"));
-    std::fs::remove_file(&db).unwrap();
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB)").unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (1, 3, x'4a080805100718034801')", []).unwrap();
-    connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (2, 1, x'4a080805100718034801')", []).unwrap();
-    db
+fn unfinished(dir: &Path) -> (Recorder, PathBuf) {
+    let recorder = recorder(dir, None, "1.5.25");
+    let db = create_steps(dir, CONVERSATION, "(1, 3, x'4a080805100718034801'), (2, 1, x'4a080805100718034801')");
+    (recorder, db)
 }
 
 fn finish(db: &Path) {
@@ -472,9 +465,8 @@ fn wait_for_lines(dir: &Path, count: usize) -> Vec<serde_json::Value> {
 #[test]
 fn a_step_that_finishes_after_the_turn_ends_is_reported_by_a_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (mut recorder, db) = unfinished(dir.path());
     recorder.manual_retries = true;
-    let db = unfinished(dir.path());
     recorder.turn_end(Some(CONVERSATION), None);
     recorder.flush();
     let agent = dir.path().join("agent");
@@ -497,8 +489,7 @@ fn a_step_that_finishes_after_the_turn_ends_is_reported_by_a_retry() {
 #[test]
 fn closing_the_session_reports_steps_that_finished_after_the_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
-    let db = unfinished(dir.path());
+    let (mut recorder, db) = unfinished(dir.path());
     recorder.turn_end(Some(CONVERSATION), None);
     recorder.flush();
     assert_eq!(lines(&dir.path().join("agent")).len(), 1);
@@ -531,9 +522,8 @@ fn timestamp_metadata(seconds: u64) -> Vec<u8> {
 #[test]
 fn a_step_reports_its_own_completion_time() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let mut recorder = recorder(dir.path(), None, "1.5.25");
     let db = dir.path().join("conversations").join(format!("{CONVERSATION}.db"));
-    std::fs::remove_file(&db).unwrap();
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB)").unwrap();
     connection.execute("INSERT INTO steps (idx, status, metadata) VALUES (1, 3, ?1)", [timestamp_metadata(1_797_866_492)]).unwrap();
@@ -546,98 +536,84 @@ fn a_step_reports_its_own_completion_time() {
     assert_eq!(written[0]["input_tokens"], 7);
 }
 
-fn delegated_run(root: &Path, id: &str) -> PathBuf {
-    let private = root.join("delegated-harness").join(id);
-    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
-    std::fs::create_dir_all(&conversations).unwrap();
-    let db = rusqlite::Connection::open(conversations.join(format!("{CONVERSATION}.db"))).unwrap();
-    db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);
-        INSERT INTO steps VALUES (1, 3, x'4a080805100718034801'), (3, 3, x'4a080805100718034801');").unwrap();
-    private
+const DELEGATED_STEPS: &str = "(1, 3, x'4a080805100718034801'), (3, 3, x'4a080805100718034801')";
+
+fn delegated_run(dir: &Path, steps: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
+    let root = dir.join("delegated-harness");
+    let private = root.join("omgui-child");
+    let data = private.join("gemini").join(super::super::SETTINGS_FOLDER);
+    let conversations = omgui_fs::testing::fixture_tree(data.join("conversations"));
+    create_steps(&data, CONVERSATION, steps);
+    (root, agent, private, conversations)
 }
 
 #[test]
 fn startup_reports_unreported_delegated_steps_once() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
-    let private = delegated_run(dir.path(), "omgui-child");
+    let (root, agent, private, conversations) = delegated_run(dir.path(), DELEGATED_STEPS);
     let parent = UsageParent { session_id: "omp-parent".into(), session_file: Some(PathBuf::from("sessions/parent.jsonl")) };
-    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
     let mut recorder = Recorder::at(conversations, private.join(CURSOR_FILE), Some(agent.clone()), Some(parent))
         .with_pending(private.join(PENDING_FILE));
     recorder.set_version(Some("1.6.0"));
     recorder.turn_end(Some(CONVERSATION), Some("gemini-3.1-pro"));
     recorder.flush();
     drop(recorder);
-    assert!(lines(&dir.path().join("agent")).is_empty(), "an unverified version reports nothing at turn end");
+    assert!(lines(&agent).is_empty(), "an unverified version reports nothing at turn end");
 
-    let root = dir.path().join("delegated-harness");
     sweep_delegated_into(&root, &agent);
-    assert!(lines(&dir.path().join("agent")).is_empty(), "a sweep keeps an unverified run pending");
+    assert!(lines(&agent).is_empty(), "a sweep keeps an unverified run pending");
 
     let mut pending: Pending = serde_json::from_slice(&std::fs::read(private.join(PENDING_FILE)).unwrap()).unwrap();
     assert_eq!(pending.version.as_deref(), Some("1.6.0"));
     pending.version = Some("1.5.25".into());
     std::fs::write(private.join(PENDING_FILE), serde_json::to_vec(&pending).unwrap()).unwrap();
     sweep_delegated_into(&root, &agent);
-    let written = lines(&dir.path().join("agent"));
+    let written = lines(&agent);
     assert_eq!(written.len(), 2);
     assert_eq!(written[0]["model"], "gemini-3.1-pro");
     assert_eq!(written[0]["session_id"], "omp-parent");
     sweep_delegated_into(&root, &agent);
-    assert_eq!(lines(&dir.path().join("agent")).len(), 2, "a second sweep reports nothing again");
+    assert_eq!(lines(&agent).len(), 2, "a second sweep reports nothing again");
 }
 
 #[test]
 fn startup_recovers_a_delegation_that_never_ended_a_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
-    let private = delegated_run(dir.path(), "omgui-child");
-    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
+    let (root, agent, private, conversations) = delegated_run(dir.path(), DELEGATED_STEPS);
     let mut recorder = Recorder::at(conversations, private.join(CURSOR_FILE), None, None)
         .with_pending(private.join(PENDING_FILE));
     recorder.set_version(Some("1.5.25"));
     drop(recorder);
 
-    let root = dir.path().join("delegated-harness");
     sweep_delegated_into(&root, &agent);
     sweep_delegated_into(&root, &agent);
-    assert_eq!(lines(&dir.path().join("agent")).len(), 2);
+    assert_eq!(lines(&agent).len(), 2);
 }
 
 #[test]
 fn startup_recovers_a_legacy_conversation_with_a_verified_cursor() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
-    let private = delegated_run(dir.path(), "omgui-child");
-    let root = dir.path().join("delegated-harness");
+    let (root, agent, private, _) = delegated_run(dir.path(), DELEGATED_STEPS);
     sweep_delegated_into(&root, &agent);
-    assert!(lines(&dir.path().join("agent")).is_empty());
+    assert!(lines(&agent).is_empty());
 
     std::fs::write(private.join(CURSOR_FILE), format!(r#"{{"{CONVERSATION}":1}}"#)).unwrap();
     sweep_delegated_into(&root, &agent);
     sweep_delegated_into(&root, &agent);
-    let written = lines(&dir.path().join("agent"));
+    let written = lines(&agent);
     assert_eq!(written.len(), 1);
     assert_eq!(written[0]["id"], format!("{CONVERSATION}:3"));
 }
 
 fn swept_ids(steps: &str, cursor: i64, idle: Duration) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
-    let private = delegated_run(dir.path(), "omgui-child");
-    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
+    let (root, agent, private, conversations) = delegated_run(dir.path(), steps);
     let path = conversations.join(format!("{CONVERSATION}.db"));
-    rusqlite::Connection::open(&path).unwrap()
-        .execute_batch(&format!("DELETE FROM steps; INSERT INTO steps VALUES {steps};")).unwrap();
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - idle).unwrap();
     std::fs::write(private.join(PENDING_FILE), r#"{"version":"1.5.25"}"#).unwrap();
     std::fs::write(private.join(CURSOR_FILE), format!(r#"{{"{CONVERSATION}":{cursor}}}"#)).unwrap();
-    let root = dir.path().join("delegated-harness");
     sweep_delegated_into(&root, &agent);
     sweep_delegated_into(&root, &agent);
     lines(&agent).iter().map(|line| line["id"].as_str().unwrap().rsplit_once(':').unwrap().1.to_owned()).collect()
@@ -664,8 +640,7 @@ fn a_sweep_passes_an_unknown_status_only_when_it_ended_and_the_run_is_quiet() {
 #[test]
 fn an_unknown_status_waits_for_the_session_to_close() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
-    let db = unfinished(dir.path());
+    let (mut recorder, db) = unfinished(dir.path());
     rusqlite::Connection::open(&db).unwrap()
         .execute("UPDATE steps SET status = 42, metadata = ?1 WHERE idx = 2", [timestamp_metadata(1_797_866_492)]).unwrap();
     assert_eq!(report(&mut recorder, None).len(), 1, "a live run may still be writing the step");
@@ -676,13 +651,10 @@ fn an_unknown_status_waits_for_the_session_to_close() {
 #[test]
 fn a_sweep_ignores_unsafe_conversation_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(agent.join("tokenmunchers")).unwrap();
-    let private = delegated_run(dir.path(), "omgui-child");
-    let conversations = private.join("gemini").join(super::super::SETTINGS_FOLDER).join("conversations");
+    let (root, agent, private, conversations) = delegated_run(dir.path(), DELEGATED_STEPS);
     std::fs::rename(conversations.join(format!("{CONVERSATION}.db")), conversations.join("not a conversation.db")).unwrap();
     let pending = serde_json::json!({"version": "1.5.25"});
     std::fs::write(private.join(PENDING_FILE), serde_json::to_vec(&pending).unwrap()).unwrap();
-    sweep_delegated_into(&dir.path().join("delegated-harness"), &agent);
-    assert!(lines(&dir.path().join("agent")).is_empty());
+    sweep_delegated_into(&root, &agent);
+    assert!(lines(&agent).is_empty());
 }

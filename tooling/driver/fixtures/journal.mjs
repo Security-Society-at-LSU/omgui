@@ -18,6 +18,13 @@ export async function assertStopped(root, allowUnexpected = false) {
   return frames;
 }
 
+export async function verifyJournal({fixture, journal, open, root}, timeout) {
+  await fixture();
+  await journal(timeout);
+  await open();
+  return assertStopped(root);
+}
+
 export async function seed(check) {
   const root = process.env.OMGUI_SMOKE_ROOT;
   assert.ok(root, 'Use node tooling/omgui-dev.mjs verify to seed an isolated journal');

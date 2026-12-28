@@ -91,7 +91,10 @@ func startTestServerTokens(t *testing.T, onControl func(*Peer), tokens *Tokens) 
 	ts.addr = ln.Addr().String()
 	ctx, cancel := context.WithCancel(context.Background())
 	ts.cancel = cancel
-	go func() { ts.serveErr <- Serve(ctx, ln, ts.secret, onControl, tokens) }()
+	go func() {
+		ts.serveErr <- Serve(ctx, ln, ts.secret, onControl, tokens)
+		close(ts.serveErr)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		ln.Close()
@@ -142,11 +145,16 @@ func runEchoHandlers(p *Peer) {
 	})
 }
 
-func TestLoopbackRPC(t *testing.T) {
-	ts := startTestServer(t, runEchoHandlers)
-	p := dialControl(t, ts)
+func echoPeer(t *testing.T) *Peer {
+	t.Helper()
+	p := dialControl(t, startTestServer(t, runEchoHandlers))
 	go p.Run(context.Background())
-	defer p.Close()
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+func TestLoopbackRPC(t *testing.T) {
+	p := echoPeer(t)
 	ctx := context.Background()
 
 	var s string
@@ -165,22 +173,15 @@ func TestLoopbackRPC(t *testing.T) {
 		t.Fatalf("sum = %d, want 42", n)
 	}
 
-	err := p.Call(ctx, "deny", nil, nil)
-	re, ok := err.(*RPCError)
-	if !ok || re.Code != ErrcPermissionDenied {
-		t.Fatalf("deny err = %#v, want PermissionDenied", err)
-	}
-
-	err = p.Call(ctx, "boom", nil, nil)
-	re, ok = err.(*RPCError)
-	if !ok || re.Code != ErrcInternal {
-		t.Fatalf("boom err = %#v, want Internal", err)
-	}
-
-	err = p.Call(ctx, "missing", nil, nil)
-	re, ok = err.(*RPCError)
-	if !ok || re.Code != ErrcMethodNotFound {
-		t.Fatalf("missing err = %#v, want MethodNotFound", err)
+	for _, tc := range []struct{ method, code string }{
+		{"deny", ErrcPermissionDenied},
+		{"boom", ErrcInternal},
+		{"missing", ErrcMethodNotFound},
+	} {
+		err := p.Call(ctx, tc.method, nil, nil)
+		if re, ok := err.(*RPCError); !ok || re.Code != tc.code {
+			t.Fatalf("%s err = %#v, want %s", tc.method, err, tc.code)
+		}
 	}
 
 	if err := p.Notify("evt", map[string]any{"a": 1}); err != nil {
@@ -188,40 +189,34 @@ func TestLoopbackRPC(t *testing.T) {
 	}
 }
 
-func TestConcurrentCalls(t *testing.T) {
-	ts := startTestServer(t, runEchoHandlers)
-	p := dialControl(t, ts)
-	go p.Run(context.Background())
-	defer p.Close()
-
-	const n = 64
+func checkConcurrentReplies(t *testing.T, p *Peer, method string, n int, message func(int) (string, string)) {
+	t.Helper()
 	var wg sync.WaitGroup
-	errs := make(chan error, n)
 	for i := range n {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if i%7 == 0 {
-				if err := p.Notify("tick", i); err != nil {
-					errs <- err
-				}
-			}
+		wg.Go(func() {
+			input, want := message(i)
 			var got string
-			want := fmt.Sprintf("msg-%03d", i)
-			if err := p.Call(context.Background(), "echo", want, &got); err != nil {
-				errs <- err
-				return
+			if err := p.Call(context.Background(), method, input, &got); err != nil {
+				t.Errorf("%s call %d: %v", method, i, err)
+			} else if got != want {
+				t.Errorf("%s call %d: got %q, want %q", method, i, got, want)
 			}
-			if got != want {
-				errs <- fmt.Errorf("call %d: got %q, want %q", i, got, want)
-			}
-		}(i)
+		})
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
+}
+
+func TestConcurrentCalls(t *testing.T) {
+	p := echoPeer(t)
+	checkConcurrentReplies(t, p, "echo", 64, func(i int) (string, string) {
+		if i%7 == 0 {
+			if err := p.Notify("tick", i); err != nil {
+				t.Error(err)
+			}
+		}
+		msg := fmt.Sprintf("msg-%03d", i)
+		return msg, msg
+	})
 }
 
 func TestBidirectionalIDs(t *testing.T) {
@@ -245,36 +240,14 @@ func TestBidirectionalIDs(t *testing.T) {
 	go p.Run(context.Background())
 	defer p.Close()
 
-	const n = 12
-	var wg sync.WaitGroup
-	errs := make(chan error, n)
-	for i := range n {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			var got string
-			want := fmt.Sprintf("server:ping-%d", i)
-			if err := p.Call(context.Background(), "roundtrip", fmt.Sprintf("ping-%d", i), &got); err != nil {
-				errs <- err
-				return
-			}
-			if got != want {
-				errs <- fmt.Errorf("call %d: got %q, want %q", i, got, want)
-			}
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
+	checkConcurrentReplies(t, p, "roundtrip", 12, func(i int) (string, string) {
+		msg := fmt.Sprintf("ping-%d", i)
+		return msg, "server:" + msg
+	})
 }
 
 func TestLargeFrame(t *testing.T) {
-	ts := startTestServer(t, runEchoHandlers)
-	p := dialControl(t, ts)
-	go p.Run(context.Background())
-	defer p.Close()
+	p := echoPeer(t)
 
 	big := strings.Repeat("x", 4<<20)
 	var got string
@@ -396,25 +369,52 @@ func TestBufferedRequestsDropAfterClose(t *testing.T) {
 	}
 }
 
-func TestOversizeFrameRejected(t *testing.T) {
-	ts := startTestServer(t, runEchoHandlers)
-
-	conn, err := net.Dial("tcp", ts.addr)
+func rawAuth(t *testing.T, addr string, header []byte) (net.Conn, error) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	if _, err := conn.Write(append([]byte{authControl}, ts.secret[:]...)); err != nil {
+	if _, err := conn.Write(header); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
 	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		t.Fatalf("control auth failed: %v", err)
+	_, err = io.ReadFull(conn, ack[:])
+	if err != nil {
+		conn.Close()
+		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			t.Fatal("authentication timed out")
+		}
+		return nil, err
+	}
+	if ack[0] != ackByte {
+		conn.Close()
+		t.Fatalf("unexpected authentication byte %d", ack[0])
 	}
 	conn.SetReadDeadline(time.Time{})
+	return conn, nil
+}
+
+func expectAuthRejection(t *testing.T, addr string, header []byte, why string) {
+	t.Helper()
+	if conn, err := rawAuth(t, addr, header); err == nil {
+		conn.Close()
+		t.Fatalf("%s: connection was accepted", why)
+	}
+}
+
+func TestOversizeFrameRejected(t *testing.T) {
+	ts := startTestServer(t, runEchoHandlers)
+	conn, err := rawAuth(t, ts.addr, append([]byte{authControl}, ts.secret[:]...))
+	if err != nil {
+		t.Fatalf("control auth failed: %v", err)
+	}
+	defer conn.Close()
 
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(MaxFrameSize+1))
@@ -517,40 +517,16 @@ func TestShutdownCancelsHandlersAndCalls(t *testing.T) {
 func TestAuthRejection(t *testing.T) {
 	ts := startTestServer(t, runEchoHandlers)
 
-	rawDial := func(payload []byte) error {
-		conn, err := net.Dial("tcp", ts.addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if _, err := conn.Write(payload); err != nil {
-			t.Fatal(err)
-		}
-		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var ack [1]byte
-		_, err = io.ReadFull(conn, ack[:])
-		return err
-	}
-
 	wrong := ts.secret
 	wrong[0] ^= 0xff
-	if err := rawDial(append([]byte{authControl}, wrong[:]...)); err == nil {
-		t.Fatal("connection with wrong secret was accepted")
-	}
-
-	if err := rawDial([]byte{0x7f}); err == nil {
-		t.Fatal("unknown auth mode was accepted")
-	}
+	expectAuthRejection(t, ts.addr, append([]byte{authControl}, wrong[:]...), "wrong secret")
+	expectAuthRejection(t, ts.addr, []byte{0x7f}, "unknown auth mode")
 
 	p := dialControl(t, ts)
 	go p.Run(context.Background())
 	defer p.Close()
 
-	if err := rawDial(append([]byte{authControl}, ts.secret[:]...)); err == nil {
-		t.Fatal("second control session was accepted")
-	}
+	expectAuthRejection(t, ts.addr, append([]byte{authControl}, ts.secret[:]...), "second control session")
 
 	var s string
 	if err := p.Call(context.Background(), "echo", "ok", &s); err != nil {
@@ -574,23 +550,10 @@ func TestServeReturnsAfterControlSession(t *testing.T) {
 }
 
 func TestServeCancelInterruptsIdleAccept(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	var secret [32]byte
-	for i := range secret {
-		secret[i] = byte(i + 1)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- Serve(ctx, ln, secret, nil, nil) }()
-
-	cancel()
+	ts := startTestServerTokens(t, nil, nil)
+	ts.cancel()
 	select {
-	case err := <-serveErr:
+	case err := <-ts.serveErr:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("serve error = %v, want context.Canceled", err)
 		}
@@ -598,7 +561,7 @@ func TestServeCancelInterruptsIdleAccept(t *testing.T) {
 		t.Fatal("serve did not return after context cancellation")
 	}
 
-	if _, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+	if _, err := net.Dial("tcp", ts.addr); err == nil {
 		t.Fatal("listener still accepting connections after cancel")
 	}
 }

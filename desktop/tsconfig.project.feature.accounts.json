@@ -13,8 +13,7 @@
     "features/accounts/renderer/accountsModel.ts",
     "features/accounts/renderer/client.ts",
     "features/accounts/renderer/wiring.ts",
-    "features/accounts/shared/accounts.ts",
-    "features/accounts/shared/wiring.ts"
+    "features/accounts/shared/accounts.ts"
   ],
   "references": [
     {

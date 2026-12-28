@@ -1,8 +1,9 @@
 import type {BrowserWindow} from 'electron';
 import {extname} from 'node:path';
-import {SURFACE_HTML_EXTENSIONS} from '../shared/api';
-import {parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot} from '../shared/surfaces';
-import {surfacesRequests} from '../shared/wiring';
+import {
+  parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot,
+  SURFACE_HTML_EXTENSIONS, surfacesRequests,
+} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 interface NativeSurfaceFrame {
@@ -72,9 +73,9 @@ export function externalLink(url: string): string | null {
 
 export function registerSurfaces(handle: DesktopHandle, native: SurfacesNative, dataDir: string, host: SurfacesHost): void {
   handle(surfacesRequests.surfacesSnapshot, async (_window, session, revision, waitMs) =>
-    parseSurfacesSnapshot(await native.surfacesSnapshot(dataDir, session, revision, waitMs)));
+    parseSurfacesSnapshot(await native.surfacesSnapshot(dataDir, session, revision, waitMs)), {web: true});
   handle(surfacesRequests.surfacesOpenUrl, async (_window, session, url) =>
-    parseSurfaceEntry(await native.surfacesOpenUrl(dataDir, session, url)));
+    parseSurfaceEntry(await native.surfacesOpenUrl(dataDir, session, url)), {web: true});
   handle(surfacesRequests.surfacesOpenInBrowser, async (_window, url) => {
     const scheme = url.includes('://') ? '' : /^(?:localhost|127\.)/u.test(url) ? 'http://' : 'https://';
     const target = externalLink(`${scheme}${url}`);
@@ -105,23 +106,24 @@ export function registerSurfaces(handle: DesktopHandle, native: SurfacesNative, 
     if (!preview) return null;
     const data = new Uint8Array(preview.data.buffer, preview.data.byteOffset, preview.data.byteLength);
     return parseSurfacePreview({...preview, data, uri: preview.uri ?? null});
-  });
+  }, {web: true});
   handle(surfacesRequests.surfacesOpenSessionFile, async (_window, session, path) =>
-    parseSurfaceEntry(await native.surfacesOpenSessionFile(dataDir, session, path)));
+    parseSurfaceEntry(await native.surfacesOpenSessionFile(dataDir, session, path)), {web: true});
 
   handle(surfacesRequests.surfacesConnect, async (_window, session, address, password) =>
-    parseSurfaceEntry(await native.surfacesConnect(dataDir, session, address, password || null)));
+    parseSurfaceEntry(await native.surfacesConnect(dataDir, session, address, password || null)), {web: true});
   handle(surfacesRequests.surfacesOpenAvailable, async (_window, session, uri) =>
-    parseSurfaceEntry(await native.surfacesOpenAvailable(dataDir, session, uri)));
-  handle(surfacesRequests.surfacesClose, (_window, session, uri) => native.surfacesClose(dataDir, session, uri));
-  handle(surfacesRequests.surfacesSetCapture, (_window, capture) => native.surfacesSetCapture(dataDir, capture));
+    parseSurfaceEntry(await native.surfacesOpenAvailable(dataDir, session, uri)), {web: true});
+  handle(surfacesRequests.surfacesClose, (_window, session, uri) => native.surfacesClose(dataDir, session, uri),
+    {web: {desktopOnly: (_, uri) => uri.startsWith('surface://docker/exec/')}});
+  handle(surfacesRequests.surfacesSetCapture, (_window, capture) => native.surfacesSetCapture(dataDir, capture), {web: true});
   handle(surfacesRequests.surfacesFrame, async (_window, session, uri, generation, waitMs) => {
     const frame = await native.surfacesFrame(dataDir, session, uri, generation, waitMs);
     if (!frame) return null;
     const data = frame.data ? new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength) : null;
     return parseSurfaceFrame({...frame, data, problem: frame.problem ?? null});
-  });
-  handle(surfacesRequests.surfacesRelease, (_window, session, uri) => native.surfacesRelease(dataDir, session, uri));
+  }, {web: true});
+  handle(surfacesRequests.surfacesRelease, (_window, session, uri) => native.surfacesRelease(dataDir, session, uri), {web: true});
   handle(surfacesRequests.surfacesInput, async (window, session, uri, input) => {
     const pending = await native.surfacesInput(dataDir, session, uri, JSON.stringify(input));
     if (!pending) return;
@@ -131,13 +133,13 @@ export function registerSurfaces(handle: DesktopHandle, native: SurfacesNative, 
     } finally {
       await native.surfacesFinishInput(dataDir, pending.ticket, allowed);
     }
-  });
+  }, {web: {desktopOnly: (_, uri, _input) => uri.startsWith('surface://docker/')}});
   handle(surfacesRequests.surfacesDocument, async (_window, session, uri) =>
-    parseSurfaceDocument(await native.surfacesDocument(dataDir, session, uri)));
+    parseSurfaceDocument(await native.surfacesDocument(dataDir, session, uri)), {web: true});
   handle(surfacesRequests.surfacesPage, async (_window, session, uri, version, page, scale) => {
     const png = await native.surfacesPage(dataDir, session, uri, version, page, scale);
     return new Uint8Array(png.buffer, png.byteOffset, png.byteLength);
-  });
+  }, {web: true});
   handle(surfacesRequests.surfacesOpenLink, async (_window, session, uri, version, page, link) => {
     const url = await native.surfacesLinkUrl(dataDir, session, uri, version, page, link);
     const target = url ? externalLink(url) : null;

@@ -36,9 +36,6 @@
       "path": "./tsconfig.project.feature.profiles.contracts.json"
     },
     {
-      "path": "./tsconfig.project.feature.surfaces.contracts.json"
-    },
-    {
       "path": "./tsconfig.project.feature.tiling.contracts.json"
     },
     {

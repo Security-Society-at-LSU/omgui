@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {waitFor, click, clickButton, clickTab, evaluate, expectPage, press, ready, screenshot, selectSession, typeMessage} from '../../../../tooling/driver/ui.mjs';
-import {protocolFrames, assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
+import {protocolFrames} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {orchard, station, steeringTurn} from '../../../../tooling/driver/fixtures/codex.mjs';
 
 async function exerciseSteer(window) {
@@ -108,12 +108,7 @@ async function exerciseSteer(window) {
   assert.equal(timeline[3].focus, steeringTurn.focus);
 }
 
-export async function verify({fixture, journal, open, root}) {
-  await fixture();
-  await journal();
-  await open();
-  await assertStopped(root);
-}
+export {verifyJournal as verify} from '../../../../tooling/driver/fixtures/journal.mjs';
 
 export async function run({window}) {
   return exerciseSteer(window);

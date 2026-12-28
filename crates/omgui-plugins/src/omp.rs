@@ -1,4 +1,4 @@
-use super::{Installed, InstalledRegistry, Inventory, Listing, Plugin, Source, canonical, catalog_reader, proven_dir, read_json};
+use super::{CatalogReader, Installed, InstalledRegistry, Listing, Plugin, Source, canonical, proven_dir, read_json};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,13 +44,13 @@ struct Marketplace {
     catalog_path: Option<String>,
 }
 
-pub(super) fn list(home: &Path, cwd: &Path) -> Inventory {
+pub(super) fn list(home: &Path, cwd: &Path, available: bool) -> Listing {
     let config = config_dir();
     let paths = match marketplace_paths(home) {
         Ok(paths) => paths,
-        Err(message) => return Inventory::unavailable(message),
+        Err(message) => return Listing::noticed(message),
     };
-    list_at(home, cwd, &config, &paths.base, &paths.root)
+    list_at(home, cwd, &config, &paths.base, &paths.root, available)
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +86,7 @@ pub(super) fn marketplace_names(paths: &MarketplacePaths) -> Result<BTreeSet<Str
     }
 }
 
-fn list_at(home: &Path, cwd: &Path, config: &Path, base: &Path, root: &Path) -> Inventory {
+fn list_at(home: &Path, cwd: &Path, config: &Path, base: &Path, root: &Path, available: bool) -> Listing {
     let plugins = root.join("plugins");
     let mut installed = Listing::default();
     read_installed(&mut installed, &plugins, "user");
@@ -94,9 +94,7 @@ fn list_at(home: &Path, cwd: &Path, config: &Path, base: &Path, root: &Path) -> 
     if let Some(project) = project_plugins(cwd, home, &home.join(config), config) {
         read_installed(&mut installed, &project, "project");
     }
-    let mut inventory = Inventory::from_installed(installed);
-    read_marketplaces(&mut inventory, home, base, root);
-    inventory
+    installed.with_catalog(available, |out, catalog| read_marketplaces(out, catalog, home, base, root))
 }
 
 fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) {
@@ -161,32 +159,31 @@ fn registry(base: &Path, path: &Path) -> omgui_util_api::error::Result<Option<Ma
     }
 }
 
-fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: &Path) {
+fn read_marketplaces(out: &mut Listing, catalog: &mut CatalogReader<'_>, home: &Path, base: &Path, root: &Path) {
     let path = root.join("marketplaces.json");
     let marketplaces = match registry(base, &path) {
         Ok(Some(registry)) if registry.version.as_u64() != Some(1) => {
-            return inventory.available.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
+            return out.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
         }
         Ok(Some(registry)) if !registry.marketplaces.is_empty() => registry.marketplaces,
-        Ok(_) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
-        Err(err) => return inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message)),
+        Ok(_) => return out.notices.push("No omp plugin marketplaces are configured.".into()),
+        Err(err) => return out.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message)),
     };
-    let mut catalog = catalog_reader(&mut inventory.installed.rows);
     for marketplace in marketplaces {
         if marketplace.name.is_empty() {
-            inventory.available.notices.push(format!("Ignoring an unnamed entry in omp marketplace registry `{}`.", path.display()));
+            out.notices.push(format!("Ignoring an unnamed entry in omp marketplace registry `{}`.", path.display()));
             continue;
         }
         let Some(catalog_path) = marketplace.catalog_path.filter(|path| !path.is_empty()) else {
-            inventory.available.notices.push(format!("Marketplace {} has no cached catalog path.", marketplace.name));
+            out.notices.push(format!("Marketplace {} has no cached catalog path.", marketplace.name));
             continue;
         };
         let catalog_path = expand_tilde(&catalog_path, home);
         if !catalog_path.is_absolute() {
-            inventory.available.notices.push(format!("Invalid catalog path for marketplace {}.", marketplace.name));
+            out.notices.push(format!("Invalid catalog path for marketplace {}.", marketplace.name));
             continue;
         }
-        catalog(&mut inventory.available, &catalog_path, &marketplace.name, catalog_path.parent());
+        catalog(out, &catalog_path, &marketplace.name, catalog_path.parent());
     }
 }
 

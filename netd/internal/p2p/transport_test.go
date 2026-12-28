@@ -155,17 +155,13 @@ func TestPairedPortRetriesTakenPorts(t *testing.T) {
 	}
 }
 
-func TestQuicStreamAndDatagram(t *testing.T) {
-	a := bindNode(t, []string{"app/v1"})
-	b := bindNode(t, []string{"app/v1"})
-
-	conn := mustConn(t, b, a, a.pub, "app/v1", KindQUIC)
-
+func checkStream(t *testing.T, a *testNode, conn *Conn, payload string) (*Conn, Stream, Stream) {
+	t.Helper()
 	stream, err := conn.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stream.Write([]byte("hello")); err != nil {
+	if _, err := stream.Write([]byte(payload)); err != nil {
 		t.Fatal(err)
 	}
 	if err := stream.CloseWrite(); err != nil {
@@ -179,8 +175,8 @@ func TestQuicStreamAndDatagram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if accepted.Kind != KindQUIC {
-		t.Fatalf("accepted kind = %q", accepted.Kind)
+	if accepted.Kind != conn.Kind {
+		t.Fatalf("accepted kind = %q, want %q", accepted.Kind, conn.Kind)
 	}
 	peerStream, err := accepted.AcceptStream(context.Background())
 	if err != nil {
@@ -190,9 +186,18 @@ func TestQuicStreamAndDatagram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "hello" {
-		t.Fatalf("peer read %q, want %q", got, "hello")
+	if string(got) != payload {
+		t.Fatalf("peer read %q, want %q", got, payload)
 	}
+	return accepted, stream, peerStream
+}
+
+func TestQuicStreamAndDatagram(t *testing.T) {
+	a := bindNode(t, []string{"app/v1"})
+	b := bindNode(t, []string{"app/v1"})
+
+	conn := mustConn(t, b, a, a.pub, "app/v1", KindQUIC)
+	accepted, stream, peerStream := checkStream(t, a, conn, "hello")
 	if _, err := peerStream.Write([]byte("reply")); err != nil {
 		t.Fatal(err)
 	}
@@ -246,31 +251,7 @@ func TestTCPFallback(t *testing.T) {
 	if conn.Kind != KindTCP {
 		t.Fatalf("Kind = %q, want %q (fallback)", conn.Kind, KindTCP)
 	}
-	stream, err := conn.OpenStream(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stream.Write([]byte("tcp")); err != nil {
-		t.Fatal(err)
-	}
-	if err := stream.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	accepted, err := a.tr.Accept(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	peerStream, err := accepted.AcceptStream(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(peerStream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "tcp" {
-		t.Fatalf("peer read %q, want %q", got, "tcp")
-	}
+	checkStream(t, a, conn, "tcp")
 }
 
 func TestWrongPeerKey(t *testing.T) {
@@ -280,9 +261,6 @@ func TestWrongPeerKey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := b.tr.Dial(ctx, wrong, dialHints(a), "app/v1")
-	if err == nil {
-		t.Fatal("Dial succeeded with a wrong expected key")
-	}
 	if !errors.Is(err, ErrWrongIdentity) {
 		t.Fatalf("Dial error = %v, want ErrWrongIdentity", err)
 	}
@@ -294,9 +272,6 @@ func TestWrongALPN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := b.tr.Dial(ctx, a.pub, dialHints(a), "no/such")
-	if err == nil {
-		t.Fatal("Dial succeeded with an unoffered ALPN")
-	}
 	if !errors.Is(err, ErrNoALPN) {
 		t.Fatalf("error %v does not wrap ErrNoALPN", err)
 	}

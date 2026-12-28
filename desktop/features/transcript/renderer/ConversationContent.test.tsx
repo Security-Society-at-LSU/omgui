@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {SlotContext, type TranscriptSlots} from './slots';
 import {MessageContent} from './ConversationContent';
+import {isLatestNotice} from '../shared/api';
+import {extensionRegistry} from '../../extensions/shared/api';
 import type {ProjectFileLinkProps} from '../../files/renderer/api';
 import type {SurfaceReferenceProps, WebLinkProps} from '../../surfaces/renderer/api';
 
@@ -58,13 +60,16 @@ test('bare and angle web addresses become links with sentence punctuation outsid
 });
 
 test('non-web brackets, inline code, and fenced code stay plain text', () => {
-  for (const text of ['Vec<std::string>', '<T:Clone>', '`https://example.com/code`', '```\nhttps://example.com/fence\n```']) {
-    assert.doesNotMatch(render(text), /<a\b/, text);
+  for (const [text, expected] of [
+    ['Vec<std::string>', 'Vec&lt;std::string&gt;'],
+    ['<T:Clone>', '&lt;T:Clone&gt;'],
+    ['`https://example.com/code`', 'https://example.com/code'],
+    ['```\nhttps://example.com/fence\n```', 'https://example.com/fence'],
+  ]) {
+    const html = render(text);
+    assert.doesNotMatch(html, /<a\b/, text);
+    assert.ok(html.includes(expected), text);
   }
-  assert.ok(render('Vec<std::string>').includes('Vec&lt;std::string&gt;'));
-  assert.ok(render('<T:Clone>').includes('&lt;T:Clone&gt;'));
-  assert.ok(render('`https://example.com/code`').includes('https://example.com/code'));
-  assert.ok(render('```\nhttps://example.com/fence\n```').includes('https://example.com/fence'));
 });
 
 test('unsafe schemes and credentialed addresses never become anchors', () => {
@@ -79,6 +84,44 @@ test('project-file links still render through the file link slot', () => {
   assert.match(render('Open [notes.md](src/notes.md).'),
     /<a data-file-link="chat" href="file:src\/notes\.md">notes\.md<\/a>/);
   assert.doesNotMatch(render('Open [notes.md](src/notes.md).', {sessionId: undefined}), /<a\b/);
+});
+
+test('an idle extension notice restores the latest summary when enabled and the agent fallback when disabled', () => {
+  const role = 'review-notice';
+  extensionRegistry.register({id: role, manifest: 1, title: 'Review', version: '1', trust: 'bundled', enabledByDefault: false,
+    entry: {runtime: 'native', main: role}, permissions: [], contributes: {notices: [{role, label: 'Review'}]}}, []);
+  extensionRegistry.registerNoticeLabel(role, role, text => 'Review: ' + text);
+  const message = {id: 'last', role, text: 'One comment'};
+  const latest = isLatestNotice([message], 0);
+  const row = <SlotContext value={{...slots, ExtensionSlot: () => null}}>
+    <MessageContent {...message} sessionId="idle" autoExpandPreview={latest} />
+  </SlotContext>;
+  const preview = <SlotContext value={slots}>
+    <MessageContent {...message} autoExpandPreview={latest} fallback="plain preview" />
+  </SlotContext>;
+  const disabled = renderToStaticMarkup(row);
+  assert.match(disabled, /One comment/);
+  assert.doesNotMatch(disabled, /data-notice|aria-expanded/);
+  const activity = {kind: 'tool', status: 'done', durationMs: null, label: 'Activity'} as const;
+  const inactive = renderToStaticMarkup(<SlotContext value={slots}>
+    <MessageContent {...message} activity={activity} autoExpandPreview={latest} />
+  </SlotContext>);
+  assert.match(inactive, /aria-expanded="false"/);
+  assert.equal(renderToStaticMarkup(preview), 'plain preview');
+  try {
+    extensionRegistry.setEnabled(role, true);
+    for (const element of [row, preview]) {
+      const html = renderToStaticMarkup(element);
+      assert.match(html, /Review: One comment/);
+      assert.match(html, /aria-expanded="true"/);
+    }
+    const history = renderToStaticMarkup(<SlotContext value={slots}><MessageContent {...message} /></SlotContext>);
+    assert.match(history, /aria-expanded="false"/);
+  } finally {
+    extensionRegistry.setEnabled(role, false);
+  }
+  assert.equal(renderToStaticMarkup(row), disabled);
+  assert.equal(renderToStaticMarkup(preview), 'plain preview');
 });
 
 test('long streaming reply with non-definition brackets stays split into sections and matches final text', () => {

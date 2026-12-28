@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import '../../../app/composition/extensions';
 import { MAX_LAYOUT_BYTES, parseStoredLayout } from '../../../app/composition/ipc';
-import { loadLayout as loadLayoutFile } from './layoutFile';
+import { loadLayout as loadLayoutFile, saveLayout } from './layoutFile';
 
 const loadLayout = (dataDir: string, path: string) => loadLayoutFile({ dataDir, path, maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout });
 
@@ -14,7 +14,8 @@ const layout = {
   focus: 'main',
   locked: true,
   maximized: null,
-};
+} satisfies Parameters<typeof saveLayout>[2];
+const encoded = JSON.stringify(layout);
 
 async function layoutFile(t: TestContext, contents?: string) {
   const dir = await mkdtemp(join(tmpdir(), 'omgui-layout-'));
@@ -31,23 +32,31 @@ test('a missing layout file loads nothing and reports nothing', async t => {
 });
 
 test('a valid layout file loads unchanged without a copy', async t => {
-  const { dir, path } = await layoutFile(t, JSON.stringify(layout));
+  const { dir, path } = await layoutFile(t, encoded);
   assert.deepEqual(await loadLayout(dir, path), { layout, recovery: null });
   assert.deepEqual(await readdir(dir), ['electron-layout.json']);
 });
 
-test('an unreadable layout file is moved aside before the default can overwrite it', async t => {
-  const corrupt = '{"root": {"type": "pane"';
-  const { dir, path } = await layoutFile(t, corrupt);
-  const { layout: loaded, recovery } = await loadLayout(dir, path);
-  assert.equal(loaded, null);
-  assert.equal(recovery?.kind, 'unreadable');
-  assert.ok(recovery.backup);
-  assert.match(basename(recovery.backup), /^electron-layout\.json\.invalid-/);
-  assert.deepEqual(await readdir(dir), [basename(recovery.backup)]);
-  assert.equal(await readFile(recovery.backup, 'utf8'), corrupt);
-  assert.deepEqual(await loadLayout(dir, path), { layout: null, recovery: null });
-});
+for (const [name, original, options] of [
+  ['an unreadable layout file is moved aside before the default can overwrite it', '{"root": {"type": "pane"',
+    { maxBytes: MAX_LAYOUT_BYTES, parse: parseStoredLayout }],
+  ['an over-limit layout is moved aside with every byte intact before parsing', encoded, {
+    maxBytes: Buffer.byteLength(encoded) - 1,
+    parse: () => assert.fail('oversized layout reached the parser'),
+  }],
+] as const) {
+  test(name, async t => {
+    const { dir, path } = await layoutFile(t, original);
+    const { layout: loaded, recovery } = await loadLayoutFile({ dataDir: dir, path, ...options });
+    assert.equal(loaded, null);
+    assert.equal(recovery?.kind, 'unreadable');
+    assert.ok(recovery.backup);
+    assert.match(basename(recovery.backup), /^electron-layout\.json\.invalid-/);
+    assert.deepEqual(await readdir(dir), [basename(recovery.backup)]);
+    assert.equal(await readFile(recovery.backup, 'utf8'), original);
+    assert.deepEqual(await loadLayout(dir, path), { layout: null, recovery: null });
+  });
+}
 
 test('a repaired layout keeps the original file and saves the repair once', async t => {
   const original = JSON.stringify({ ...layout, theme: 'dark', root: { ...layout.root, tabs: ['chat', 'retired-tile'] } });
@@ -61,4 +70,16 @@ test('a repaired layout keeps the original file and saves the repair once', asyn
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), layout);
   assert.deepEqual(await loadLayout(dir, path), { layout, recovery: null });
   assert.equal((await readdir(dir)).length, 2);
+});
+
+test('failure while encoding a layout retains the old file and removes the temporary', async t => {
+  const { dir, path } = await layoutFile(t, encoded);
+  const broken = {
+    ...layout,
+    locked: false,
+    toJSON() { throw new Error('layout encoding failed'); },
+  };
+  await assert.rejects(saveLayout(dir, path, broken), /layout encoding failed/);
+  assert.equal(await readFile(path, 'utf8'), encoded);
+  assert.deepEqual(await readdir(dir), [basename(path)]);
 });

@@ -12,9 +12,7 @@
     "features/peers/renderer/client.ts",
     "features/peers/renderer/peersModel.ts",
     "features/peers/renderer/slots.ts",
-    "features/peers/renderer/wiring.ts",
-    "features/peers/shared/peers.ts",
-    "features/peers/shared/wiring.ts"
+    "features/peers/renderer/wiring.ts"
   ],
   "references": [
     {

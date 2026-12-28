@@ -218,7 +218,7 @@ type Tokens = Arc<Mutex<HashMap<String, CallCtx>>>;
 pub struct HttpHost {
     base: String,
     tokens: Tokens,
-    _stop: DropGuard,
+    stop: DropGuard,
 }
 
 impl std::fmt::Debug for HttpHost {
@@ -243,9 +243,15 @@ async fn authenticate(State(tokens): State<Tokens>, mut request: Request, next: 
 
 impl HttpHost {
     pub async fn start<H: ServerHandler + Clone + Send + Sync + 'static>(routes: Vec<(String, H)>) -> Result<Self> {
+        Self::start_cancellable(routes, CancellationToken::new()).await
+    }
+
+    pub async fn start_cancellable<H: ServerHandler + Clone + Send + Sync + 'static>(
+        routes: Vec<(String, H)>, stop: CancellationToken,
+    ) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let base = format!("http://{}", listener.local_addr()?);
-        let (stop, tokens) = (CancellationToken::new(), Tokens::default());
+        let tokens = Tokens::default();
         let mut router = axum::Router::new();
         for (path, handler) in routes {
             let mut config = StreamableHttpServerConfig::default();
@@ -260,8 +266,10 @@ impl HttpHost {
                 tracing::warn!("MCP HTTP server stopped: {e}");
             }
         });
-        Ok(Self { base, tokens, _stop: stop.drop_guard() })
+        Ok(Self { base, tokens, stop: stop.drop_guard() })
     }
+
+    pub fn into_guard(self) -> DropGuard { self.stop }
 
     pub fn url(&self, path: &str) -> String {
         format!("{}/{path}", self.base)

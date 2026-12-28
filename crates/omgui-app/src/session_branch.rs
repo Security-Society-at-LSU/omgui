@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omgui_base_api::Summarize;
-use omgui_harness_api::Feature;
+use omgui_harness_api::{Feature, SessionState};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, Draft, PatchSink, attr};
 use omgui_core_api::NodeId;
@@ -58,31 +58,33 @@ impl Application {
         self.compact_inner(id, next, instructions, Some(summarize)).await
     }
 
-    async fn compact_inner(&self, id: &str, next: SessionConfig, instructions: Option<&str>, summarize: Option<Summarize>) -> Result<Option<Arc<dyn HarnessSession>>> {
+    async fn compact_inner(&self, id: &str, mut next: SessionConfig, instructions: Option<&str>, summarize: Option<Summarize>) -> Result<Option<Arc<dyn HarnessSession>>> {
         let slot = self.existing_slot(id).ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "Compaction requires a live session"))?;
         let _lane = slot.lane.try_write().map_err(|_| omgui_util_api::error::err(Errc::Busy, "The session is handling another operation"))?;
         let (running, live) = self.running_journal(id, &slot)?;
-        let source = live.writer.with_dom(Dom::clone);
-        branch_allowed(&source, "compact")?;
-        Errc::Busy.reject_if(source.has_open_turn() || running.has_pending_input(),
-            "Wait for the turn to end before compacting")?;
         let adapter = self.require_adapter(running.harness())?.adapter;
-        let prepared = summarize.is_some();
-        let summarize = summarize.unwrap_or_else(|| self.small_model());
-        let mut request = Compaction { running: running.as_ref(), source: &source, source_sink: &*live.writer, next, smol_model: SMALL_MODEL, instructions };
-        if adapter.capabilities().has(Feature::Compaction) {
-            return omgui_session::compact(adapter.as_ref(), self.library(), &summarize, request).await.map(|running| running.map(Arc::from));
-        }
-        let next_id = request.next.session_id.clone();
+        let native = adapter.capabilities().has(Feature::Compaction);
+        let (open, source) = live.writer.with_dom(|dom| -> Result<_> {
+            branch_allowed(dom, "compact")?;
+            Ok((dom.has_open_turn(), (!native).then(|| dom.clone())))
+        })?;
+        Errc::Busy.reject_if(open || running.has_pending_input(), "Wait for the turn to end before compacting")?;
+        let Some(source) = source else {
+            Errc::Busy.reject_if(running.state() != SessionState::Idle, "session is not idle")?;
+            running.compact(instructions.map(str::to_owned)).await?;
+            return Ok(None);
+        };
+        let next_id = next.session_id.clone();
         if id == next_id { return fail(Errc::InvalidArgument, "Compaction needs a different successor session id"); }
         if self.library().live(&next_id).is_some() || self.library().store().inspect(&next_id).is_ok() {
             return fail(Errc::AlreadyExists, "The successor session already exists");
         }
         let running = self.launch_with(&next_id, async {
-            if !prepared { self.prepare_branch(running.harness(), &mut request.next).await; }
-            self.stage_turn_hooks(running.harness(), &mut request.next);
-            omgui_session::compact(adapter.as_ref(), self.library(), &summarize, request).await?
-                .map(Arc::from).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "Compaction didn't create a successor"))
+            if summarize.is_none() { self.prepare_branch(running.harness(), &mut next).await; }
+            self.stage_turn_hooks(running.harness(), &mut next);
+            let summarize = summarize.unwrap_or_else(|| self.small_model());
+            let request = Compaction { running: running.as_ref(), source: &source, source_sink: &*live.writer, next, smol_model: SMALL_MODEL, instructions };
+            omgui_session::compact_translated(adapter.as_ref(), self.library(), &summarize, request).await.map(Arc::from)
         }).await?;
         self.unbind_closed(id).await;
         Ok(Some(running))

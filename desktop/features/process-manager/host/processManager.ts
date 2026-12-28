@@ -7,7 +7,7 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
 } from 'electron';
 import {parseRustSharingStatus, parseWorkloadSnapshot, parseWorkloadStopTicket} from '../shared/processManager';
-import {processManagerRequests} from '../shared/wiring';
+import {processManagerRequests} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProcessManagerNative {
@@ -148,8 +148,7 @@ export function registerProcessManager(
   }
 
   handle(processManagerRequests.processManagerSnapshot, async () =>
-    parseWorkloadSnapshot(await native.processManagerSnapshot(dataDir)),
-  );
+    parseWorkloadSnapshot(await native.processManagerSnapshot(dataDir)), {web: true});
 
   handle(processManagerRequests.processManagerInterrupt, (_window, groupId) =>
     native.processManagerInterrupt(dataDir, groupId),

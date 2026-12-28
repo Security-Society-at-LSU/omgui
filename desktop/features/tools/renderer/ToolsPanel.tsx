@@ -1,4 +1,10 @@
-import {TOOLS_REFRESH_MS} from '../shared/tools';
+import {
+  TOOLS_REFRESH_MS, PLUGIN_HARNESSES, type Capability, type FormResult, type HostForm, type HostLimits,
+  type HostPrompt, type ImportResult, type ImportRow, type PluginActionKind, type PluginDetails,
+  type PluginHarness, type PluginListing, type PluginRow, type ProviderStatus, type RemoteHostRow,
+  type SandboxRunDetail, type SandboxSnapshot, type ServerAction, type ServerForm, type ServerRow,
+  type ToolId, type ToolRow, type ToolsSnapshot,
+} from '../shared/api';
 import {createSubscriptions, pollVisible} from '../../../ui/subscriptions';
 import {TileTabs} from '../../../ui/TileTabs';
 import {useDomainResource} from '../../../ui/useDomainResource';
@@ -11,14 +17,6 @@ import {
   Button, CheckboxInput, Grid, HStack, Heading, SegmentedControl, SegmentedControlItem, Switch, Text, TextInput,
   VStack, type ButtonProps, type TextProps,
 } from '@astryxdesign/core';
-import {
-  PLUGIN_HARNESSES, type Capability, type FormResult, type HostForm, type HostLimits,
-  type HostPrompt, type ImportResult, type ImportRow, type PluginActionKind,
-  type PluginDetails, type PluginHarness, type PluginListing,
-  type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRunDetail,
-  type SandboxSnapshot, type ServerAction, type ServerForm, type ServerRow, type ToolId, type ToolRow,
-  type ToolsSnapshot,
-} from '../shared/api';
 import {
   CATALOG_PAGE, COLLAPSE_AT, COMPONENT_KINDS, NO_FILTERS, NO_OMP_MARKETPLACES, PREVIEW, addAllowedPath, actionFor,
   availabilityLabel, availabilityTone, choosesScope, detailKey, hit, hostSummary, hostTarget,

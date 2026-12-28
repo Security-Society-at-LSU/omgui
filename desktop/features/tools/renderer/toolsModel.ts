@@ -1,8 +1,9 @@
 import {pollVisible} from '../../../ui/subscriptions';
-import {hostPathError, TOOLS_REFRESH_MS} from '../shared/tools';
-import type {
-  Availability, Capability, HostPrompt, ToolsApi, ToolsSnapshot, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
-  ProviderStatus, RemoteHostRow, SandboxRun, ServerRow, ToolGroup, ToolRow,
+import {
+  hostPathError, TOOLS_REFRESH_MS, type Availability, type Capability, type HostPrompt, type ToolsApi,
+  type ToolsSnapshot, type PeerRow, type PluginAction, type PluginActionKind, type PluginDetails,
+  type PluginHarness, type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRun,
+  type ServerRow, type ToolGroup, type ToolRow,
 } from '../shared/api';
 
 export type ToolsSection = 'builtin' | 'plugins' | 'servers' | 'hosts' | 'peers';

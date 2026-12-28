@@ -1,6 +1,6 @@
 import {dialog, type BrowserWindow} from 'electron';
 import {parseSessionExportExtension, parseSessionImportResult} from '../shared/sessions';
-import {sessionsRequests} from '../shared/wiring';
+import {sessionsRequests} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface SessionsNative {

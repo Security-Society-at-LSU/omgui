@@ -1,8 +1,7 @@
 import type {BrowserWindow} from 'electron';
+import {browserActions, type DesktopHandle} from './api';
 import type {IpcRegistry} from '../composition/ipc';
-import type {Request} from '../shared/request';
-import {registerBrowserVoice} from '../../features/voice/host/wiring';
-import type {VoiceNative} from '../../features/voice/host/api';
+import {MAIN_WINDOW_MIN_SIZE, type WindowPlacementController} from './window-placement';
 import {extensionHosts} from '../../features/extensions/host/wiring';
 import {jamExtension} from '../../features/jam/host/wiring';
 
@@ -14,73 +13,26 @@ interface DecisionNative {
   answer(dataDir: string, id: string, decision: string, values: string[], reason: string, local: boolean): Promise<void>;
 }
 
-export function webActions(native: VoiceNative & DecisionNative, dataDir: string, window: () => BrowserWindow,
-  {requests, bridgeRequests}: IpcRegistry) {
-  const available = new Set<Request<unknown[]>>([
-    requests.listSessions, bridgeRequests.sessionChangesSnapshot, requests.listSessionPins, requests.setSessionPinned,
-    requests.listProjectPins, requests.setProjectPinned, requests.renameProject, requests.deleteProject,
-    requests.renameSession, requests.moveSession, requests.deleteSession, requests.transcript, requests.renderMermaidPreview,
-    requests.sentImage, requests.harnesses, requests.reconnectSession, requests.interrupt,
-    requests.userTiles, requests.userTileState, requests.persistUserTile, requests.userTileRpc,
-    requests.probeSessionImage, requests.readSessionImage, requests.listNoteProjects,
-    requests.loadProjectNote, requests.saveProjectNote,
-    requests.listProjects, requests.projectWorkspace, requests.projectOverview,
-    requests.saveProjectSettings, requests.setProjectSessionIncluded,
-    requests.listProjectFiles, requests.readProjectFile, requests.searchProjectFiles, requests.projectDiff,
-    requests.sessionActivity, requests.sessionAgentTranscript, requests.sessionAgentTranscriptPreview, requests.sessionAgentDetach,
-    requests.sessionJobStop, requests.sessionTree, requests.sessionTreeFork, requests.sessionTreeRewind, requests.sessionBtw,
-    requests.sessionBtwAsk, requests.sessionBtwCancel, requests.sessionControls, requests.sessionControlsSet,
-    requests.harnessesOverview, requests.harnessesSetDefault, requests.usageReport, requests.sessionUsage,
-    requests.preferencesSettings, requests.preferencesTools,
-    requests.preferencesDocuments, requests.preferencesReadDocument, requests.preferencesModelRoles,
-    requests.preferencesEditModelRole, requests.profilesSnapshot, requests.themeEdit, requests.accountsList,
-    requests.modelsCatalog, requests.modelsSettings, requests.modelsSettingsStamp,
-    requests.agentDefinitions, requests.agentDefinitionChoices, requests.workflowDefinitions,
-    requests.extensionList,
-    ...hosts.webRequests,
-    requests.surfacesSnapshot, requests.surfacesOpenUrl, requests.surfacesConnect,
-    requests.surfacesOpenAvailable, requests.surfacesClose, requests.surfacesSetCapture, requests.surfacesFrame,
-    requests.surfacesRelease, requests.surfacesInput, requests.surfacesDocument, requests.surfacesPage,
-    requests.surfacesPreview, requests.surfacesOpenSessionFile,
-    requests.processManagerSnapshot, requests.toolsSnapshot, requests.toolsAudit, requests.toolsPlugins, requests.toolsPluginDetails,
-    requests.sandboxSnapshot, requests.sandboxRunDetail, requests.updatesOverview, requests.voiceAvailable,
-    requests.peersForkRemoteSession,
-  ]);
-  const confirmation = new Map<Request<unknown[]>, (args: unknown[]) => boolean>();
-  function desktopConfirmation<A extends unknown[]>(request: Request<A>, needed: (...args: A) => boolean) {
-    confirmation.set(request, args => needed(...args as A));
-  }
-  desktopConfirmation(requests.preferencesEditRule, (_, edit) => edit.text === null);
-  desktopConfirmation(requests.preferencesEditSetting, change =>
-    change.kind === 'appRules' && change.harness === 'antigravity' && change.value);
-  desktopConfirmation(requests.modelsEdit, (_, change) => change.kind === 'removeCustomProvider');
-  desktopConfirmation(requests.agentDefinitionEdit, (_, change) =>
-    change.kind === 'delete' || (change.kind === 'save' && change.replace !== null));
-  desktopConfirmation(requests.workflowEdit, (_, change) => change.kind === 'delete');
-  desktopConfirmation(requests.surfacesInput, (_, uri, _input) => uri.startsWith('surface://docker/'));
-  desktopConfirmation(requests.surfacesClose, (_, uri) => uri.startsWith('surface://docker/exec/'));
+interface Effects {
+  notify(change: 'workspace' | 'harnesses'): void;
+  placement(): Pick<WindowPlacementController, 'prepareProfileSwitch' | 'completeProfileSwitch' | 'syncProfileSlug' | 'deleteProfile'> | undefined;
+}
 
-  const handlers = new Map<string, (client: object, args: unknown[]) => Promise<unknown>>();
-  function register<A extends unknown[]>(request: Request<A>, run: (client: object, ...args: A) => Promise<unknown>) {
-    handlers.set(request.channel, (client, args) => run(client, ...request.parse(args)));
-  }
-  register(requests.answer, (_client, id, decision, values, reason) => native.answer(dataDir, id, decision, values, reason, false));
-  const release = registerBrowserVoice(register, native, dataDir);
+export function webActions(native: DecisionNative, dataDir: string, window: () => BrowserWindow,
+  {requests}: IpcRegistry, effects: Effects) {
   return {
-    register,
-    share<A extends unknown[]>(request: Request<A>, run: (window: BrowserWindow, ...args: A) => Promise<unknown>) {
-      const needsConfirmation = confirmation.get(request);
-      if (!needsConfirmation && !available.has(request)) return;
-      register(request, (_client, ...args) => {
-        if (needsConfirmation?.(args)) throw new Error('Make this change on the desktop computer to confirm it.');
-        return run(window(), ...args);
-      });
+    ...browserActions(window, () => effects.placement()?.prepareProfileSwitch(), (change, result, key) => {
+      if (change === 'workspace' || change === 'switchProfile') effects.notify('workspace');
+      if (change === 'harnesses') effects.notify('harnesses');
+      if (change === 'switchProfile' || change === 'snapshotProfile') {
+        const active = (result as {activeSlug?: unknown} | null | undefined)?.activeSlug;
+        if (change === 'switchProfile') effects.placement()?.completeProfileSwitch(active, MAIN_WINDOW_MIN_SIZE);
+        else effects.placement()?.syncProfileSlug(active, MAIN_WINDOW_MIN_SIZE);
+      } else if (change === 'deleteProfile') effects.placement()?.deleteProfile(key);
+    }),
+    registerAnswer(handle: DesktopHandle) {
+      handle(requests.answer, (_, ...args) => native.answer(dataDir, ...args, true),
+        {web: (_client, ...args) => native.answer(dataDir, ...args, false)});
     },
-    async invoke(client: object, channel: string, args: unknown[]) {
-      const handler = handlers.get(channel);
-      if (!handler) throw new Error('This action requires the desktop app.');
-      return handler(client, args);
-    },
-    release,
   };
 }

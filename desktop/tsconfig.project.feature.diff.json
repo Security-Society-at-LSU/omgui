@@ -11,8 +11,7 @@
     "features/diff/host/wiring.ts",
     "features/diff/renderer/DiffPanel.tsx",
     "features/diff/renderer/client.ts",
-    "features/diff/renderer/wiring.ts",
-    "features/diff/shared/wiring.ts"
+    "features/diff/renderer/wiring.ts"
   ],
   "references": [
     {

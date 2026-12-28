@@ -198,6 +198,26 @@ fn sandbox_policy_allows_only_registered_host_tools() {
 }
 
 #[test]
+fn disabled_host_aliases_do_not_change_omp_builtin_tool_rules() {
+    let (_dir, config) = omp(MemoryMode::OmpMemory);
+    let session = SessionConfig {
+        session_id: "host-aliases".into(),
+        host_tools: vec![tool("read", true, false), tool("board_post", true, false), tool("delegate", false, false)],
+        disabled_tools: vec!["loa__read".into(), "mcp__omgui_1234abcd_loa_board_post".into(), "mcp__foreign__delegate".into()],
+        ..Default::default()
+    };
+    assert_eq!(enabled_builtins(&["read", "task"], &session.disabled_tools), ["read", "task"]);
+    assert_eq!(enabled_builtins(&["read", "task"], &["subagent".into()]), ["read"]);
+    assert!(!host_tool_disabled(&["subagent".into()], "task"));
+    let options = config.spawn_options(&session, None).unwrap();
+    assert_eq!(options.host_tools.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ["delegate"]);
+    let policy = policy_for("yolo", &session);
+    assert_eq!(policy["tools"]["approval"]["board_post"], "deny");
+    assert_eq!(policy["tools"]["approval"]["read"], "deny");
+    assert!(policy["tools"]["approval"].get("delegate").is_none());
+}
+
+#[test]
 fn omp_allows_read_only_host_tools_and_still_asks_for_the_rest() {
     let (_dir, config) = omp(MemoryMode::OmpMemory);
     let session = SessionConfig {
@@ -716,7 +736,15 @@ async fn fake_mcp_server(tools: Arc<Vec<String>>) -> String {
             tokio::spawn(async move {
                 let mut buffer = Vec::new();
                 loop {
-                    let Some(head_end) = find_bytes(&buffer, b"\r\n\r\n") else {
+                    let request = find_bytes(&buffer, b"\r\n\r\n").and_then(|head_end| {
+                        let head = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                        let start = head_end + 4;
+                        let end = start + length;
+                        (buffer.len() >= end).then_some((head, start, end))
+                    });
+                    let Some((head, start, end)) = request else {
                         let mut chunk = [0; 4096];
                         match stream.read(&mut chunk).await {
                             Ok(0) | Err(_) => return,
@@ -724,19 +752,8 @@ async fn fake_mcp_server(tools: Arc<Vec<String>>) -> String {
                         }
                         continue;
                     };
-                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
-                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:"))
-                        .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
-                    if buffer.len() < head_end + 4 + length {
-                        let mut chunk = [0; 4096];
-                        match stream.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-                        }
-                        continue;
-                    }
-                    let body = String::from_utf8_lossy(&buffer[head_end + 4..head_end + 4 + length]).into_owned();
-                    buffer.drain(..head_end + 4 + length);
+                    let body = String::from_utf8_lossy(&buffer[start..end]).into_owned();
+                    buffer.drain(..end);
                     let request: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
                     if head.starts_with("get ") {
                         let head = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n";
@@ -830,4 +847,44 @@ async fn real_omp_keeps_every_loa_tool_directly_callable() {
     }
     let status = status.expect("missing OMP exit status");
     assert!(status.success(), "OMP did not shut down cleanly: {status}");
+}
+
+#[test]
+fn host_denials_match_aliases_in_both_directions_without_widening_other_namespaces() {
+    let spellings = [
+        "delegate", "loa/delegate", "loa_delegate", "loa__delegate", "mcp__loa_delegate",
+        "mcp__loa__delegate", "mcp__omgui_08abcdef_loa_delegate",
+    ];
+    let others = [
+        "mcp__other__delegate", "mcp__omgui_08abcde_loa_delegate", "mcp__omgui_08abcdef0_loa_delegate",
+        "mcp__omgui_08abcdeF_loa_delegate", "mcp__omgui_08abcdeg_loa_delegate", "mcp__loa___delegate",
+        "loa___delegate", "loa/loa_delegate", "loa//delegate", " delegate", "Delegate", "delegate ",
+    ];
+    for disabled in spellings {
+        let rules = [disabled.to_owned()];
+        for tool in spellings {
+            assert!(host_tool_disabled(&rules, tool), "{disabled:?} should block {tool:?}");
+        }
+        for other in others {
+            assert!(!host_tool_disabled(&rules, other), "{disabled:?} should leave {other:?} alone");
+        }
+    }
+    for other in others {
+        assert!(host_tool_disabled(&[other.to_owned()], other));
+    }
+}
+
+#[test]
+fn host_denials_preserve_empty_suffixes_and_stop_at_the_first_match() {
+    let empty = [String::new()];
+    for tool in ["", "loa/", "loa__", "mcp__loa_", "mcp__loa__", "mcp__omgui_01234567_loa_"] {
+        assert!(host_tool_disabled(&empty, tool), "{tool:?}");
+    }
+    for tool in ["loa_", "loa___", "mcp__", "mcp__loa", "loa"] {
+        assert!(!host_tool_disabled(&empty, tool), "{tool:?}");
+    }
+    let literal = "mcp__foreign__read".to_string();
+    let disabled = std::iter::once(&literal).chain(std::iter::from_fn(|| panic!("read past a literal denial")));
+    assert!(host_tool_disabled(disabled, &literal));
+    assert!(!host_tool_disabled(&[], &literal));
 }

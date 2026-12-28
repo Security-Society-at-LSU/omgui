@@ -1,10 +1,12 @@
 import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
 import {EXTENSIONS_CHANGED} from '../../features/extensions/shared/api';
-import {frameEntry, registerExtensionSettings, registerFrameProtocol, type ExtensionSettingsNative} from '../../features/extensions/host/wiring';
+import {
+  frameEntry, registerExtensionSettings, registerFrameProtocol, type ExtensionSettingsNative,
+  workerBroker,
+} from '../../features/extensions/host/wiring';
 import type {BusySendMode} from '../../features/preferences/shared/api';
-import {NOTES_CLOSE_CHANNEL} from '../../features/notes/shared/wiring';
+import {NOTES_CLOSE_CHANNEL, parseProjectNote} from '../../features/notes/shared/wiring';
 import {registerUserTiles, trackDetachedUserTiles, type UserTilesNative} from '../../features/user-tiles/host/wiring';
-import {workerBroker} from '../../features/extensions/host/wiring';
 import {registerFiles, type ProjectFilesNative} from '../../features/files/host/wiring';
 import {registerDiff, type DiffProjectFs} from '../../features/diff/host/wiring';
 import {registerTerminal, registerBrowserTerminals} from '../../features/terminal/host/wiring';
@@ -25,13 +27,13 @@ import type {Tile} from '../../features/tiling/shared/api';
 import {DETACHED_DOCUMENT_URL, isDetachedDocumentResourceType} from '../../features/tiling/shared/wiring';
 import type {DeliveryOutcome, HarnessChoice, SendOutcome} from '../shared/api';
 import type {MermaidPreview} from '../../features/mermaid/shared/api';
-import type {ClientHandle, DesktopHandle} from './api';
+import {watchMainRenderer, type ActionPolicy, type ClientHandle, type DesktopHandle} from './api';
 import {
   assertRendererSender, MAX_LAYOUT_BYTES, parseStoredLayout,
   bridgeRequests, HARNESSES_CHANGED_CHANNEL, RENDERER_URL_ARG, requests,
   SESSION_CHANGES_CHANNEL, SOURCE_RENDERER_ARG, SOURCE_RENDERER_CHANNEL, tileWindowPolicy,
 } from '../composition/ipc';
-import {parseHarnesses, parseSessionRows} from '../../features/sessions/shared/wiring';
+import {parseHarnesses, parseSessionRows} from '../../features/sessions/shared/api';
 import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
@@ -54,7 +56,6 @@ import {registerProfiles, type ProfilesNative} from '../../features/profiles/hos
 import {registerProcessManager, type ProcessManagerNative} from '../../features/process-manager/host/wiring';
 import {OwnerTokens} from './owners';
 import {parseProjectName} from '../shared/projectName';
-import {parseProjectNote} from '../../features/notes/shared/wiring';
 import {createNotesCloseGate} from '../../features/notes/host/wiring';
 import type {LocalImageStatus, InspectedImage} from '../../features/images/shared/api';
 import {nativeImagePath} from '../../features/images/shared/wiring';
@@ -309,7 +310,13 @@ async function start(): Promise<void> {
     return mainWindow;
   }
   const resolveRoot = projectRoot(native, dataDir);
-  const actions = webActions(native, dataDir, hostWindow, {requests, bridgeRequests});
+  const actions = webActions(native, dataDir, hostWindow, {requests, bridgeRequests}, {
+    placement: () => placement,
+    notify(change): void {
+      web.notify(change);
+      if (change === 'harnesses' && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(HARNESSES_CHANGED_CHANNEL);
+    },
+  });
   const releaseTerminal = registerBrowserTerminals(actions.register, resolveRoot, async (folder, signal) => {
     const answer = await dialog.showMessageBox(hostWindow(), {
       type: 'warning', message: 'Allow a paired browser to start a local shell?',
@@ -319,8 +326,6 @@ async function start(): Promise<void> {
     });
     return answer.response === 1;
   });
-  actions.register(requests.copyFullOutput, async (_, session, call) => (await native.readFullOutput(dataDir, session, call)) ?? null);
-  actions.register(requests.themeRead, async (_, ...args) => JSON.parse(await native.themeRead(dataDir, ...args)));
   function webChanged() {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('web:changed');
   }
@@ -330,7 +335,7 @@ async function start(): Promise<void> {
       releaseTerminal(client);
       releaseShells(client);
       releasePeers(client);
-      actions.release(client);
+      releaseVoice(client);
     },
     changed: webChanged,
     async confirm(label, code, signal) {
@@ -485,56 +490,14 @@ async function start(): Promise<void> {
     if (!url) throw new Error('Web access is disabled.');
     clipboard.writeText(url);
   });
-  const resetsNetwork = new Set<Request<unknown[]>>([
-    requests.peersSetTailscaleMode, requests.peersRestartNode, requests.peersTailscaleLogout,
-    requests.peersSaveTailscaleSettings, requests.peersSubmitTailscaleAuthKey,
-  ]);
-  const changesWorkspace = new Set<Request<unknown[]>>([
-    requests.themeEdit, requests.profilesSwitch, requests.saveUserTile, requests.grantUserTile,
-    requests.userTilePermissions,
-    requests.createProject, requests.setProjectFolder, requests.renameProject, requests.deleteProject,
-    requests.setSessionPinned, requests.setProjectPinned,
-  ]);
-
-  const changesHarnesses = new Set<Request<unknown[]>>([
-    requests.harnessesSetDefault, requests.harnessesChooseExecutable, requests.harnessesResetExecutable,
-  ]);
   const handle: DesktopHandle = <Args extends unknown[]>(
-    request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>,
+    request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>, policy?: ActionPolicy<Args>,
   ) => {
-    const workspaceRun = changesWorkspace.has(request) ? async (window: BrowserWindow, ...args: Args) => {
-      const result = await run(window, ...args);
-      web.notify('workspace');
-      return result;
-    } : changesHarnesses.has(request) || request.channel === requests.preferencesEditSetting.channel ? async (window: BrowserWindow, ...args: Args) => {
-      const result = await run(window, ...args);
-      if (request.channel !== requests.preferencesEditSetting.channel || (args[0] as {kind: string}).kind === 'defaultHarness') {
-        web.notify('harnesses');
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(HARNESSES_CHANGED_CHANNEL);
-      }
-      return result;
-    } : run;
-    const execute = request.channel === requests.profilesSwitch.channel ? async (window: BrowserWindow, ...args: Args) => {
-      placement?.prepareProfileSwitch();
-      const result = await workspaceRun(window, ...args);
-      const active = (result as {activeSlug?: unknown} | null | undefined)?.activeSlug;
-      placement?.completeProfileSwitch(active, MAIN_WINDOW_MIN_SIZE);
-      return result;
-    } : request.channel === requests.profilesSnapshot.channel ? async (window: BrowserWindow, ...args: Args) => {
-      const result = await workspaceRun(window, ...args);
-      const active = (result as {activeSlug?: unknown} | null | undefined)?.activeSlug;
-      placement?.syncProfileSlug(active, MAIN_WINDOW_MIN_SIZE);
-      return result;
-    } : request.channel === requests.profilesDelete.channel ? async (window: BrowserWindow, ...args: Args) => {
-      const result = await workspaceRun(window, ...args);
-      placement?.deleteProfile(args[0]);
-      return result;
-    } : workspaceRun;
-    actions.share(request, execute);
+    const execute = actions.share(request, run, policy);
     ipcMain.handle(request.channel, async (event, ...args: unknown[]) => {
       const window = requireMainWindow(event);
       const parsed = request.parse(args);
-      if (resetsNetwork.has(request)) return serving.pauseFor(async () => execute(requireMainWindow(event), ...parsed));
+      if (policy?.effect === 'network') return serving.pauseFor(async () => execute(requireMainWindow(event), ...parsed));
       return execute(window, ...parsed);
     });
   };
@@ -564,13 +527,13 @@ async function start(): Promise<void> {
       }
     });
   }
-  registerAccounts(handle, native, dataDir, {
+  const releaseAccounts = registerAccounts(handle, native, dataDir, {
     openExternal: url => shell.openExternal(url),
     writeClipboard: text => clipboard.writeText(text),
   });
   registerSessionControls(handle, native, dataDir);
   registerSessionActivity(handle, native, dataDir, chooseExecutable);
-  const takeMicrophone = registerVoice(handle, native, dataDir);
+  const {takeMicrophone, release: releaseVoice, releaseWindow: releaseCapture} = registerVoice(handle, native, dataDir);
   rendererSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(permission === 'media' && contents === mainWindow?.webContents &&
       details.isMainFrame && details.requestingUrl === expectedURL && 'mediaTypes' in details &&
@@ -594,7 +557,7 @@ async function start(): Promise<void> {
   registerUsage(handle, native, dataDir);
   const preferencesProject = registerPreferences(handle, native, dataDir);
   registerDomainScreens(handle, native, dataDir, preferencesProject, (window, options) => dialog.showMessageBox(window, options));
-  const profiles = registerProfiles(handle, native, dataDir, folder => shell.openPath(folder), {
+  const releaseProfiles = registerProfiles(handle, native, dataDir, folder => shell.openPath(folder), {
     showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
     showOpenDialog: (window, options) => dialog.showOpenDialog(window, options),
     showMessageBox: (window, options) => dialog.showMessageBox(window, options),
@@ -612,7 +575,7 @@ async function start(): Promise<void> {
   registerProjects(handle, native, dataDir, (window) => chooseFolder(window));
   registerFiles(handle, native, resolveRoot);
   registerDiff(handle, native, resolveRoot);
-  const bindTerminal = registerTerminal(handle, resolveRoot);
+  const releaseDesktopTerminal = registerTerminal(handle, resolveRoot);
   registerSurfaces(handle, native, dataDir, {
     chooseFile: window => chooseSurfaceFile(window, dialog, () => quitState !== 'running',
       senderFrame => requireMainWindow({sender: window.webContents, senderFrame})),
@@ -654,19 +617,19 @@ async function start(): Promise<void> {
   await placement.load();
 
   handle(requests.probeSessionImage, async (_window, id, destination) =>
-    native.probeSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => 'disallowed' as const));
+    native.probeSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => 'disallowed' as const), {web: true});
   handle(requests.readSessionImage, async (_window, id, destination) =>
-    (await native.readSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => null)) ?? null);
+    (await native.readSessionImage(dataDir, id, nativeImagePath(destination)).catch(() => null)) ?? null, {web: true});
 
   handle(requests.listNoteProjects, async () => {
     const projects: unknown = JSON.parse(await native.listNoteProjects(dataDir));
     if (!Array.isArray(projects)) throw new TypeError('Invalid native project list');
     return projects.map(parseProjectName);
-  });
+  }, {web: true});
   handle(requests.loadProjectNote, async (_window, project) =>
-    parseProjectNote(JSON.parse(await native.loadProjectNote(dataDir, project))));
+    parseProjectNote(JSON.parse(await native.loadProjectNote(dataDir, project))), {web: true});
   handle(requests.saveProjectNote, async (_window, project, revision, text, shared) =>
-    parseProjectNote(JSON.parse(await native.saveProjectNote(dataDir, project, revision, text, shared))));
+    parseProjectNote(JSON.parse(await native.saveProjectNote(dataDir, project, revision, text, shared))), {web: true});
   handle(requests.answerNotesClose, async (window, id, answer) => {
     switch (notesClose.answer(id, answer)) {
       case 'prompt':
@@ -692,30 +655,30 @@ async function start(): Promise<void> {
     }
   });
 
-  handle(requests.listSessions, async () => parseSessionRows(await native.listSessions(dataDir)));
-  handle(bridgeRequests.sessionChangesSnapshot, async () => sessionChanges.snapshot());
-  handle(requests.listSessionPins, () => native.listSessionPins(dataDir));
-  handle(requests.setSessionPinned, (_window, id, pinned) => native.setSessionPinned(dataDir, id, pinned));
-  handle(requests.listProjectPins, () => native.listProjectPins(dataDir));
-  handle(requests.setProjectPinned, (_window, project, pinned) => native.setProjectPinned(dataDir, project, pinned));
-  handle(requests.renameProject, (_window, from, to) => native.renameProject(dataDir, from, to));
-  handle(requests.deleteProject, (_window, project) => native.deleteProject(dataDir, project));
-  handle(requests.renameSession, (_window, id, title) => native.renameSession(dataDir, id, title));
-  handle(requests.moveSession, (_window, id, project) => native.moveSession(dataDir, id, project ?? undefined));
-  handle(requests.deleteSession, (_window, id) => native.deleteSession(dataDir, id));
+  handle(requests.listSessions, async () => parseSessionRows(await native.listSessions(dataDir)), {web: true});
+  handle(bridgeRequests.sessionChangesSnapshot, async () => sessionChanges.snapshot(), {web: true});
+  handle(requests.listSessionPins, () => native.listSessionPins(dataDir), {web: true});
+  handle(requests.setSessionPinned, (_window, id, pinned) => native.setSessionPinned(dataDir, id, pinned), {web: true, effect: 'workspace'});
+  handle(requests.listProjectPins, () => native.listProjectPins(dataDir), {web: true});
+  handle(requests.setProjectPinned, (_window, project, pinned) => native.setProjectPinned(dataDir, project, pinned), {web: true, effect: 'workspace'});
+  handle(requests.renameProject, (_window, from, to) => native.renameProject(dataDir, from, to), {web: true, effect: 'workspace'});
+  handle(requests.deleteProject, (_window, project) => native.deleteProject(dataDir, project), {web: true, effect: 'workspace'});
+  handle(requests.renameSession, (_window, id, title) => native.renameSession(dataDir, id, title), {web: true});
+  handle(requests.moveSession, (_window, id, project) => native.moveSession(dataDir, id, project ?? undefined), {web: true});
+  handle(requests.deleteSession, (_window, id) => native.deleteSession(dataDir, id), {web: true});
   handle(requests.transcript, async (_window, id) => {
     const view = parseTranscript(await native.transcript(dataDir, id));
     if (view.cwd) view.branch = await workspaceBranch(view.cwd);
     return view;
-  });
-  handle(requests.renderMermaidPreview, (_window, source) => native.renderMermaidPreview(source));
+  }, {web: true});
+  handle(requests.renderMermaidPreview, (_window, source) => native.renderMermaidPreview(source), {web: true});
   handle(requests.copyFullOutput, async (_window, id, callId) => {
     const text = await native.readFullOutput(dataDir, id, callId);
     if (text == null) return {status: 'unavailable'} as const;
     await clipboard.writeText(text);
     return {status: 'copied'} as const;
-  });
-  handle(requests.sentImage, async (_window, id, key) => (await native.sentImage(dataDir, id, key)) ?? null);
+  }, {web: async (_client, session, call) => (await native.readFullOutput(dataDir, session, call)) ?? null});
+  handle(requests.sentImage, async (_window, id, key) => (await native.sentImage(dataDir, id, key)) ?? null, {web: true});
   const harnessProbes = new Map<'omp2' | undefined, Promise<HarnessChoice[]>>();
   handle(requests.harnesses, (_window, target = undefined) => {
     let probe = harnessProbes.get(target);
@@ -727,16 +690,12 @@ async function start(): Promise<void> {
       probe = started;
     }
     return probe;
-  });
-  handle(requests.reconnectSession, (_window, id) => native.reconnectSession(dataDir, id));
-  const delivery: ClientHandle = (request, run) => {
-    handle(request, run);
-    actions.register(request, run);
-  };
+  }, {web: true});
+  handle(requests.reconnectSession, (_window, id) => native.reconnectSession(dataDir, id), {web: true});
   const deliveries = new WeakMap<object, Map<string, {
     session: string; rowId: string; outcome: Promise<DeliveryOutcome>; claimed: boolean;
   }>>();
-  delivery(requests.send, async (window, id, text, images = undefined, mode = undefined, files = undefined, turn = undefined): Promise<SendOutcome> => {
+  clientHandle(requests.send, async (window, id, text, images = undefined, mode = undefined, files = undefined, turn = undefined): Promise<SendOutcome> => {
     const result = await native.send({
       dataDir, id, text, mode, turn,
       images: images?.map(image => Buffer.from(image.buffer, image.byteOffset, image.byteLength)),
@@ -752,7 +711,7 @@ async function start(): Promise<void> {
     pending.set(receipt, {session: id, rowId: result.rowId, outcome, claimed: false});
     return {state: 'queued', receipt, rowId: result.rowId};
   });
-  delivery(requests.awaitDelivery, async (window, id, receipt): Promise<DeliveryOutcome> => {
+  clientHandle(requests.awaitDelivery, async (window, id, receipt): Promise<DeliveryOutcome> => {
     const pending = deliveries.get(window);
     const delivery = pending?.get(receipt);
     if (!pending || delivery?.session !== id || delivery.claimed) {
@@ -765,14 +724,14 @@ async function start(): Promise<void> {
       pending.delete(receipt);
     }
   });
-  delivery(requests.withdrawQueuedMessage, async (window, id, receipt) => {
+  clientHandle(requests.withdrawQueuedMessage, async (window, id, receipt) => {
     const delivery = deliveries.get(window)?.get(receipt);
     if (delivery?.session !== id) throw new Error('Queued message can no longer be withdrawn');
     await native.withdrawQueuedMessage(dataDir, id, delivery.rowId);
     await delivery.outcome;
   });
-  handle(requests.interrupt, (_window, id) => native.interrupt(dataDir, id));
-  handle(requests.answer, (_window, id, decision, values, reason) => native.answer(dataDir, id, decision, values, reason, true));
+  handle(requests.interrupt, (_window, id) => native.interrupt(dataDir, id), {web: true});
+  actions.registerAnswer(handle);
   handle(requests.backgroundMode, async () => {
     await saved;
     return background;
@@ -849,10 +808,6 @@ async function start(): Promise<void> {
   async function selectOnDesktop(): Promise<never> {
     throw new Error('Choose or repair the project folder on the desktop computer first.');
   }
-  actions.register(requests.startSession, (_, ...args) => startSessionInWorkspace(native, dataDir, {
-    authorized: () => quitState === 'running',
-    choose: selectOnDesktop, confirmRepair: selectOnDesktop,
-  }, ...args));
   handle(requests.startSession, async (window, harness, choices = undefined, project = undefined) => {
     if (startingSession) throw new Error("A new session is already being started");
     startingSession = true;
@@ -880,7 +835,10 @@ async function start(): Promise<void> {
     } finally {
       startingSession = false;
     }
-  });
+  }, {web: (_client, ...args) => startSessionInWorkspace(native, dataDir, {
+    authorized: () => quitState === 'running',
+    choose: selectOnDesktop, confirmRepair: selectOnDesktop,
+  }, ...args)});
 
   async function openWindow(): Promise<void> {
     startupStage = 'window-create';
@@ -905,9 +863,10 @@ async function start(): Promise<void> {
     const contents = window.webContents;
     rendererContents.classify(contents.id, 'main');
     const mainPlacement = placement?.attachMainWindow(window, restoredMain);
-    profiles.watchWindow(window);
+    watchMainRenderer(window, {
+      accounts: releaseAccounts, profiles: releaseProfiles, terminal: releaseDesktopTerminal, voice: releaseCapture, notes: resetNotesClose,
+    });
     bindWindowTheme(window, false, {hasSavedPlacement: () => mainPlacement?.hasSavedOrModified() ?? false});
-    bindTerminal(window);
     let dismissed = false;
     window.on("show", () => { dismissed = false; });
     window.on("close", event => {
@@ -927,7 +886,6 @@ async function start(): Promise<void> {
       }
     });
     window.on("closed", () => {
-      resetNotesClose();
       closingApproved = false;
       releaseShells(window);
       releasePeers(window);
@@ -943,10 +901,6 @@ async function start(): Promise<void> {
         }
       });
     }
-    contents.on("render-process-gone", resetNotesClose);
-    contents.on("did-start-navigation", details => {
-      if (details.isMainFrame && !details.isSameDocument) resetNotesClose();
-    });
     const readiness = bridgeRequests.notesCloseReady;
     contents.ipc.on(readiness.channel, (event, ...args: unknown[]) => {
       let registered = false;

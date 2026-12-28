@@ -18,9 +18,7 @@
     "features/surfaces/renderer/surfaceReferenceModel.ts",
     "features/surfaces/renderer/surfacesModel.ts",
     "features/surfaces/renderer/useSurfaceWorkspace.tsx",
-    "features/surfaces/renderer/wiring.ts",
-    "features/surfaces/shared/surfaces.ts",
-    "features/surfaces/shared/wiring.ts"
+    "features/surfaces/renderer/wiring.ts"
   ],
   "references": [
     {

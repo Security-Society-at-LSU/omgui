@@ -2,7 +2,7 @@ import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {clickButton, expectPage, press, ready, selectSession, type, typeMessage, wheel} from '../../../../tooling/driver/ui.mjs';
-import {assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
+import {verifyJournal} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {orchard, station} from '../../../../tooling/driver/fixtures/codex.mjs';
 import {longChatTurn, orchardHistory} from '../../../../tooling/driver/fixtures/chat.mjs';
 
@@ -16,11 +16,8 @@ export async function seedOrchard({native, data, orchardId, expectReply}) {
   }
 }
 
-export async function verify({fixture, journal, open, root}) {
-  await fixture();
-  await journal(25_000);
-  await open();
-  await assertStopped(root);
+export async function verify(context) {
+  await verifyJournal(context, 25_000);
 }
 
 function atBottom({transcript}) {
@@ -36,8 +33,10 @@ export async function run({window, root}) {
       headingIs(title) && hasMessage(expected) && document.activeElement === composer,
     untilArgs: [orchard.prompt, expected],
   });
-  await expectPage(contents, 'the archived sessions in the sidebar', ({nav}, count) =>
-    nav?.querySelectorAll('[data-sidebar-session]').length >= count, orchardHistory.length + 2);
+  await expectPage(contents, 'the archived sessions in the sidebar', ({nav, name}, titles) => {
+    const sessions = new Set(Array.from(nav?.querySelectorAll('button.session-row') ?? [], name));
+    return titles.every(title => sessions.has(title));
+  }, [station, orchard, ...orchardHistory].map(entry => entry.prompt));
   await openOrchard(orchardHistory.at(-1).prompt);
   await expectPage(contents, 'formatted history with tool calls', ({transcript}) =>
     !!transcript.querySelector('table') && !!transcript.querySelector('pre') && !!transcript.querySelector('.transcript-activity'));

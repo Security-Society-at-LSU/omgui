@@ -1,6 +1,9 @@
 use super::*;
 use crate::docs::Fonts;
 use std::time::Duration;
+use omgui_mcp::{Manager, ServerSpec, Status, allow_all, to_output};
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn hub() -> (tempfile::TempDir, Arc<SurfaceHub>) {
     let dir = tempfile::tempdir().unwrap();
@@ -65,55 +68,75 @@ async fn a_retired_owner_cannot_open_a_document() {
     assert!(hub.open_document(&image, Some("kept".into())).await.is_ok());
 }
 
-#[tokio::test]
-async fn docker_mcp_authorizes_inventory_logs_and_restart_over_loopback() {
-    use omgui_account_api::McpTransport;
-    use omgui_mcp::{Manager, ServerSpec, Status, allow_all, to_output};
-    use serde_json::json;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+fn serve_docker(
+    mut listener: docker::TestListener, requests: Option<Arc<AtomicUsize>>,
+    respond: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    tokio::spawn(async move {
+        loop {
+            let socket = listener.accept().await;
+            if let Some(count) = &requests { count.fetch_add(1, Ordering::Relaxed); }
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let method = line.split_whitespace().next().unwrap().to_owned();
+            let route = line.split_whitespace().nth(1).unwrap().trim_start_matches("/v1.52").to_owned();
+            while line != "\r\n" {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 { break; }
+            }
+            let (mime, body) = respond(&method, &route);
+            let mut stream = socket.into_inner();
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    })
+}
+
+async fn docker_client(
+    hub: &Arc<SurfaceHub>, approval: docker::Approve, authorize: docker::Authorize,
+) -> (McpEndpoint, Manager, watch::Receiver<Status>) {
+    use omgui_account_api::McpTransport;
+    let endpoint = McpEndpoint::start_docker(hub.clone(), omgui_mcp::HttpServer, approval, authorize).await.unwrap().unwrap();
+    assert!(endpoint.specs(None).is_empty());
+    let McpTransport::Http { url, headers } = endpoint.specs(Some("local")).pop().unwrap().transport else { panic!("Docker is not using its HTTP MCP endpoint") };
+    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
+    let transport = omgui_mcp::http(url, headers).unwrap();
+    manager.add(ServerSpec::new(docker::MCP_NAME, transport).unwrap()).unwrap();
+    let mut status = manager.watch(docker::MCP_NAME).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
+    (endpoint, manager, status)
+}
+
+#[tokio::test]
+async fn docker_mcp_authorizes_inventory_logs_and_restart_over_loopback() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut listener, path) = docker::TestListener::bind(dir.path());
+    let (listener, path) = docker::TestListener::bind(dir.path());
     let id = "a".repeat(64);
     let restarts = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
-    let server = tokio::spawn({
+    let server = serve_docker(listener, Some(requests.clone()), {
         let id = id.clone();
         let restarts = restarts.clone();
-        let requests = requests.clone();
-        async move {
-            loop {
-                let socket = listener.accept().await;
-                requests.fetch_add(1, Ordering::Relaxed);
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                let method = line.split_whitespace().next().unwrap().to_owned();
-                let route = line.split_whitespace().nth(1).unwrap().trim_start_matches("/v1.52").to_owned();
-                while line != "\r\n" {
-                    line.clear();
-                    if socket.read_line(&mut line).await.unwrap() == 0 { break; }
-                }
-                let mut mime = "application/json";
-                let body = if route == "/containers/json?all=1&limit=200" {
-                    json!([{"Id":id,"Names":["/fixture"],"Image":"example","State":"running","Status":"Up"}]).to_string()
-                } else if route == format!("/containers/{id}/json") {
-                    json!({"Id":id,"Name":"/fixture","Config":{},"State":{"Status":"running","Running":true}}).to_string()
-                } else if route == format!("/containers/{id}/logs?stdout=1&stderr=1&tail=3&follow=0&since=123") {
-                    mime = "application/vnd.docker.raw-stream";
-                    "disposable log\n".into()
-                } else {
-                    assert_eq!((method.as_str(), route.as_str()), ("POST", format!("/containers/{id}/restart").as_str()));
-                    restarts.fetch_add(1, Ordering::Relaxed);
-                    String::new()
-                };
-                let mut stream = socket.into_inner();
-                stream.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
-                ).as_bytes()).await.unwrap();
-                stream.flush().await.unwrap();
-            }
+        move |method, route| {
+            let mut mime = "application/json";
+            let body = if route == "/containers/json?all=1&limit=200" {
+                json!([{"Id":id,"Names":["/fixture"],"Image":"example","State":"running","Status":"Up"}]).to_string()
+            } else if route == format!("/containers/{id}/json") {
+                json!({"Id":id,"Name":"/fixture","Config":{},"State":{"Status":"running","Running":true}}).to_string()
+            } else if route == format!("/containers/{id}/logs?stdout=1&stderr=1&tail=3&follow=0&since=123") {
+                mime = "application/vnd.docker.raw-stream";
+                "disposable log\n".into()
+            } else {
+                assert_eq!((method, route), ("POST", format!("/containers/{id}/restart").as_str()));
+                restarts.fetch_add(1, Ordering::Relaxed);
+                String::new()
+            };
+            (mime, body)
         }
     });
     let (_hub_dir, hub) = hub();
@@ -132,14 +155,7 @@ async fn docker_mcp_authorizes_inventory_logs_and_restart_over_loopback() {
     let authorize: docker::Authorize = Arc::new(|owner, tool| Box::pin(async move {
         if owner == "local" && tool != "docker_list_images" { Ok(()) } else { Err(docker::not_approved()) }
     }));
-    let endpoint = McpEndpoint::start_docker(hub.clone(), omgui_mcp::HttpServer, approval, authorize).await.unwrap().unwrap();
-    assert!(endpoint.specs(None).is_empty());
-    let McpTransport::Http { url, headers } = endpoint.specs(Some("local")).pop().unwrap().transport else { panic!("Docker is not using its HTTP MCP endpoint") };
-    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
-    let transport = omgui_mcp::http(url, headers).unwrap();
-    manager.add(ServerSpec::new(docker::MCP_NAME, transport).unwrap()).unwrap();
-    let mut status = manager.watch(docker::MCP_NAME).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
+    let (endpoint, manager, _status) = docker_client(&hub, approval, authorize).await;
     let call = |tool, args: serde_json::Value| manager.call_tool(docker::MCP_NAME, tool, args.as_object().cloned(), &allow_all);
     assert!(to_output(call("docker_list_containers", json!({})).await.unwrap()).joined_text().contains("/fixture"));
     let before = (requests.load(Ordering::Relaxed), prompts.load(Ordering::Relaxed));
@@ -200,41 +216,21 @@ async fn byte_backed_documents_refuse_unknown_bytes_names_and_retired_owners() {
 
 #[tokio::test]
 async fn docker_screenshot_and_read_resource_never_prompt_on_unroutable_targets_and_use_sanitized_offer_name() {
-    use omgui_account_api::McpTransport;
-    use omgui_mcp::{Manager, ServerSpec, Status, allow_all, to_output};
-    use serde_json::json;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
     let dir = tempfile::tempdir().unwrap();
-    let (mut listener, path) = docker::TestListener::bind(dir.path());
+    let (listener, path) = docker::TestListener::bind(dir.path());
     let id = "a".repeat(64);
     let stopped_id = "b".repeat(64);
     let unknown_id = "c".repeat(64);
-    let server = tokio::spawn({
+    let server = serve_docker(listener, None, {
         let id = id.clone();
         let stopped_id = stopped_id.clone();
-        async move {
-            loop {
-                let socket = listener.accept().await;
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                let route = line.split_whitespace().nth(1).unwrap().trim_start_matches("/v1.52").to_owned();
-                while line != "\r\n" {
-                    line.clear();
-                    if socket.read_line(&mut line).await.unwrap() == 0 { break; }
-                }
-                assert_eq!(route, "/containers/json?all=1&limit=200");
-                let body = json!([
-                    {"Id": id, "Names": ["/fixture\x1b[31m\n"], "Image": "example", "State": "running", "Status": "Up"},
-                    {"Id": stopped_id, "Names": ["/stopped"], "Image": "example", "State": "exited", "Status": "Exited"}
-                ]).to_string();
-                let mut stream = socket.into_inner();
-                stream.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()
-                ).as_bytes()).await.unwrap();
-                stream.flush().await.unwrap();
-            }
+        move |_, route| {
+            assert_eq!(route, "/containers/json?all=1&limit=200");
+            let body = json!([
+                {"Id": id, "Names": ["/fixture\x1b[31m\n"], "Image": "example", "State": "running", "Status": "Up"},
+                {"Id": stopped_id, "Names": ["/stopped"], "Image": "example", "State": "exited", "Status": "Exited"}
+            ]).to_string();
+            ("application/json", body)
         }
     });
     let (_hub_dir, hub) = hub();
@@ -248,12 +244,7 @@ async fn docker_screenshot_and_read_resource_never_prompt_on_unroutable_targets_
         })
     };
     let authorize: docker::Authorize = Arc::new(|_, _| Box::pin(async { Ok(()) }));
-    let endpoint = McpEndpoint::start_docker(hub.clone(), omgui_mcp::HttpServer, approval, authorize).await.unwrap().unwrap();
-    let McpTransport::Http { url, headers } = endpoint.specs(Some("local")).pop().unwrap().transport else { panic!() };
-    let manager = Manager::new(omgui_mcp::Options::default()).unwrap();
-    manager.add(ServerSpec::new(docker::MCP_NAME, omgui_mcp::http(url, headers).unwrap()).unwrap()).unwrap();
-    let mut status = manager.watch(docker::MCP_NAME).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| matches!(s, Status::Running))).await.unwrap().unwrap();
+    let (_endpoint, manager, _status) = docker_client(&hub, approval, authorize).await;
 
     for uri in [
         "surface://docker/bogus".to_owned(),

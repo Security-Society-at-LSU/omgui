@@ -460,7 +460,7 @@ mod tests {
         let dom = journal("omp", nodes);
         let cards = pending(&dom);
         assert!(cards.as_array().unwrap().iter().map(|card| card["id"].as_str().unwrap()).eq(["8", "2", "6"]));
-        let history = crate::transcript::project_local_chat(&dom, false);
+        let history = crate::transcript::project_local_chat(&dom, None);
         assert_eq!(history["decisions"], json!([cards[1]]));
         assert_eq!(history["working"], false);
         assert!(history.get("composerActivity").is_none());

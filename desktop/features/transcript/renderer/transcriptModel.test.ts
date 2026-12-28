@@ -475,17 +475,22 @@ test('a delta gap triggers a snapshot immediately without rendering part of the 
   assert.equal(shown(), 'ABCD!');
 });
 
-test('a gap in an early batch also recovers, without publishing the incomplete append', async () => {
+async function expectReadRecovery(deltas: [MessageDelta, ...MessageDelta[]], before: string, after: string, freshStream: string) {
   const {store, reads, shown} = transcripts();
   store.select('a');
-  push(store, append('live-1', 1, 'missing the first fragment'));
-  reads[0].resolve({...transcript('before gap'), stream: 'live-1'});
+  const stream = deltas[0].stream;
+  push(store, ...deltas);
+  reads[0].resolve({...transcript(before), stream});
   await Promise.resolve();
-  assert.equal(shown(), 'before gap');
+  assert.equal(shown(), before);
   assert.equal(reads.length, 2);
-  reads[1].resolve({...transcript('recovered'), stream: 'live-2'});
+  reads[1].resolve({...transcript(after), stream: freshStream});
   await Promise.resolve();
-  assert.equal(shown(), 'recovered');
+  assert.equal(shown(), after);
+}
+
+test('a gap in an early batch also recovers, without publishing the incomplete append', async () => {
+  await expectReadRecovery([append('live-1', 1, 'missing the first fragment')], 'before gap', 'recovered', 'live-2');
 });
 
 test('live structural updates start immediately from idle and supersede early deltas while coalescing pending reads', async () => {
@@ -548,16 +553,7 @@ test('switching retains already delivered text in cache, cancels the frame, and 
 });
 
 test('a newer token observed during a read triggers recovery instead of replaying an older snapshot stream', async () => {
-  const {store, reads, shown} = transcripts();
-  store.select('a');
-  push(store, append('older', 0, ' old'), append('newer', 0, ' new'));
-  reads[0].resolve({...transcript('base'), stream: 'older'});
-  await Promise.resolve();
-  assert.equal(shown(), 'base');
-  assert.equal(reads.length, 2);
-  reads[1].resolve({...transcript('base old new'), stream: 'fresh'});
-  await Promise.resolve();
-  assert.equal(shown(), 'base old new');
+  await expectReadRecovery([append('older', 0, ' old'), append('newer', 0, ' new')], 'base', 'base old new', 'fresh');
 });
 
 test('selected and delegated views share one stream until the last view leaves', async () => {

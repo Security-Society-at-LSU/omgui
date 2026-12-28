@@ -1,5 +1,4 @@
-import {compareActivityIds} from '../shared/sessionTimeline';
-import type {ActivityRow} from '../shared/api';
+import {compareActivityIds, type ActivityRow} from '../shared/api';
 
 export type ActivityMetric =
   | {readonly coverage: 'unreported'; readonly value?: undefined}

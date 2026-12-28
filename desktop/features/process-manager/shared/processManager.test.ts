@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {parseRustSharingStatus, parseWorkloadSnapshot, parseWorkloadStopTicket} from './processManager';
-import {parseStopTicket, parseWorkloadGroupId} from './api';
-import {processManagerRequests} from './wiring';
+import {parseStopTicket, parseWorkloadGroupId, processManagerRequests} from './api';
 
 const validTicket = '0123456789abcdef0123456789abcdef';
 
@@ -158,42 +157,34 @@ test('parses workload snapshots and strips unexpected fields', () => {
   assert.equal(parsed.groups[1].owner.kind, 'terminal');
   assert.equal(parsed.groups[1].paused, true);
 
-  const unavailable = parseWorkloadSnapshot(
-    JSON.stringify({
-      ...baseSnapshot,
-      protection: {kind: 'unavailable', reason: 'Windows host'},
-      pressure: {
-        available: false,
-        state: 'normal',
-        enforce: false,
-        sampleSeq: 0,
-        sampledAtUnixMs: null,
-        hostHeadroomPct: null,
-        cgroupHeadroomPct: null,
-        psiScope: null,
-        memorySomeAvg10Pct: null,
-        memoryFullAvg10Pct: null,
-        memoryCurrentBytes: null,
-        memoryHighBytes: null,
-        swapCurrentBytes: null,
-        swapMaxBytes: null,
-        memoryHighEvents: null,
-        memoryHighDelta: null,
-        oomKillCount: null,
-        lastReason: null,
-      },
-      admission: null,
-      largestGroupId: null,
-      groups: [],
-    }),
-  );
-  assert.equal(unavailable.protection.kind, 'unavailable');
-  assert.equal(unavailable.pressure.available, false);
-  assert.equal(unavailable.pressure.memoryHighEvents, null);
-  assert.equal(unavailable.pressure.memoryHighDelta, null);
-  assert.equal(unavailable.pressure.oomKillCount, null);
-  assert.equal(unavailable.admission, null);
-  assert.equal(unavailable.largestGroupId, null);
+  const unavailable = {
+    ...baseSnapshot,
+    protection: {kind: 'unavailable', reason: 'Windows host'},
+    pressure: {
+      available: false,
+      state: 'normal',
+      enforce: false,
+      sampleSeq: 0,
+      sampledAtUnixMs: null,
+      hostHeadroomPct: null,
+      cgroupHeadroomPct: null,
+      psiScope: null,
+      memorySomeAvg10Pct: null,
+      memoryFullAvg10Pct: null,
+      memoryCurrentBytes: null,
+      memoryHighBytes: null,
+      swapCurrentBytes: null,
+      swapMaxBytes: null,
+      memoryHighEvents: null,
+      memoryHighDelta: null,
+      oomKillCount: null,
+      lastReason: null,
+    },
+    admission: null,
+    largestGroupId: null,
+    groups: [],
+  };
+  assert.deepEqual(parseWorkloadSnapshot(JSON.stringify(unavailable)), unavailable);
 });
 
 test('preserves reclaim counters independently of kernel OOM events', () => {
@@ -201,15 +192,12 @@ test('preserves reclaim counters independently of kernel OOM events', () => {
   const parsed = parseWorkloadSnapshot(JSON.stringify({...baseSnapshot, pressure}));
   assert.deepEqual(parsed.pressure, pressure);
 
-  const firstSample = parseWorkloadSnapshot(JSON.stringify({
-    ...baseSnapshot,
-    pressure: {...baseSnapshot.pressure, state: 'normal', sampleSeq: 1, lastReason: null,
-      memoryHighEvents: 0, memoryHighDelta: null, swapCurrentBytes: 0, swapMaxBytes: 0},
-  })).pressure;
-  assert.equal(firstSample.memoryHighEvents, 0);
-  assert.equal(firstSample.memoryHighDelta, null);
-  assert.equal(firstSample.swapCurrentBytes, 0);
-  assert.equal(firstSample.swapMaxBytes, 0);
+  const firstSample = {
+    ...baseSnapshot.pressure,
+    state: 'normal', sampleSeq: 1, lastReason: null,
+    memoryHighEvents: 0, memoryHighDelta: null, swapCurrentBytes: 0, swapMaxBytes: 0,
+  };
+  assert.deepEqual(parseWorkloadSnapshot(JSON.stringify({...baseSnapshot, pressure: firstSample})).pressure, firstSample);
 });
 
 test('rejects malformed workload snapshots and stop tickets', () => {

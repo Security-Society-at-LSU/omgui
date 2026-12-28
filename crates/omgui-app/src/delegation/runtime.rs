@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
 use futures::FutureExt;
 use omgui_bus::SessionWriter;
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_tools::{interop_tool, supports_session_subagent};
+use omgui_tools::{host_tool_key, supports_session_subagent};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, AvailabilityStatus, Capabilities, Prompt};
 use omgui_core_api::{Dom, JobStatus, TurnStatus, attr};
@@ -14,7 +14,7 @@ use omgui_core_api::NodeId;
 use omgui_mcp::{HttpHost, ToolServer};
 use omgui_settings_api::ProjectTools;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::Errc;
+use omgui_util_api::error::{Errc, Error};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc};
 
@@ -62,7 +62,7 @@ pub(crate) struct State {
     pub interop: Interop,
     pub admission: admission::Queue,
     targets: BTreeMap<String, TargetInfo>,
-    pub sent: HashMap<String, Option<NodeId>>,
+    pub sent: HashMap<String, Arc<Option<NodeId>>>,
     pub waiting_notice: HashSet<String>,
     observed: HashMap<String, Cursor>,
 }
@@ -175,6 +175,24 @@ impl Runtime<'_> {
     }
 
     pub fn notify(&self, text: impl Into<String>) { self.handle.orchestration_notice(text); }
+
+    fn finish_delegation(&mut self, id: &str, status: JobStatus, text: String) {
+        super::finish(self, id, status, text);
+        if status == JobStatus::Error { crate::extensions::hooks(self, id, "sendFailed", serde_json::Value::Null); }
+    }
+
+    pub(crate) fn reserve_send(&mut self, id: &str) -> (Arc<Option<NodeId>>, Option<DelegatedSend>) {
+        (self.mark_sent(id), super::begin_send(self, id))
+    }
+
+    pub(crate) fn send_failed(&mut self, id: &str, owner: Option<Arc<Option<NodeId>>>, opening: Option<(DelegatedSend, &Error)>) -> bool {
+        let current = owner.is_none_or(|owner| self.state.sent.get(id).is_some_and(|pending| Arc::ptr_eq(pending, &owner)));
+        if current { self.state.sent.remove(id); }
+        let failed = opening.filter(|(send, _)| super::opens_current_turn(send, self, id));
+        if let Some((_, error)) = &failed { self.finish_delegation(id, JobStatus::Error, error.to_string()); }
+        if current { release(self, id); }
+        failed.is_some()
+    }
 }
 
 pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
@@ -182,16 +200,10 @@ pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
         || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || adapter.delegation_support().supports_any(true))
 }
 
-fn canonical_tool(name: &str) -> &str {
-    if let Some(rest) = name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa__")) { return rest; }
-    if let Some(rest) = name.strip_prefix("loa_").filter(|rest| !rest.is_empty() && !rest.starts_with('_')) { return rest; }
-    interop_tool(name).unwrap_or(name)
-}
-
 fn interop_tool_disabled(project: &ProjectTools, disabled: &[String], tool: &str) -> bool {
-    let bare = canonical_tool(tool);
+    let bare = host_tool_key(tool);
     let loa = project.disabled_mcp_tools.get("loa").into_iter().flatten();
-    disabled.iter().chain(loa).any(|name| canonical_tool(name) == bare)
+    disabled.iter().chain(loa).any(|name| host_tool_key(name) == bare)
 }
 
 fn current_tool_enabled(app: &Application, project: Option<&str>, name: &str) -> omgui_util_api::error::Result<bool> {
@@ -491,10 +503,7 @@ impl Application {
         });
     }
     pub fn finish_delegation(&self, id: &str, status: JobStatus, text: String) {
-        self.with_orchestration(|runtime| {
-            super::finish(runtime, id, status, text);
-            if status == JobStatus::Error { crate::extensions::hooks(runtime, id, "sendFailed", serde_json::Value::Null); }
-        });
+        self.with_orchestration(|runtime| runtime.finish_delegation(id, status, text));
     }
     pub fn release_orchestration(&self, id: &str) { self.with_orchestration(|runtime| release(runtime, id)); }
 
@@ -557,7 +566,7 @@ impl Application {
                 Some(changes)
             }) else { return; };
             if let Some((turn, open)) = cursor.turn
-                && runtime.state.sent.get(session).is_some_and(|previous| Some(turn) != *previous || !open)
+                && runtime.state.sent.get(session).is_some_and(|previous| Some(turn) != **previous || !open)
             {
                 runtime.state.sent.remove(session);
             }
@@ -596,8 +605,7 @@ impl Application {
     }
 
     pub fn clear_orchestration_send(&self, id: &str) {
-        self.with_orchestration(|runtime| { runtime.state.sent.remove(id); });
-        self.release_orchestration(id);
+        self.with_orchestration(|runtime| runtime.send_failed(id, None, None));
     }
 
     pub fn shutdown_orchestration(&self) {
@@ -631,7 +639,6 @@ impl Application {
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
-            adapter.ensure_capabilities().await;
             let availability = adapter.availability().await;
             (id, adapter, availability)
         })).await;
@@ -663,6 +670,138 @@ mod tests {
     use super::*;
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, Value};
     use omgui_core_api::DecisionKind;
+    use crate::delegation::tests::{job, scripted};
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn scoped_host_tool_observes_project_alias_revocation_and_restoration() {
+        let (_dir, app) = Application::test_local("local");
+        let calls = Arc::new(AtomicU64::new(0));
+        let observed = calls.clone();
+        let mut tool = ToolSpec {
+            name: "delegate".into(), description: String::new(), input_schema: serde_json::json!({}),
+            read_only: false, destructive: false,
+            run: Arc::new(move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("allowed")) })
+            }),
+        };
+        scope_interop_tool(&mut tool, &app, "session", Some("restricted".into()));
+        let invoke = |id: &str| (tool.run)(CallCtx { session_id: id.to_owned(), ..Default::default() }, serde_json::Value::Null);
+        invoke("session").await.unwrap();
+        app.config().edit(|cfg| {
+            let project = cfg.projects.entry("restricted".into()).or_default();
+            project.disabled_mcp_tools.entry("loa".into()).or_default().insert("loa/delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("session").await.unwrap_err().code, Errc::PermissionDenied);
+        assert!(current_tool_enabled(&app, Some("other"), "delegate").unwrap());
+        app.config().edit(|cfg| {
+            let project = cfg.projects.get_mut("restricted").unwrap();
+            project.disabled_mcp_tools.clear();
+            project.disabled_tools.insert("mcp__omgui_1234abcd_loa_delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("session").await.unwrap_err().code, Errc::PermissionDenied);
+        app.config().edit(|cfg| {
+            let project = cfg.projects.get_mut("restricted").unwrap();
+            project.disabled_tools.clear();
+            project.disabled_mcp_tools.entry("unrelated".into()).or_default().insert("delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("other").await.unwrap_err().code, Errc::PermissionDenied);
+        invoke("session").await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_transport_leaves_failed_delivery_to_the_reserving_caller() {
+        let (_dir, app, harness) = scripted(&["child"]).await;
+        let binding = app.binding("child").unwrap();
+        let owner = app.with_orchestration(|runtime| runtime.mark_sent("child"));
+        app.library().live("child").unwrap().writer.close();
+        let prompt = Prompt { text: "deliver".into(), ..Default::default() };
+        let target = crate::session::PromptTarget::Reserved(&binding);
+        assert_eq!(app.send_to("child", prompt, target).await.unwrap_err().code, Errc::Closed);
+        assert_eq!(harness.seen().prompts.len(), 1);
+        app.with_orchestration(|runtime| {
+            assert!(Arc::ptr_eq(&runtime.state.sent["child"], &owner));
+            runtime.send_failed("child", Some(owner), None);
+            assert!(!runtime.state.sent.contains_key("child"));
+        });
+        app.shutdown().await.unwrap();
+    }
+
+    fn assert_failed_child(runtime: &Runtime<'_>, follow_up: bool) {
+        assert!(!runtime.state.sent.contains_key("child"));
+        assert!(!runtime.state.interop.live.contains_key("child"));
+        let idle = &runtime.state.interop.idle["child"];
+        assert_eq!(idle.follow_up, follow_up);
+        assert_eq!(idle.status.borrow()["status"], "failed");
+        assert_eq!(crate::delegation::running_counts(runtime, "parent", ""), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn rejected_direct_follow_up_returns_the_child_to_idle_without_a_second_notice() {
+        let (_dir, app, harness) = scripted(&["parent", "child"]).await;
+        let args = serde_json::from_value(serde_json::json!({"task":"test","harness":"scripted"})).unwrap();
+        let parent = app.library().live("parent").unwrap().writer;
+        let child = app.library().live("child").unwrap().writer;
+        let initial = app.with_orchestration(|runtime| job(runtime, &parent, "child", &args, true));
+        crate::delegation::record_lineage(&child, "parent", initial, "child", AccessLevel::ReadOnly).unwrap();
+        app.finish_delegation("child", JobStatus::Done, "completed".into());
+        let mut events = app.subscribe_orchestration();
+        child.close();
+        let prompt = Prompt { text: "follow up".into(), ..Default::default() };
+        let error = app.send_with_mode("child", prompt, None).await.err().unwrap().into_error();
+        assert_eq!(error.code, Errc::Closed);
+        assert_eq!(harness.seen().prompts.len(), 1);
+        app.with_orchestration(|runtime| assert_failed_child(runtime, true));
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert_eq!(parent.with_dom(|dom| dom.get(initial).unwrap().text.clone()), "completed");
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_binding_rejects_and_settles_the_opening_before_transport() {
+        let (_dir, app, harness) = scripted(&["parent", "child"]).await;
+        let args = serde_json::from_value(serde_json::json!({"task":"test","harness":"scripted"})).unwrap();
+        let wrong = app.binding("parent").unwrap();
+        let mut status = app.with_orchestration(|runtime| {
+            let writer = runtime.writer("parent").unwrap();
+            job(runtime, &writer, "child", &args, false);
+            let status = runtime.state.interop.live["child"].status.subscribe();
+            runtime.send("child", Prompt::default(), sessions::Dispatch::Bound(wrong));
+            assert!(runtime.state.sent.contains_key("child"));
+            status
+        });
+        let failed = timeout(Duration::from_secs(3), status.wait_for(|value| value["status"] == "failed")).await.unwrap().unwrap();
+        assert!(failed["text"].as_str().unwrap().contains("binding was replaced"));
+        drop(failed);
+        assert!(harness.seen().prompts.is_empty());
+        app.with_orchestration(|runtime| assert_failed_child(runtime, false));
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_notice_failure_cannot_release_a_newer_send_on_the_same_turn() {
+        let (_dir, app, _) = scripted(&["parent"]).await;
+        let mut notices = app.subscribe_orchestration();
+        let newer = app.with_orchestration(|runtime| {
+            let reject = sessions::Dispatch::Notice(Box::new(|_| Box::pin(async {
+                omgui_util_api::error::fail(Errc::Closed, "old notice rejected")
+            })));
+            runtime.send("parent", Prompt::default(), reject);
+            let old = runtime.state.sent["parent"].clone();
+            let newer = runtime.mark_sent("parent");
+            assert_eq!(*old, *newer);
+            assert!(!Arc::ptr_eq(&old, &newer));
+            newer
+        });
+        let event = timeout(Duration::from_secs(3), notices.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, OrchestrationEvent::Notice(text) if text.contains("old notice rejected")));
+        app.with_orchestration(|runtime| assert!(Arc::ptr_eq(&runtime.state.sent["parent"], &newer)));
+        app.clear_orchestration_send("parent");
+        app.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn nested_batches_dispatch_only_their_own_jobs() {

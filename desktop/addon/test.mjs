@@ -23,6 +23,38 @@ async function temporaryDataDir(t) {
   return dataDir;
 }
 
+async function harnessWorkspace(t, directories) {
+  const root = await realpath(await temporaryDataDir(t));
+  await Promise.all(['home', ...directories].map(name => mkdir(join(root, name))));
+  const env = {
+    PATH: dirname(process.execPath),
+    HOME: join(root, 'home'),
+    XDG_DATA_HOME: join(root, 'xdg-data'),
+    XDG_CONFIG_HOME: join(root, 'config'),
+    XDG_CACHE_HOME: join(root, 'cache'),
+    OMGUI_NODE_KEY_STORE: 'file',
+  };
+  return {root, data: join(root, 'data'), options: {env, timeout: 8_000}};
+}
+
+async function codexWorkspace(t, directories) {
+  const {root, data, options} = await harnessWorkspace(t, ['bin', ...directories]);
+  const bin = join(root, 'bin');
+  options.env.OMGUI_SMOKE_ROOT = root;
+  options.env.PATH = bin;
+  const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
+  const fixture = fileURLToPath(new URL('../../tooling/driver/fixtures/codex.mjs', import.meta.url));
+  const shim = `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`;
+  await writeFile(join(bin, 'codex'), shim, {mode: 0o700});
+  return {root, data, options, shim};
+}
+
+async function codexFrames(root) {
+  return (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+}
+
+const red = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+
 test('listSessions returns no sessions without initializing a fresh data directory', async t => {
   const dataDir = await temporaryDataDir(t);
   const pending = listSessions(dataDir);
@@ -110,20 +142,12 @@ test('harnesses defers omp2 by default and probes it only when explicitly reques
 });
 
 if (process.platform !== 'win32') test('harness retry honors executable edits and resets after the runtime is loaded', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const bin = join(root, 'bin');
-  const data = join(root, 'data');
-  const home = join(root, 'home');
-  await Promise.all(['bin', 'data', 'home', 'orchard', 'station'].map(name => mkdir(join(root, name))));
-  const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
-  const fixture = fileURLToPath(new URL('../../tooling/driver/fixtures/codex.mjs', import.meta.url));
-  const shim = `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`;
+  const {root, data, options, shim} = await codexWorkspace(t, ['data', 'orchard', 'station']);
   const override = join(root, 'codex-override');
   const missing = join(root, 'missing-configured-codex');
   const config = join(data, 'config.toml');
   const base = 'version = 1\n[harness]\ndefault = "claude-code"\n';
   await Promise.all([
-    writeFile(join(bin, 'codex'), shim, {mode: 0o700}),
     writeFile(override, shim, {mode: 0o700}),
     writeFile(config, `${base}[harness.executables]\ncodex = ${JSON.stringify(missing)}\n`),
   ]);
@@ -166,19 +190,8 @@ if (process.platform !== 'win32') test('harness retry honors executable edits an
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), root, base, override, missing, orchard.prompt], {
-    env: {
-      OMGUI_SMOKE_ROOT: root,
-      PATH: bin,
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  });
-  const frames = (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  `, fileURLToPath(addon), root, base, override, missing, orchard.prompt], options);
+  const frames = await codexFrames(root);
   assert.deepEqual(frames.filter(frame => frame.method === 'thread/start').map(frame => frame.params.cwd),
     [join(root, 'orchard'), join(root, 'station')]);
   assert.equal(frames.find(frame => frame.method === 'turn/start')?.params.input[0].text, orchard.prompt);
@@ -230,11 +243,8 @@ test('invalid send and start arguments are rejected before opening the workspace
 });
 
 if (process.platform !== 'win32') test('failed native starts never publish a provisional recent session', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const data = join(root, 'data');
-  const home = join(root, 'home');
+  const {root, data, options} = await harnessWorkspace(t, ['data']);
   const omp = join(root, 'omp');
-  await Promise.all([mkdir(data), mkdir(home)]);
   await cp(journals, join(data, 'sessions'), {recursive: true});
   await writeFile(join(data, 'config.toml'), `version = 1\n[harness.executables]\nomp = ${JSON.stringify(omp)}\n`);
   await writeFile(omp, `#!/usr/bin/env node
@@ -283,30 +293,11 @@ setInterval(() => {
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), data, root], {
-    env: {
-      PATH: dirname(process.execPath),
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  });
+  `, fileURLToPath(addon), data, root], options);
 });
 
 if (process.platform !== 'win32') test('sent PNGs are inspectable in order without a reply, including after restart', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const bin = join(root, 'bin');
-  const data = join(root, 'data');
-  const home = join(root, 'home');
-  await Promise.all(['bin', 'home', 'orchard', 'station'].map(name => mkdir(join(root, name))));
-  const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
-  const fixture = fileURLToPath(new URL('../../tooling/driver/fixtures/codex.mjs', import.meta.url));
-  await writeFile(join(bin, 'codex'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, {mode: 0o700});
-
-  const red = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+  const {root, data, options} = await codexWorkspace(t, ['orchard', 'station']);
   const blue = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==';
   const {stdout} = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
@@ -349,20 +340,9 @@ if (process.platform !== 'win32') test('sent PNGs are inspectable in order witho
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), data, join(root, 'orchard'), join(root, 'station'), orchard.prompt, interruptTurn.prompt, red, blue], {
-    env: {
-      OMGUI_SMOKE_ROOT: root,
-      PATH: bin,
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  });
+  `, fileURLToPath(addon), data, join(root, 'orchard'), join(root, 'station'), orchard.prompt, interruptTurn.prompt, red, blue], options);
 
-  const frames = (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const frames = await codexFrames(root);
   const turns = frames.filter(frame => frame.method === 'turn/start' && frame.params.input.length > 1).map(frame => frame.params.input);
   assert.deepEqual(turns.map(([input]) => [input.type, input.text]), [['text', orchard.prompt], ['text', '']]);
   assert.deepEqual(frames.filter(frame => frame.event === 'local-images').map(frame => frame.images), [[red], [blue, red]]);
@@ -411,28 +391,8 @@ if (process.platform !== 'win32') test('sent PNGs are inspectable in order witho
 });
 
 if (process.platform !== 'win32') test('a harness exit rejects pending messages and requires reconnect before sending', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const data = join(root, 'data');
-  const home = join(root, 'home');
-  const bin = join(root, 'bin');
-  await Promise.all([mkdir(data), mkdir(home), mkdir(bin), mkdir(join(root, 'station'))]);
-  const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
-  const fixture = fileURLToPath(new URL('../../tooling/driver/fixtures/codex.mjs', import.meta.url));
-  await writeFile(join(bin, 'codex'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, {mode: 0o700});
+  const {root, data, options} = await codexWorkspace(t, ['data', 'station']);
   await Promise.all(['read-timetable', 'retry-provider'].map(name => writeFile(join(root, name), '')));
-  const options = {
-    env: {
-      OMGUI_SMOKE_ROOT: root,
-      PATH: bin,
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  };
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
   const {stdout: session} = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
@@ -503,7 +463,7 @@ if (process.platform !== 'win32') test('a harness exit rejects pending messages 
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), data, root, feedbackTurn, png], options);
+  `, fileURLToPath(addon), data, root, feedbackTurn, red], options);
 
   await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
@@ -518,18 +478,15 @@ if (process.platform !== 'win32') test('a harness exit rejects pending messages 
       await native.shutdown(data);
     }
   `, fileURLToPath(addon), data, session, orchard.prompt], options);
-  const frames = (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const frames = await codexFrames(root);
   assert.equal(frames.filter(frame => frame.method === 'thread/resume').length, 2);
   assert.deepEqual(frames.filter(frame => frame.method === 'turn/start').map(frame => frame.params.input[0].text),
     [feedbackTurn, 'Check the map [Image #1]', orchard.prompt]);
 });
 
 if (process.platform !== 'win32') test('busy OMP steers with images before completion and drains queued follow-ups in FIFO order', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const data = join(root, 'data');
-  const home = join(root, 'home');
+  const {root, data, options} = await harnessWorkspace(t, ['data']);
   const omp = join(root, 'fake-omp');
-  await Promise.all([mkdir(data), mkdir(home)]);
   await writeFile(join(data, 'config.toml'), `version = 1\n[harness.executables]\nomp = ${JSON.stringify(omp)}\n`);
   await writeFile(omp, `#!/usr/bin/env node
 const assert = require('node:assert/strict');
@@ -602,7 +559,6 @@ createInterface({input:process.stdin, crlfDelay:Infinity}).on('line', line => {
   }
 });
 `, {mode: 0o700});
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
   await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import {readFile, readdir, writeFile} from 'node:fs/promises';
@@ -703,17 +659,7 @@ createInterface({input:process.stdin, crlfDelay:Infinity}).on('line', line => {
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), data, root, png], {
-    env: {
-      PATH: dirname(process.execPath),
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  });
+  `, fileURLToPath(addon), data, root, red], options);
 });
 
 test('shutdown fences subsequent access to the same workspace, including path aliases', async t => {
@@ -896,19 +842,11 @@ test('a replaced script cannot inherit a grant', async t => {
 });
 
 if (process.platform !== 'win32') test('general file attachments stage privately, keep PNG attachments separate, project safely, and clean up on rejection or withdrawal', async t => {
-  const root = await realpath(await temporaryDataDir(t));
-  const bin = join(root, 'bin');
-  const data = join(root, 'data');
-  const home = join(root, 'home');
+  const {root, data, options} = await codexWorkspace(t, ['data', 'orchard']);
   const workspace = join(root, 'orchard');
-  await Promise.all([mkdir(bin), mkdir(data), mkdir(home), mkdir(workspace)]);
   await cp(journals, join(data, 'sessions'), {recursive: true});
-  const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
-  const fixture = fileURLToPath(new URL('../../tooling/driver/fixtures/codex.mjs', import.meta.url));
-  await writeFile(join(bin, 'codex'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, {mode: 0o700});
   await writeFile(join(workspace, 'notes.txt'), 'project file must not be overwritten');
 
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
   const attachedFiles = [
     {name: 'notes.txt', bytes: Buffer.from('staged txt content')},
     {name: 'Makefile', bytes: Buffer.from('build:\n\techo ok\n')},
@@ -979,21 +917,10 @@ if (process.platform !== 'win32') test('general file attachments stage privately
     } finally {
       await native.shutdown(data);
     }
-  `, fileURLToPath(addon), data, root, workspace, png, JSON.stringify(attachedFiles.map(f => ({name: f.name, bytes: Array.from(f.bytes)})))], {
-    env: {
-      OMGUI_SMOKE_ROOT: root,
-      PATH: bin,
-      HOME: home,
-      XDG_DATA_HOME: join(root, 'xdg-data'),
-      XDG_CONFIG_HOME: join(root, 'config'),
-      XDG_CACHE_HOME: join(root, 'cache'),
-      OMGUI_NODE_KEY_STORE: 'file',
-    },
-    timeout: 8_000,
-  });
+  `, fileURLToPath(addon), data, root, workspace, red, JSON.stringify(attachedFiles.map(f => ({name: f.name, bytes: Array.from(f.bytes)})))], options);
 
   const {batchDir} = JSON.parse(stdout);
-  const frames = (await readFile(protocolLog(root), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const frames = await codexFrames(root);
   const turn = frames.find(frame => frame.method === 'turn/start');
   assert.equal(turn.params.input.length, 2);
   assert.equal(turn.params.input[1].type, 'localImage');

@@ -265,18 +265,26 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
     return settings.getAnimations({subtree: true}).every(animation => animation.playState !== 'running');
   }, targetDefault === null);
   await screenshot(contents, 'interop-settings');
-  if (targetDefault === false) {
+  async function reviewDialogs(detail, cancel, exercise) {
     const original = dialog.showMessageBox;
     const reviews = [];
     dialog.showMessageBox = async (_window, options) => {
       assert.equal(options.defaultId, 0);
       assert.equal(options.cancelId, 0);
       assert.equal(options.buttons[0], 'Cancel');
-      assert.match(options.detail, /outside the project/);
+      assert.match(options.detail, detail);
       reviews.push(options.message);
-      return {response: reviews.length % 2 === 1 ? 0 : 1, checkboxChecked: false};
+      return {response: cancel(reviews.length) ? 0 : 1, checkboxChecked: false};
     };
     try {
+      await exercise(reviews);
+    } finally {
+      dialog.showMessageBox = original;
+    }
+  }
+
+  if (targetDefault === false) {
+    await reviewDialogs(/outside the project/, count => count % 2 === 1, async reviews => {
       for (const [id, name] of [['claude-code', 'Claude Code'], ['codex', 'Codex']]) {
         for (const [before, after] of [[false, false], [false, true], [true, false]]) {
           const count = reviews.length;
@@ -299,22 +307,10 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
           assert.equal(reviews.length, count + Number(!before));
         }
       }
-    } finally {
-      dialog.showMessageBox = original;
-    }
+    });
   }
   const agyLabels = ['Inject session tools for Antigravity', 'Use Antigravity permissions for delegation', 'Allow Antigravity as a delegation target'];
-  const original = dialog.showMessageBox;
-  const reviews = [];
-  dialog.showMessageBox = async (_window, options) => {
-    assert.equal(options.defaultId, 0);
-    assert.equal(options.cancelId, 0);
-    assert.equal(options.buttons[0], 'Cancel');
-    assert.match(options.detail, /antigravity\.google\/terms/);
-    reviews.push(options.message);
-    return {response: reviews.length === 1 ? 0 : 1, checkboxChecked: false};
-  };
-  try {
+  await reviewDialogs(/antigravity\.google\/terms/, count => count === 1, async reviews => {
     for (const [index, expected] of [[0, '000'], [0, '100'], [1, '110'], [2, '111']]) {
       const count = reviews.length;
       const saved = async ({settings}, labels, expected) => {
@@ -339,9 +335,7 @@ export async function exerciseInterop(window, {click, clickButton, expectPage, p
     assert.match(reviews[2], /Full access/);
     assert.match(reviews[3], /quota/);
     await screenshot(contents, 'antigravity-interop');
-  } finally {
-    dialog.showMessageBox = original;
-  }
+  });
   await press(contents, 'Escape', {in: ({settings}) => settings?.contains(document.activeElement) && document.activeElement,
     until: ({settings}) => !settings});
 

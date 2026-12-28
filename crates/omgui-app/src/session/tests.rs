@@ -3,6 +3,81 @@ use crate::tests::fixture::{self, Feed, History, Plan, journal, through};
 
 mod handoff;
 
+async fn workspace_endpoint(mut config: SessionConfig) -> (SessionConfig, DropGuard, omgui_mcp::CancellationToken) {
+    let stop = omgui_mcp::CancellationToken::new();
+    let server = omgui_mcp::ToolServer::new(Vec::new(), "workspace");
+    let host = omgui_mcp::HttpHost::start_cancellable(vec![("mcp".into(), server)], stop.clone()).await.unwrap();
+    let token = host.token(omgui_tools_api::CallCtx { session_id: config.session_id.clone(), ..Default::default() });
+    config.mcp_servers.push(host.spec("workspace", "mcp", &token));
+    (config, host.into_guard(), stop)
+}
+
+#[tokio::test]
+async fn workspace_endpoint_follows_only_the_admitted_launch_across_plan_swaps() {
+    let plan = Plan::new(34, "workspace-tools");
+    let (config, host, original) = workspace_endpoint(plan.config(None)).await;
+    let spec = config.mcp_servers[0].clone();
+    let binding = plan.app.start_with_tools("scripted", config, Some(host)).await.unwrap();
+    let (config, host, duplicate) = workspace_endpoint(plan.config(None)).await;
+    let resumed = plan.app.resume_with_tools(plan.id, config, Some(host)).await.unwrap();
+    assert!(Arc::ptr_eq(&binding, &resumed));
+    assert!(duplicate.is_cancelled());
+    assert!(!original.is_cancelled());
+    let (config, host, rejected) = workspace_endpoint(plan.config(None)).await;
+    assert!(plan.app.start_with_tools("scripted", config, Some(host)).await.is_err());
+    assert!(rejected.is_cancelled());
+    assert!(!original.is_cancelled());
+    plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
+    assert!(plan.adapter.seen().configs.last().unwrap().mcp_servers.is_empty());
+    plan.app.set_mode(plan.id, SessionMode::Normal).await.unwrap();
+    assert!(plan.adapter.seen().configs.last().unwrap().mcp_servers.contains(&spec));
+    assert!(!original.is_cancelled());
+    let active = plan.app.binding(plan.id).unwrap();
+    plan.app.retire(plan.id, &active).unwrap().await.unwrap();
+    assert!(original.is_cancelled());
+    let (config, host, replacement) = workspace_endpoint(plan.config(None)).await;
+    plan.app.resume_with_tools(plan.id, config, Some(host)).await.unwrap();
+    assert!(!replacement.is_cancelled());
+    plan.app.shutdown().await.unwrap();
+    assert!(replacement.is_cancelled());
+}
+
+#[tokio::test]
+async fn deleting_a_session_revokes_its_workspace_endpoint_before_waiting_for_the_lane() {
+    let plan = Plan::new(35, "deleting-workspace-tools");
+    let (config, host, stop) = workspace_endpoint(plan.config(None)).await;
+    plan.app.start_with_tools("scripted", config, Some(host)).await.unwrap();
+    let slot = plan.app.slot(plan.id).unwrap();
+    let hold = slot.lane.read().await;
+    let close = plan.app.request_close(plan.id).unwrap().finish(true, false);
+    tokio::pin!(close);
+    assert!(futures::poll!(&mut close).is_pending());
+    assert!(stop.is_cancelled());
+    drop(hold);
+    close.await.unwrap();
+    plan.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_workspace_launch_releases_its_endpoint_without_a_close_event() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let adapter = omgui_harness::testing::ScriptedAdapter::new("scripted").with_start_gate(gate);
+    let (dir, app, adapter) = fixture::scripted(36, adapter);
+    let (config, host, stop) = workspace_endpoint(fixture::plan_config(&dir, "cancelled", None)).await;
+    let mut launch = Box::pin(app.start_with_tools("scripted", config, Some(host)));
+    tokio::select! {
+        _ = &mut launch => panic!("the start gate is closed"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the adapter did not reach its start gate"),
+        () = async {
+            while adapter.seen().starting.is_empty() { tokio::task::yield_now().await; }
+        } => {}
+    }
+    assert!(!stop.is_cancelled());
+    drop(launch);
+    assert!(stop.is_cancelled());
+    app.shutdown().await.unwrap();
+}
+
 impl History {
     async fn card(&self, feed: &mut Feed) -> (NodeId, String) {
         fixture::observe(feed, || self.writer.with_dom(|dom| {

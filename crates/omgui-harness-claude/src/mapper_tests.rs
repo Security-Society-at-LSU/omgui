@@ -240,26 +240,32 @@ fn claude_rate_failure_distinguishes_proxy_cooldown_and_overload() {
     }
 }
 
+const STOPPED_TOOL: &str = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
+
+fn tool_result(mapper: &mut Mapper, name: &str, input: Value, pending: bool, text: &str, error: bool) -> Option<Output> {
+    let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
+    mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
+        {"type":"tool_use","id":"tool","name":name,"input":input}
+    ]}})).unwrap();
+    if pending {
+        assert_eq!(mapper.begin_stop(), Some(turn));
+    }
+    mapper.handle(json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"tool","content":text,"is_error":error}
+    ]}})).unwrap()
+}
+
 #[test]
 fn claude_stopped_tool_result_is_cancelled_only_during_a_pending_stop() {
-    let stopped_text = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
     for (pending, text, expected) in [
-        (true, stopped_text, CallStatus::Cancelled),
+        (true, STOPPED_TOOL, CallStatus::Cancelled),
         (true, "Exit code 1\ncommand failed", CallStatus::Error),
-        (false, stopped_text, CallStatus::Error),
+        (false, STOPPED_TOOL, CallStatus::Error),
     ] {
         let sink = Arc::new(omgui_core::MemorySink::new());
         let mut mapper = Mapper::create(sink.clone(), &SessionConfig::default()).unwrap();
-        let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-        mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
-            {"type":"tool_use","id":"tool","name":"Task","input":{"description":"delegate","prompt":"do it"}}
-        ]}})).unwrap();
-        if pending {
-            assert_eq!(mapper.begin_stop(), Some(turn));
-        }
-        mapper.handle(json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"tool","content":text,"is_error":true}
-        ]}})).unwrap();
+        let input = json!({"description":"delegate","prompt":"do it"});
+        let _ = tool_result(&mut mapper, "Task", input, pending, text, true);
         let dom = sink.dom();
         let call = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some("tool")).unwrap();
         assert_eq!(call.str_attr(attr::STATUS), Some(expected.as_str()), "{pending} {text}");
@@ -274,25 +280,16 @@ fn claude_stopped_tool_result_is_cancelled_only_during_a_pending_stop() {
 
 #[test]
 fn claude_stopped_mcp_tool_result_publishes_no_app() {
-    let stopped_text = "The user doesn't want to proceed with this tool use. The tool use was stopped while running.";
     for (pending, content, error, publishes) in [
-        (true, stopped_text, true, false),
+        (true, STOPPED_TOOL, true, false),
         (true, "ok", false, true),
         (false, "ok", false, true),
     ] {
         let sink = Arc::new(omgui_core::MemorySink::new());
         let mut mapper = Mapper::create(sink, &SessionConfig::default()).unwrap();
         mapper.seed_app_capabilities(&json!(["mcp_tool_ui_meta_v1", "mcp_read_resource_v1"]));
-        let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-        mapper.handle(json!({"type":"assistant","message":{"id":"msg","content":[
-            {"type":"tool_use","id":"tool","name":"mcp__lab__open","input":{"query":"status"}}
-        ]}})).unwrap();
-        if pending {
-            assert_eq!(mapper.begin_stop(), Some(turn));
-        }
-        let output = mapper.handle(json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"tool","content":content,"is_error":error}
-        ]}})).unwrap();
+        let input = json!({"query":"status"});
+        let output = tool_result(&mut mapper, "mcp__lab__open", input, pending, content, error);
         match output {
             Some(Output::Apps(candidates)) => {
                 assert!(publishes, "{pending} {content}");
@@ -657,4 +654,64 @@ fn allow_session_rewrites_suggestion_destinations_to_session() {
     assert!(perms.iter().all(|p| p["destination"] == "session"));
     assert_eq!(perms[0]["rules"][0]["toolName"], "Bash");
     assert_eq!(perms[2]["mode"], "acceptEdits");
+}
+
+#[test]
+fn stream_field_order_preserves_text_thinking_tool_fragments_and_usage_patches() {
+    let replay = |sorted: bool| {
+        let (sink, mut mapper) = started("order", "work");
+        mapper.message_start(json!({"model": "sample", "id": "m"}));
+        for (index, block) in [
+            json!({"text": "", "type": "text"}),
+            json!({"thinking": "", "type": "thinking"}),
+            json!({"name": "Read", "id": "call", "type": "tool_use"}),
+        ].into_iter().enumerate() {
+            mapper.stream(json!({"index": index, "content_block": block, "type": "content_block_start"}));
+        }
+        let before = sink.with_dom(Dom::seq);
+        let input = r#"{ "z": 1, "a": {"y": 2, "x": 3} }"#;
+        for event in [
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"visible"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"reason"}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":input}}),
+            json!({"type":"message_delta","usage":{"output_tokens":7,"input_tokens":13}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_stop","index":1}),
+        ] {
+            let mut frame = json!({"type":"stream_event","event":event,"aux":{"z":1,"a":[{"b":1,"a":2}]}});
+            if sorted { frame.sort_all_objects(); }
+            assert_eq!(mapper.handle(frame).unwrap(), None);
+        }
+        let dom = sink.dom();
+        assert_eq!(context_rows(&dom), ["20 context tokens"]);
+        let stream = mapper.stream.as_ref().unwrap();
+        let texts = stream.blocks.iter().flatten().map(|block| dom.get(block.target).unwrap().text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts, ["visible", "reason", input]);
+        sink.patches().into_iter().filter(|p| p.seq > before).map(|p| (p.seq, p.node, p.op)).collect::<Vec<_>>()
+    };
+    assert_eq!(replay(false), replay(true));
+}
+
+#[test]
+fn nested_and_foreign_streams_are_ignored_while_recorded_payloads_stay_canonical() {
+    let (sink, mut mapper) = started("scope", "work");
+    mapper.native.native_id = Some("owner".into());
+    mapper.message_start(json!({"id":"m"}));
+    mapper.stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text"}}));
+    let before = sink.with_dom(Dom::seq);
+    let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"unexpected"}});
+    for frame in [
+        json!({"type":"stream_event","session_id":"owner","parent_tool_use_id":"nested","event":delta}),
+        json!({"type":"stream_event","session_id":"stale","event":delta}),
+        json!({"type":"stream_event","session_id":"owner","event":{"type":"content_block_delta","delta":{"text":"missing index"}}}),
+    ] {
+        assert_eq!(mapper.handle(frame).unwrap(), None);
+    }
+    assert_eq!(sink.with_dom(Dom::seq), before);
+    mapper.handle(json!({"z":3,"type":"new_event","b":[{"z":1,"a":2}]})).unwrap();
+    let tool = json!({"type":"tool_use","name":"Read","id":"t","input":{"z":1,"a":{"z":2,"a":3}}});
+    mapper.handle(json!({"type":"assistant","message":{"id":"other","content":[tool]}})).unwrap();
+    let dom = sink.dom();
+    assert_eq!(notices(&dom, "new_event").next().unwrap().text, r#"{"b":[{"a":2,"z":1}],"type":"new_event","z":3}"#);
+    assert_eq!(dom.iter().find(|n| n.kind == E::Input).unwrap().text, r#"{"a":{"a":3,"z":2},"z":1}"#);
 }

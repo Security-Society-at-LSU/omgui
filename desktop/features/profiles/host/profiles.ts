@@ -2,12 +2,11 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
   SaveDialogOptions, SaveDialogReturnValue, WebFrameMain,
 } from 'electron';
-import type {PreparedButton} from '../shared/api';
 import {
-  isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
-  parseProfilesSnapshot,
-} from '../shared/profiles';
-import {profilesRequests} from '../shared/wiring';
+  isShellStep, parsePreparedButton, parseProfileCreateResult,
+  parseProfileExportResult, parseProfileImportResult, parseProfilesSnapshot, type PreparedButton,
+  profilesRequests,
+} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProfileDialogs {
@@ -61,10 +60,6 @@ interface ButtonPlan {
   used: Set<number>;
 }
 
-interface ProfilesController {
-  watchWindow(window: BrowserWindow): void;
-}
-
 export function registerProfiles(
   handle: DesktopHandle,
   native: ProfilesNative,
@@ -73,13 +68,12 @@ export function registerProfiles(
   dialogs: ProfileDialogs,
   isShuttingDown: () => boolean,
   plans: ButtonPlanOptions = {},
-): ProfilesController {
+) {
   let dialogOpen = false;
   const now = plans.now ?? Date.now;
   const ttlMs = plans.ttlMs ?? PLAN_TTL_MS;
   const capacity = plans.capacity ?? MAX_PLANS_PER_WINDOW;
   const leases = new Map<string, ButtonPlan>();
-  const watched = new WeakSet<BrowserWindow>();
 
   function release(planId: string): void {
     leases.delete(planId);
@@ -97,17 +91,6 @@ export function registerProfiles(
     for (const [planId, lease] of leases) {
       if (lease.windowId === windowId) release(planId);
     }
-  }
-
-  function watchWindow(window: BrowserWindow): void {
-    if (watched.has(window)) return;
-    watched.add(window);
-    const windowId = window.webContents.id;
-    window.once('closed', () => releaseWindow(windowId));
-    window.webContents.once('render-process-gone', () => releaseWindow(windowId));
-    window.webContents.on('did-start-navigation', details => {
-      if (details.isMainFrame) releaseWindow(windowId);
-    });
   }
 
   function waiting(windowId: number): number {
@@ -138,15 +121,15 @@ export function registerProfiles(
   }
 
   handle(profilesRequests.profilesSnapshot, async () =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSnapshot(dataDir))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesSnapshot(dataDir))), {web: true, effect: 'snapshotProfile'});
   handle(profilesRequests.profilesSwitch, async (_window, slug) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSwitch(dataDir, slug))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesSwitch(dataDir, slug))), {effect: 'switchProfile'});
   handle(profilesRequests.profilesCreate, async (_window, input) =>
     parseProfileCreateResult(JSON.parse(await native.profilesCreate(dataDir, JSON.stringify(input)))));
   handle(profilesRequests.profilesRename, async (_window, slug, name) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesRename(dataDir, slug, name))));
   handle(profilesRequests.profilesDelete, async (_window, slug) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))), {effect: 'deleteProfile'});
   handle(profilesRequests.profilesSaveLayout, async (_window, slug, layout) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, slug, JSON.stringify(layout)))));
   handle(profilesRequests.profilesSaveButton, async (_window, input) =>
@@ -298,5 +281,5 @@ export function registerProfiles(
     }
   });
 
-  return {watchWindow};
+  return releaseWindow;
 }

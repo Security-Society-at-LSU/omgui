@@ -1,9 +1,11 @@
 import {dialog, type BrowserWindow} from 'electron';
 import {projectGrants} from './projectGrants';
 import {realpath} from 'node:fs/promises';
-import {preferencesRequests as requests} from '../shared/wiring';
-import type {ConfiguredTools, DocumentRow, RoleInventory, PreferencesDocument, PreferencesSettings} from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import {
+  preferencesRequests as requests, type ConfiguredTools, type DocumentRow, type RoleInventory,
+  type PreferencesDocument, type PreferencesSettings,
+} from '../shared/api';
+import {windowDialogs, type DesktopHandle} from '../../../app/host/api';
 
 export interface PreferencesNative {
   preferencesDocuments(dataDir: string, project: string | null, tab: string): Promise<string>;
@@ -22,19 +24,7 @@ function nativeJson<T>(source: string): T {
 
 export function registerPreferences(handle: DesktopHandle, native: PreferencesNative, dataDir: string) {
   const {grant, projectPath, lastFolder} = projectGrants<BrowserWindow>();
-  const prompting = new WeakSet<BrowserWindow>();
-  async function prompt<T>(window: BrowserWindow, action: () => Promise<T>): Promise<T | null> {
-    if (prompting.has(window)) throw new Error('A preferences dialog is already open');
-    const frame = window.webContents.mainFrame;
-    prompting.add(window);
-    try {
-      const answer = await action();
-      if (window.isDestroyed() || window.webContents.isDestroyed() || window.webContents.mainFrame !== frame) return null;
-      return answer;
-    } finally {
-      prompting.delete(window);
-    }
-  }
+  const {prompt, confirm} = windowDialogs('A preferences dialog is already open', (window, options) => dialog.showMessageBox(window, options));
 
   handle(requests.preferencesChooseProject, async window => {
     const answer = await prompt(window, () => dialog.showOpenDialog(window, {
@@ -46,49 +36,46 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
     return grant(window, label);
   });
   handle(requests.preferencesDocuments, async (window, project, tab) =>
-    nativeJson<DocumentRow[]>(await native.preferencesDocuments(dataDir, projectPath(window, project), tab)));
+    nativeJson<DocumentRow[]>(await native.preferencesDocuments(dataDir, projectPath(window, project), tab)), {web: true});
   handle(requests.preferencesReadDocument, async (window, project, key) =>
-    nativeJson<PreferencesDocument>(await native.preferencesReadDocument(dataDir, projectPath(window, project), JSON.stringify(key))));
+    nativeJson<PreferencesDocument>(await native.preferencesReadDocument(dataDir, projectPath(window, project), JSON.stringify(key))), {web: true});
   handle(requests.preferencesEditRule, async (window, project, edit) => {
     if (edit.text === null) {
       projectPath(window, project);
       const name = edit.key.name.replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
-      const answer = await prompt(window, () => dialog.showMessageBox(window, {
-        type: 'warning', title: 'Delete rule?', message: `Delete “${name}”?`,
+      if (!await confirm(window, {
+        title: 'Delete rule?', message: `Delete “${name}”?`,
         detail: edit.key.scope === 'global'
           ? 'This removes the instruction file for all projects.'
           : 'This removes the instruction file from the selected project.',
-        buttons: ['Cancel', 'Delete rule'], defaultId: 0, cancelId: 0, noLink: true,
-      }));
-      if (answer?.response !== 1) return null;
+        button: 'Delete rule',
+      })) return null;
     }
     return nativeJson<PreferencesDocument>(await native.preferencesEditRule(dataDir, projectPath(window, project), JSON.stringify(edit)));
-  });
+  }, {web: {desktopOnly: (_, edit) => edit.text === null}});
   handle(requests.preferencesModelRoles, async (_window, revision) =>
-    nativeJson<RoleInventory | null>(await native.preferencesModelRoles(dataDir, revision)));
-  handle(requests.preferencesEditModelRole, (_window, change) => native.preferencesEditModelRole(dataDir, JSON.stringify(change)));
-  handle(requests.preferencesTools, async () => nativeJson<ConfiguredTools>(await native.preferencesTools(dataDir)));
-  handle(requests.preferencesSettings, async () => nativeJson<PreferencesSettings>(await native.preferencesSettings(dataDir)));
+    nativeJson<RoleInventory | null>(await native.preferencesModelRoles(dataDir, revision)), {web: true});
+  handle(requests.preferencesEditModelRole, (_window, change) => native.preferencesEditModelRole(dataDir, JSON.stringify(change)), {web: true});
+  handle(requests.preferencesTools, async () => nativeJson<ConfiguredTools>(await native.preferencesTools(dataDir)), {web: true});
+  handle(requests.preferencesSettings, async () => nativeJson<PreferencesSettings>(await native.preferencesSettings(dataDir)), {web: true});
   handle(requests.preferencesEditSetting, async (window, change) => {
     if (change.kind === 'interopUnverified' && change.value) {
-      const answer = await prompt(window, () => dialog.showMessageBox(window, {
-        type: 'warning', title: 'Allow unverified access levels?',
+      if (!await confirm(window, {
+        title: 'Allow unverified access levels?',
         message: 'Unverified levels use native mappings that live evidence has not confirmed.',
         detail: 'Enabling this lets other sessions grant those levels to this harness. Native enforcement remains unverified, not guaranteed. You can turn it off at any time.',
-        buttons: ['Cancel', 'Allow unverified levels'], defaultId: 0, cancelId: 0, noLink: true,
-      }));
-      if (answer?.response !== 1) return null;
+        button: 'Allow unverified levels',
+      })) return null;
     }
     if (change.kind === 'interopHarness' && !change.injection && change.value &&
         (change.harness === 'claude-code' || change.harness === 'codex')) {
       const label = change.harness === 'claude-code' ? 'Claude Code' : 'Codex';
-      const answer = await prompt(window, () => dialog.showMessageBox(window, {
-        type: 'warning', title: `Allow delegation to ${label}?`,
+      if (!await confirm(window, {
+        title: `Allow delegation to ${label}?`,
         message: `Other sessions can start ${label} tasks using your CLI account and quota.`,
         detail: 'Full access can change files outside the project and run commands without asking. Only enable this for a CLI and projects you trust.',
-        buttons: ['Cancel', 'Allow delegation'], defaultId: 0, cancelId: 0, noLink: true,
-      }));
-      if (answer?.response !== 1) return null;
+        button: 'Allow delegation',
+      })) return null;
     }
     if ((change.kind === 'appRules' || change.kind === 'interopHarness' || change.kind === 'interopCallerMode') &&
         change.harness === 'antigravity' && change.value) {
@@ -99,14 +86,16 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
           : change.injection
             ? ['Enable session tools', 'New Antigravity sessions can call app tools and delegate work to enabled targets.']
             : ['Allow delegation', 'Other sessions can start Antigravity tasks using your signed-in CLI and plan quota.'];
-      const answer = await prompt(window, () => dialog.showMessageBox(window, {
-        type: 'warning', title: `${action} for Antigravity?`, message,
+      if (!await confirm(window, {
+        title: `${action} for Antigravity?`, message,
         detail: 'Use the official, unmodified agy CLI with your own account. Antigravity terms, §6: https://antigravity.google/terms',
-        buttons: ['Cancel', action], defaultId: 0, cancelId: 0, noLink: true,
-      }));
-      if (answer?.response !== 1) return null;
+        button: action,
+      })) return null;
     }
     return nativeJson<PreferencesSettings>(await native.preferencesEditSetting(dataDir, JSON.stringify(change)));
+  }, {
+    web: {desktopOnly: change => change.kind === 'appRules' && change.harness === 'antigravity' && change.value},
+    effect: change => change.kind === 'defaultHarness' ? 'harnesses' : undefined,
   });
   return projectPath;
 }

@@ -1,27 +1,26 @@
-use super::{Installed, InstalledRegistry, Inventory, Listing, Plugin, catalog_reader, read_json};
+use super::{CatalogReader, Installed, InstalledRegistry, Listing, Plugin, read_json};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-pub(super) fn list(home: &Path, cwd: &Path) -> Inventory {
+pub(super) fn list(home: &Path, cwd: &Path, available: bool) -> Listing {
     let config = omgui_exec::paths::tool_home("CLAUDE_CONFIG_DIR", home, ".claude");
     let cache = omgui_exec::paths::tool_home("CLAUDE_CODE_PLUGIN_CACHE_DIR", &config, "plugins");
-    list_at(&config, &cache, cwd)
+    list_at(&config, &cache, cwd, available)
 }
 
-fn list_at(config: &Path, plugins: &Path, cwd: &Path) -> Inventory {
+fn list_at(config: &Path, plugins: &Path, cwd: &Path, available: bool) -> Listing {
     let mut installed = Listing::default();
     read_installed(&plugins.join("installed_plugins.json"), config, cwd, &mut installed);
-    let mut inventory = Inventory::from_installed(installed);
-    if config.join("plugins/synced").read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
-        inventory
-            .installed
+    if !available && config.join("plugins/synced").read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
+        installed
             .notices
             .push("Plugins synced from claude.ai are not listed: Claude keeps no local install records for them.".into());
     }
-    read_catalogs(&plugins.join("known_marketplaces.json"), &mut inventory.installed.rows, &mut inventory.available);
-    inventory
+    installed.with_catalog(available, |out, catalog| {
+        read_catalogs(&plugins.join("known_marketplaces.json"), out, catalog);
+    })
 }
 
 fn read_installed(path: &Path, config: &Path, cwd: &Path, out: &mut Listing) {
@@ -82,13 +81,12 @@ pub(super) fn scope_enabled(scope: &str, cwd: &Path, config: Option<&Path>, id: 
     read_enabled(&settings_path(scope, cwd, config)?)(id)
 }
 
-fn read_catalogs(path: &Path, installed: &mut [Plugin], out: &mut Listing) {
+fn read_catalogs(path: &Path, out: &mut Listing, catalog: &mut CatalogReader<'_>) {
     let marketplaces = match read_json::<BTreeMap<String, Value>>(path) {
         Ok(Some(marketplaces)) if !marketplaces.is_empty() => marketplaces,
         Ok(_) => return out.notices.push("No Claude plugin marketplaces are cached.".into()),
         Err(err) => return out.notices.push(format!("Could not read Claude's plugin marketplaces: {err}", err = err.message)),
     };
-    let mut catalog = catalog_reader(installed);
     for (name, marketplace) in marketplaces {
         let Some(location) = marketplace.get("installLocation").and_then(Value::as_str).map(Path::new).filter(|p| p.is_absolute()) else {
             out.notices.push(format!("No local catalog for marketplace {name}."));

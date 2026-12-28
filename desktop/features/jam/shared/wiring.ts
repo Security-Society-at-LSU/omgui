@@ -64,26 +64,24 @@ function waitTime(value: unknown) {
   return value;
 }
 
-const request = requestsFor<JamApi>();
-
-const requests = {
+const requests = requestsFor<JamApi>()({
   jamLibrary: jamLibraryRequest,
-  jamReviews: request('jamReviews', 3, ([sessionId, revision, waitMs]) => {
+  jamReviews: [3, ([sessionId, revision, waitMs]) => {
     if (revision !== null && (typeof revision !== 'string' || !/^$|^[A-Za-z0-9_.-]{1,128}:[0-9]{1,20}$/.test(revision))) {
       throw new TypeError('Invalid Jam program revision');
     }
     return [parseSessionId(sessionId), revision, waitTime(waitMs)];
-  }),
-  jamSnapshot: request('jamSnapshot', 4, ([sessionId, revision, detail, waitMs]) => {
+  }],
+  jamSnapshot: [4, ([sessionId, revision, detail, waitMs]) => {
     if (revision !== null && (typeof revision !== 'string' || !/^$|^[A-Za-z0-9_.-]{1,128}:[0-9]{1,20}:[0-9]{1,20}$/.test(revision))) {
       throw new TypeError('Invalid Jam revision');
     }
     return [parseSessionId(sessionId), revision, detail === null ? null : parseSessionId(detail), waitTime(waitMs)];
-  }),
-  jamAction: request('jamAction', 2, ([sessionId, action]) => [parseSessionId(sessionId), parseAction(action)],
+  }],
+  jamAction: [2, ([sessionId, action]) => [parseSessionId(sessionId), parseAction(action)],
     ([, action], hasGesture) => {
       if (action.kind === 'review') extensionRegistry.requireGesture(manifest.id, 'jamReview', hasGesture);
-    }),
-};
+    }],
+});
 
 export const jamExtension = {manifest: manifest as ExtensionManifest, requests};

@@ -1,14 +1,4 @@
-import type {ActivityRow, TimelineUpdate} from './api';
-
-export function compareActivityIds(a: string, b: string): number {
-  return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
-}
-
-const maxRevision = '18446744073709551615';
-export function isTimelineRevision(value: unknown): value is string {
-  return typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value)
-    && compareActivityIds(value, maxRevision) <= 0;
-}
+import {type ActivityRow, type TimelineUpdate, isTimelineRevision} from './api';
 
 function id(value: unknown): value is string { return value !== '0' && isTimelineRevision(value); }
 function ids(value: unknown): value is string[] { return Array.isArray(value) && value.every(id); }

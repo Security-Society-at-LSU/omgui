@@ -9,7 +9,7 @@ export interface SessionControlsNative {
 
 export function registerSessionControls(handle: DesktopHandle, native: SessionControlsNative, dataDir: string) {
   handle(sessionControlsRequests.sessionControls, async (_window, session, harness, catalog, project) =>
-    JSON.parse(await native.sessionControls(dataDir, session, harness, catalog, project)) as SessionControlState);
+    JSON.parse(await native.sessionControls(dataDir, session, harness, catalog, project)) as SessionControlState, {web: true});
   handle(sessionControlsRequests.sessionControlsSet, async (_window, session, selection) =>
-    (await native.sessionControlsSet(dataDir, session, JSON.stringify(selection))) ?? null);
+    (await native.sessionControlsSet(dataDir, session, JSON.stringify(selection))) ?? null, {web: true});
 }

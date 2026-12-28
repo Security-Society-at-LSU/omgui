@@ -1,8 +1,10 @@
 import type {BrowserWindow, Dialog, WebContents, WebFrameMain} from 'electron';
-import {parseUserTileInstance, type UserTileCatalog, type UserTileDef} from '../shared/api';
+import {
+  parseUserTileInstance, type UserTileCatalog, type UserTileDef, userTilesRequests, parseUserTileReview,
+  parseUserTiles,
+} from '../shared/api';
 import {grants, type WorkerBroker, type WorkerNative} from '../../extensions/host/api';
 import type {DesktopHandle} from '../../../app/host/api';
-import {userTilesRequests, parseUserTileReview, parseUserTiles} from '../shared/wiring';
 
 export interface UserTilesNative extends WorkerNative {
   userTiles(dataDir: string, revision: string | null): Promise<string | null | undefined>;
@@ -36,7 +38,7 @@ export function registerUserTiles(handle: DesktopHandle, native: UserTilesNative
     if (!def || def.revision !== revision) throw new Error('Tile extension changed');
     return def.manifest.id;
   }
-  handle(userTilesRequests.userTileRpc, broker.rpc);
+  handle(userTilesRequests.userTileRpc, broker.rpc, {web: true});
   handle(userTilesRequests.userTileAction, (window, instance, revision, session, cmd) =>
     broker.action(window, owner(parseUserTileInstance(instance)!.definitionId, revision), instance, revision, session, cmd));
   handle(userTilesRequests.userTilePermissions, async (window, id, revision, grant) => {
@@ -44,7 +46,7 @@ export function registerUserTiles(handle: DesktopHandle, native: UserTilesNative
     if (grant) await grants.requestGrant(window, key);
     else await grants.revoke(key);
     dirty = true;
-  });
+  }, {effect: 'workspace'});
   async function refresh() {
     const json = await native.userTiles(dataDir, dirty ? null : nativeRevision);
     if (json == null) return;
@@ -74,12 +76,12 @@ export function registerUserTiles(handle: DesktopHandle, native: UserTilesNative
     refreshing ??= refresh().catch(error => { dirty = true; throw error; }).finally(() => { refreshing = undefined; });
     await refreshing;
     return !cached || cached.revision === revision ? null : cached;
-  });
-  handle(userTilesRequests.saveUserTile, (_window, definition) => native.saveUserTile(dataDir, JSON.stringify(definition)));
+  }, {web: true});
+  handle(userTilesRequests.saveUserTile, (_window, definition) => native.saveUserTile(dataDir, JSON.stringify(definition)), {effect: 'workspace'});
   handle(userTilesRequests.userTileState, async (_window, instance, revision, session) =>
-    JSON.parse(await native.userTileState(dataDir, instance, revision, session)));
+    JSON.parse(await native.userTileState(dataDir, instance, revision, session)), {web: true});
   handle(userTilesRequests.persistUserTile, (_window, instance, revision, value) =>
-    native.persistUserTile(dataDir, instance, revision, value));
+    native.persistUserTile(dataDir, instance, revision, value), {web: true});
 
   let reviewingUserTile = false;
   handle(userTilesRequests.grantUserTile, async (window, id, allow) => {
@@ -114,7 +116,7 @@ export function registerUserTiles(handle: DesktopHandle, native: UserTilesNative
     } finally {
       reviewingUserTile = false;
     }
-  });
+  }, {effect: 'workspace'});
 }
 
 export function trackDetachedUserTiles(contents: WebContents) {

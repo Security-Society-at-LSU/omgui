@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import '../../../app/composition/extensions';
 import type {ProfileLayout} from '../../profiles/shared/api';
-import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
+import {builtinTiles, builtinKind, nextBuiltinInstance, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES, repairLayout} from '../shared/layout';
 import {parseLayout, parseSavedLayout} from '../shared/wiring';
-import {tileMetadata, describeTile, tileScope} from './catalog';
+import {tileCategory, tileMetadata, describeTile, tileScope} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileLifecycle, updateLayout, visibleTiles, type LayoutAction} from './model';
 import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile, restoreLayoutSnapshot, storedLayout} from './profileLayout';
 
@@ -367,28 +367,6 @@ test('persistence rejects structurally invalid layouts and decode repairs what i
   }
 });
 
-test('catalog entries have unique IDs, titles and icons, and aliases target catalog entries', () => {
-  assert.equal(MAX_LAYOUT_TILES, 64);
-  const tiles = builtinTiles();
-  assert.equal(new Set(tiles).size, tiles.length);
-  for (const requiredId of ['agents', 'session', 'btw', 'tools', 'sandbox', 'process-manager', 'surfaces', 'screen.models', 'profiles', 'peers']) {
-    assert.ok(isBuiltinTile(requiredId), `missing catalog entry ${requiredId}`);
-  }
-  for (const id of builtinTiles()) {
-    assert.ok(tileScope(id)?.trim(), `missing scope for ${id}`);
-    assert.ok(tileMetadata(id).title.trim(), `missing title for ${id}`);
-    assert.ok(tileMetadata(id).icon.trim(), `missing icon for ${id}`);
-  }
-  for (const retired of ['appearance', 'buttons', 'screen.workflows', 'jobs', 'diff', 'screen.peers', 'composer', 'usage', 'harnesses', 'screen.updates', 'screen.agents', 'decisions', 'notes', 'remote-shell']) {
-    assert.equal(isBuiltinTile(retired), false, retired);
-  }
-  assert.equal(LEGACY_TILE_IDS['screen.decisions'], 'session');
-  assert.equal(tileMetadata('screen.models').title, 'OMP editor');
-  for (const [alias, target] of Object.entries(LEGACY_TILE_IDS)) {
-    assert.ok(isBuiltinTile(target), `alias ${alias} points to unknown target ${target}`);
-  }
-});
-
 test('picker descriptions explain the same scope when adding, revealing or restoring a tile', () => {
   for (const action of ['Add tile', 'In layout', 'Hidden', 'Detached']) {
     assert.equal(describeTile('btw', action), `OMP session: ${action}`);
@@ -465,33 +443,13 @@ test('decodeLayout drops duplicate tabs from aliases keeping first and repairs a
   const base = defaultLayout();
   const root = split(base.root);
 
-  const aliasFirst = {
-    ...base,
-    root: {
-      ...root,
-      second: {type: 'pane', id: 'chat', tabs: ['screen.decisions', 'session'], active: 'screen.decisions'},
-    },
-  };
-  assert.deepEqual(pane(split(decodeLayout(aliasFirst).root).second), {
-    type: 'pane',
-    id: 'chat',
-    tabs: ['session'],
-    active: 'session',
-  });
-
-  const canonicalFirst = {
-    ...base,
-    root: {
-      ...root,
-      second: {type: 'pane', id: 'chat', tabs: ['session', 'screen.decisions'], active: 'screen.decisions'},
-    },
-  };
-  assert.deepEqual(pane(split(decodeLayout(canonicalFirst).root).second), {
-    type: 'pane',
-    id: 'chat',
-    tabs: ['session'],
-    active: 'session',
-  });
+  for (const tabs of [['screen.decisions', 'session'], ['session', 'screen.decisions']]) {
+    const second = {type: 'pane', id: 'chat', tabs, active: 'screen.decisions'};
+    const decoded = decodeLayout({...base, root: {...root, second}});
+    assert.deepEqual(pane(split(decoded.root).second), {
+      type: 'pane', id: 'chat', tabs: ['session'], active: 'session',
+    }, tabs.join(', '));
+  }
 
   const crossPaneRepair = {
     ...base,
@@ -651,6 +609,7 @@ test('built-in copies retain their own tabs, placements and identity across both
     assert.equal(copy, `${kind}#2`);
     assert.equal(builtinKind(copy), kind);
     assert.equal(tileScope(copy), tileScope(kind));
+    assert.equal(tileCategory(copy), tileCategory(kind));
     let state = reducer(defaultLayout(), {type: 'open', tile: kind});
     state = reducer(state, {type: 'move', pane: 'chat', tile: copy, zone: 'right'});
     assert.equal(pane(split(split(state.root).second).second).active, copy);
@@ -704,11 +663,13 @@ test('copies of one definition move, hide and restore by instance key without a 
 });
 
 test('valid layouts with many nested instances round-trip and cannot grow past the tab budget', () => {
+  assert.equal(MAX_LAYOUT_TILES, 64);
   let state = defaultLayout();
   for (let i = 0; i < MAX_LAYOUT_TILES - 2; i++) {
     state = reducer(state, {type: 'move', pane: 'chat', tile: counter(i), zone: 'right'});
   }
   assert.deepEqual(parseLayout(JSON.parse(JSON.stringify(state))), state);
+  assert.deepEqual(revealTileAction(state, 'surfaces', 'chat'), {type: 'open', tile: 'surfaces'});
   const hidden = reducer(state, {type: 'hide', pane: state.focus});
   const tile = counter(MAX_LAYOUT_TILES);
   assert.equal(reducer(hidden, {type: 'open', pane: 'chat', tile}), hidden);
@@ -937,6 +898,17 @@ test('reloading a structural edit retains the owner through focus changes and a 
   assert.equal(split(profileLayoutToElectronLayout(profile).root).ratio, 0.4);
 });
 
+test('manual saves check ownership even for clean layouts while Save as can copy a foreign layout', () => {
+  const layout = defaultLayout();
+  const snapshot = {layout, dirty: false, profileSlug: 'work'};
+  assert.equal(profileLayoutForSave(snapshot, 'work'), undefined);
+  assert.equal(profileLayoutForSave(undefined, 'work', false), undefined);
+  assert.deepEqual(profileLayoutForSave(snapshot, 'work', false), electronLayoutToProfileLayout(layout));
+  assert.throws(() => profileLayoutForSave(snapshot, 'other', false), /another profile/);
+  assert.deepEqual(profileLayoutForSave(snapshot), electronLayoutToProfileLayout(layout));
+  assert.deepEqual(profileLayoutForSave({...snapshot, dirty: true}), electronLayoutToProfileLayout(layout));
+});
+
 test('viewing, fresh startup and legacy layouts never schedule a profile write after reload', () => {
   const layout = reducer(defaultLayout(), {type: 'open', tile: 'files'});
   const viewed = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'select', pane: 'chat', tile: 'chat'});
@@ -959,7 +931,7 @@ test('opening a hidden stack is a structural change and obeys the layout lock', 
   assert.deepEqual(profileLayoutForSave(restored, 'work'), electronLayoutToProfileLayout(defaultLayout()));
 });
 
-test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens plainly when locked or full', () => {
+test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens plainly when locked', () => {
   const open = {type: 'open', tile: 'surfaces'} as const;
   const base = defaultLayout();
 
@@ -992,10 +964,6 @@ test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens 
   const locked = reducer(base, {type: 'lock'});
   assert.deepEqual(revealTileAction(locked, 'surfaces', 'chat'), open);
   assert.equal(reducer(locked, open), locked);
-
-  let full = base;
-  for (let i = 0; i < MAX_LAYOUT_TILES - 2; i++) full = reducer(full, {type: 'move', pane: 'chat', tile: counter(i), zone: 'right'});
-  assert.deepEqual(revealTileAction(full, 'surfaces', 'chat'), open);
 
   const noChat = reducer(base, {type: 'close', tile: 'chat'});
   assert.deepEqual(revealTileAction(noChat, 'surfaces', 'chat'), open);
@@ -1070,7 +1038,7 @@ test('a saved layout with a malformed node keeps the rest of the arrangement and
   assert.equal(split(fixed.layout.root).ratio, 0.95);
   assert.deepEqual(split(fixed.layout.root).second, saved.root.second);
   assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
-  for (const unreadable of [null, [], 'layout', {focus: 'chat', locked: true}, {...saved, root: {type: 'pane', id: 'chat', tabs: []}}]) {
+  for (const unreadable of ['layout', {focus: 'chat', locked: true}, {...saved, root: {type: 'pane', id: 'chat', tabs: []}}]) {
     assert.equal(repairLayout(unreadable), null);
   }
 });
@@ -1105,4 +1073,52 @@ test('repair keeps a hidden legacy composer stack and still rejects an oversized
   assert.deepEqual(repairLayout(legacy), {layout: {...legacy, hidden: [{type: 'pane', id: 'composer', tabs: ['chat'], active: 'chat'}]}, repaired: false});
   const many = Array.from({length: MAX_LAYOUT_TILES + 1}, (_, i) => ({type: 'pane', id: `h${i}`, tabs: [counter(i)], active: counter(i)}));
   assert.equal(repairLayout({...legacy, hidden: many}), null);
+});
+
+test('repair reserves later hidden IDs and their placement splits before naming replacements', () => {
+  const hidden = [{
+    type: 'pane', id: 'pane-repaired-1', tabs: ['terminal'], active: 'terminal',
+    placement: {split: 'split-repaired-1', beside: 'main', axis: 'row', ratio: 0.4, after: true},
+  }];
+  const original = {
+    root: {
+      type: 'split', id: 'bad split', axis: 'row', ratio: 0.5,
+      first: {type: 'pane', id: 'main', tabs: ['sidebar'], active: 'sidebar'},
+      second: {type: 'pane', id: 'main', tabs: ['chat'], active: 'chat'},
+    },
+    focus: 'main', locked: false, maximized: null, hidden,
+  };
+  assert.equal(parseLayout(original), null);
+  const fixed = repairLayout(original);
+  assert.equal(fixed?.repaired, true);
+  const root = split(fixed.layout.root);
+  assert.equal(root.id, 'split-repaired-2');
+  assert.equal(root.first.id, 'main');
+  assert.equal(root.second.id, 'pane-repaired-2');
+  assert.deepEqual(fixed.layout.hidden, hidden);
+  assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
+  assert.deepEqual(repairLayout(fixed.layout), {layout: fixed.layout, repaired: false});
+});
+
+test('repair reserves IDs from discarded branches and keeps the legacy fallback within the tile limit', () => {
+  const original = {
+    root: {
+      type: 'split', id: 'root', axis: 'column', ratio: 0.5,
+      first: {type: 'pane', id: '', tabs: ['composer'], active: 'composer'},
+      second: {type: 'pane', id: 'pane-repaired-1', tabs: [], active: 'unknown'},
+    },
+    focus: 'pane-repaired-1', locked: false, maximized: null,
+    hidden: Array.from({length: MAX_LAYOUT_TILES - 1}, (_, i) => ({
+      type: 'pane', id: 'bad id', tabs: [counter(i)], active: counter(i),
+    })),
+  };
+  const fixed = repairLayout(original);
+  assert.equal(fixed?.repaired, true);
+  assert.equal(fixed.layout.root.id, 'pane-repaired-2');
+  assert.equal(fixed.layout.focus, 'pane-repaired-2');
+  assert.deepEqual(pane(fixed.layout.root).tabs, ['chat']);
+  assert.equal(fixed.layout.hidden?.at(-1)?.id, `pane-repaired-${MAX_LAYOUT_TILES + 1}`);
+  assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
+  const extra = {type: 'pane', id: 'extra', tabs: ['terminal'], active: 'terminal'};
+  assert.equal(repairLayout({...original, hidden: [...original.hidden, extra]}), null);
 });

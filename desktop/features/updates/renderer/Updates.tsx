@@ -1,8 +1,8 @@
 import {client} from './client';
 import {useEffect, useSyncExternalStore} from 'react';
 import {Badge, Button, Card, HStack, Heading, Icon, RadioList, RadioListItem, Text} from '@astryxdesign/core';
-import {isManagedUpdateProduct, updateCount} from '../shared/updates';
-import type {UpdateProduct, UpdatesOverview} from '../shared/api';
+import {updateCount} from '../shared/updates';
+import {isManagedUpdateProduct, type UpdateProduct, type UpdatesOverview} from '../shared/api';
 import {createUpdatesStore} from './updatesState';
 import type {UpdatesButtonProps} from './api';
 import './updates.css';

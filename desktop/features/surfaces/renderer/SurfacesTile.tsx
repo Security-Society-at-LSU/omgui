@@ -8,7 +8,7 @@ import {
   VStack,
 } from '@astryxdesign/core';
 import {TileTabs} from '../../../ui/TileTabs';
-import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
+import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/api';
 import type {SurfaceDocument, SurfaceEntry, SurfaceFrame, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {
   activeSurface, browserNote, captureNote, followSurfaces, InputQueue, kindLabel, LAUNCHER, linkAt, modifiers,

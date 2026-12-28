@@ -1,6 +1,5 @@
 import {diagnosticPlatform} from './platform';
-import {randomUUID} from 'node:crypto';
-import {mkdir, open, rename, rm} from 'node:fs/promises';
+import {replacePrivateFile} from './api';
 import {join} from 'node:path';
 
 export const STARTUP_DIAGNOSTIC_FILE = 'startup-diagnostic.json';
@@ -92,18 +91,5 @@ export async function writeStartupDiagnostic(
 ): Promise<void> {
   const content = formatStartupDiagnostic(stage, build, now);
   const path = startupDiagnosticPath(dataDir);
-  await mkdir(dataDir, {recursive: true, mode: 0o700});
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temp, 'wx', 0o600);
-  try {
-    try {
-      await file.writeFile(content, 'utf8');
-    } finally {
-      await file.close();
-    }
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, {force: true});
-    throw error;
-  }
+  return replacePrivateFile(dataDir, path, 'close', () => content);
 }

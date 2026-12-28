@@ -1,8 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import type {BrowserWindow} from 'electron';
-import {CHOSEN_FOLDER, parseFolderFileText, parsePeersFork, parsePeersScan, parsePeersSnapshot} from '../shared/peers';
+import {
+  CHOSEN_FOLDER, parseFolderFileText, parsePeersFork, parsePeersScan, parsePeersSnapshot,
+  peersRequests as requests,
+} from '../shared/api';
 import {parseTranscript} from '../../transcript/shared/api';
-import {peersRequests as requests} from '../shared/wiring';
 import type {ClientHandle, DesktopHandle, Owners} from '../../../app/host/api';
 
 export interface PeersNative {
@@ -71,7 +73,7 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
 
   client(requests.peersSnapshot, owner => snapshot(native.peersSnapshot(dataDir, owners.get(owner))));
   client(requests.peersCheckPresence, owner => snapshot(native.peersCheckPresence(dataDir, owners.get(owner))));
-  handle(requests.peersRestartNode, owner => snapshot(native.peersRestartNode(dataDir, owners.get(owner))));
+  handle(requests.peersRestartNode, owner => snapshot(native.peersRestartNode(dataDir, owners.get(owner))), {effect: 'network'});
   handle(requests.peersAddPeer, (owner, key, address) => snapshot(native.peersAddPeer(dataDir, owners.get(owner), key, address)));
   handle(requests.peersAddNearby, (owner, key) => snapshot(native.peersAddNearby(dataDir, owners.get(owner), key)));
   handle(requests.peersRenamePeer, (owner, key, name) => snapshot(native.peersRenamePeer(dataDir, owners.get(owner), key, name)));
@@ -100,11 +102,11 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
   handle(requests.peersRenewGrant, (owner, id) => snapshot(native.peersRenewGrant(dataDir, owners.get(owner), id)));
   handle(requests.peersRevokeGrant, (owner, id) => snapshot(native.peersRevokeGrant(dataDir, owners.get(owner), id)));
   handle(requests.peersScanTailnet, async owner => parsePeersScan(await native.peersScanTailnet(dataDir, owners.get(owner))));
-  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(native.peersSetTailscaleMode(dataDir, owners.get(owner), mode)));
+  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(native.peersSetTailscaleMode(dataDir, owners.get(owner), mode)), {effect: 'network'});
   handle(requests.peersSaveTailscaleSettings, (owner, hostname, sshRouting) =>
-    snapshot(native.peersSaveTailscaleSettings(dataDir, owners.get(owner), hostname, sshRouting)));
-  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(native.peersSubmitTailscaleAuthKey(dataDir, owners.get(owner), authKey)));
-  handle(requests.peersTailscaleLogout, owner => snapshot(native.peersTailscaleLogout(dataDir, owners.get(owner))));
+    snapshot(native.peersSaveTailscaleSettings(dataDir, owners.get(owner), hostname, sshRouting)), {effect: 'network'});
+  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(native.peersSubmitTailscaleAuthKey(dataDir, owners.get(owner), authKey)), {effect: 'network'});
+  handle(requests.peersTailscaleLogout, owner => snapshot(native.peersTailscaleLogout(dataDir, owners.get(owner))), {effect: 'network'});
   handle(requests.peersOpenTailscaleLogin, async () => {
     const url = tailscaleLoginUrl(await native.peersTailscaleAuthUrl(dataDir));
     try { await deps.openExternal(url); }
@@ -128,7 +130,7 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
   client(requests.peersSendRemotePrompt, (owner, screen, text) => native.peersSendRemotePrompt(dataDir, owners.get(owner), screen, text));
   client(requests.peersAnswerRemoteDecision, (owner, screen, decision, values, reason) =>
     native.peersAnswerRemoteDecision(dataDir, owners.get(owner), screen, decision, values, reason));
-  handle(requests.peersForkRemoteSession, async (owner, peer, session) =>
+  client(requests.peersForkRemoteSession, async (owner, peer, session) =>
     parsePeersFork(await native.peersForkRemoteSession(dataDir, owners.get(owner), peer, session)));
   return (owner: object) => {
     const token = owners.release(owner);

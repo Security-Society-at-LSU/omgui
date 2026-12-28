@@ -3,18 +3,17 @@ import {test} from 'node:test';
 import {
   SESSION_ACTIVITY_MAX_QUESTION_LENGTH, parseAgentTranscriptPayload, parseAgentTranscriptPreview, parseBtwRecord,
   parseBtwSnapshot, parseHarnessesOverview, parseNodeId, parseRewindResult, parseSessionActivitySnapshot,
-  parseSessionTreeSnapshot,
-} from './sessionActivity';
-import {sessionActivityRequests} from './wiring';
+  parseSessionTreeSnapshot, type AgentSummary, type AgentDetailsView,
+  sessionActivityRequests,
+} from './api';
 
 const sessionId = '0123456789abcdef0123456789abcdef';
 
 test('sessionActivityRequests validates channels, arity, IDs, questions, and executable paths', () => {
   assert.deepEqual(sessionActivityRequests.sessionActivity.parse([sessionId]), [sessionId]);
-  assert.deepEqual(sessionActivityRequests.sessionTimeline.parse([sessionId, null]), [sessionId, null]);
-  assert.deepEqual(sessionActivityRequests.sessionTimeline.parse([sessionId, '0']), [sessionId, '0']);
-  assert.deepEqual(sessionActivityRequests.sessionTimeline.parse([sessionId, '18446744073709551615']),
-    [sessionId, '18446744073709551615']);
+  for (const revision of [null, '0', '18446744073709551615']) {
+    assert.deepEqual(sessionActivityRequests.sessionTimeline.parse([sessionId, revision]), [sessionId, revision]);
+  }
   for (const revision of ['01', '18446744073709551616', -1, 0, undefined]) {
     assert.throws(() => sessionActivityRequests.sessionTimeline.parse([sessionId, revision]));
   }
@@ -26,14 +25,9 @@ test('sessionActivityRequests validates channels, arity, IDs, questions, and exe
   assert.deepEqual(sessionActivityRequests.sessionTreeFork.parse([sessionId, 4]), [sessionId, 4]);
   assert.deepEqual(sessionActivityRequests.sessionTreeRewind.parse([sessionId, 5]), [sessionId, 5]);
   assert.deepEqual(sessionActivityRequests.sessionBtw.parse([sessionId]), [sessionId]);
-  assert.deepEqual(
-    sessionActivityRequests.sessionBtwAsk.parse([sessionId, 'What failed?', null]),
-    [sessionId, 'What failed?', null],
-  );
-  assert.deepEqual(
-    sessionActivityRequests.sessionBtwAsk.parse([sessionId, 'Explain more', 'btw-1']),
-    [sessionId, 'Explain more', 'btw-1'],
-  );
+  for (const args of [[sessionId, 'What failed?', null], [sessionId, 'Explain more', 'btw-1']]) {
+    assert.deepEqual(sessionActivityRequests.sessionBtwAsk.parse([...args]), args);
+  }
   assert.deepEqual(sessionActivityRequests.sessionBtwCancel.parse([sessionId, null]), [sessionId, null]);
   assert.deepEqual(sessionActivityRequests.harnessesOverview.parse([]), []);
   assert.deepEqual(sessionActivityRequests.harnessesSetDefault.parse(['claude-code']), ['claude-code']);
@@ -99,7 +93,7 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
           cost: 0.012,
           costLabel: '$0.0120',
           activity: 'reading auth.rs',
-        },
+        } satisfies AgentSummary,
         details: {
           sections: [
             {
@@ -110,7 +104,7 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
               ],
             },
           ],
-        },
+        } satisfies AgentDetailsView,
       },
     ],
     jobs: [
@@ -131,47 +125,54 @@ test('parseSessionActivitySnapshot accepts valid payload and rejects malformed v
     ],
   };
 
-  const parsed = parseSessionActivitySnapshot(JSON.stringify(payload));
-  assert.equal(parsed.waitBlocked, true);
-  assert.equal(parsed.agents[0]?.details?.sections[0]?.title, 'Identity');
-  assert.equal(parsed.jobs[0]?.exitCode, 101);
+  assert.deepEqual(parseSessionActivitySnapshot(JSON.stringify(payload)), payload);
 
-  assert.throws(() => parseSessionActivitySnapshot(JSON.stringify({...payload, waitBlocked: 'yes'})));
-  assert.throws(() =>
-    parseSessionActivitySnapshot(
-      JSON.stringify({...payload, agents: [{...payload.agents[0], presence: 'unknown'}]}),
-    ),
-  );
-  assert.throws(() =>
-    parseSessionActivitySnapshot(
-      JSON.stringify({...payload, jobs: [{...payload.jobs[0], nodeId: 0}]}),
-    ),
-  );
+  const projected = parseSessionActivitySnapshot(JSON.stringify({
+    ...payload, agents: [{...payload.agents[0], privateField: true}], jobs: [{...payload.jobs[0], privateField: true}],
+  }));
+  assert.deepEqual(projected, payload);
+  assert.equal(Object.hasOwn(projected.agents[0], 'exitCode'), false);
+  assert.equal(Object.hasOwn(projected.jobs[0], 'fullOutput'), false);
+
+  for (const invalid of [
+    {waitBlocked: 'yes'},
+    {agents: [{...payload.agents[0], presence: 'unknown'}]},
+    {jobs: [{...payload.jobs[0], nodeId: 0}]},
+  ]) {
+    assert.throws(() => parseSessionActivitySnapshot(JSON.stringify({...payload, ...invalid})));
+  }
 });
 
+function assistantTranscript(id: string, text: string) {
+  return {messages: [{id, role: 'assistant', text}], status: 'idle', working: false, decisions: []};
+}
+
 test('parseAgentTranscriptPayload validates embedded transcript payloads', () => {
-  const parsed = parseAgentTranscriptPayload(
-    JSON.stringify({
-      title: 'reviewer',
-      transcript: {
-        messages: [{id: 'm1', role: 'assistant', text: 'Done'}],
-        status: 'idle',
-        working: false,
-        decisions: [],
-      },
-    }),
-  );
-  assert.equal(parsed.title, 'reviewer');
-  assert.equal(parsed.transcript.messages[0]?.text, 'Done');
+  const payload = {title: 'reviewer', transcript: assistantTranscript('m1', 'Done')};
+  assert.deepEqual(parseAgentTranscriptPayload(JSON.stringify(payload)), payload);
   assert.throws(() => parseAgentTranscriptPayload(JSON.stringify({title: 'x'})));
+});
+
+test('agent transcripts validate nested fields without accepting an encoded transcript', () => {
+  const transcript = assistantTranscript('1', '🌲\n"reply"');
+  const [message] = transcript.messages;
+  const read = (value: unknown) => parseAgentTranscriptPayload(JSON.stringify({title: 'Review', transcript: value}));
+  assert.deepEqual(read({...transcript, messages: [{...message, extra: 'private'}], unknown: true}).transcript, transcript);
+  assert.throws(() => read(JSON.stringify(transcript)), /Invalid subagent transcript payload/);
+  assert.throws(() => read({...transcript, messages: [{...message, text: 42}]}), /Invalid transcript message/);
+  assert.throws(() => read({...transcript, composerActivity: []}), /Invalid composer activity/);
+  assert.throws(() => read({...transcript, composerActivity: {kind: 'unknown'}}), /Invalid composer activity/);
+  assert.throws(() => read({...transcript, stream: ''}), /Invalid message stream/);
+  assert.throws(() => read({...transcript, decisions: [null]}));
 });
 
 test('parseAgentTranscriptPreview keeps tool disclosures and rejects malformed rows', () => {
   const activity = {kind: 'command', label: 'Ran npm test', status: 'done', durationMs: 4,
     preview: {kind: 'command', input: 'npm test', output: 'ok'}} as const;
-  assert.deepEqual(parseAgentTranscriptPreview(JSON.stringify([
+  const messages = [
     {id: '1', role: 'assistant', text: 'one\n\nthree'}, {id: '2', role: 'tool', text: '', activity},
-  ])), [{id: '1', role: 'assistant', text: 'one\n\nthree'}, {id: '2', role: 'tool', text: '', activity}]);
+  ];
+  assert.deepEqual(parseAgentTranscriptPreview(JSON.stringify(messages)), messages);
   assert.throws(() => parseAgentTranscriptPreview(JSON.stringify({messages: []})), /Invalid transcript messages/);
   assert.throws(() => parseAgentTranscriptPreview(JSON.stringify([{id: 1, role: 'user', text: ''}])), /index 0/);
   assert.throws(() => parseAgentTranscriptPreview(JSON.stringify([

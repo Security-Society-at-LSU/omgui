@@ -1,4 +1,4 @@
-use omgui_core_api::{Dom, ElementKind, NodeId, attr};
+use omgui_core_api::{Dom, ElementKind, Node, NodeId, attr};
 use serde_json::{Value as Json, json};
 
 pub const COMMANDS: &str = "available_commands_update";
@@ -8,9 +8,12 @@ pub fn commands_key(raw: &Json) -> &'static str {
     if raw.get("commands").is_some() { "commands" } else { "availableCommands" }
 }
 
-fn latest_commands(dom: &Dom, since: NodeId, protocol: &str) -> Option<Vec<Json>> {
-    let listed = dom.iter().filter(|node| node.id >= since && node.kind == ElementKind::Ext
-        && node.str_attr(attr::TYPE) == Some(COMMANDS)).max_by_key(|node| node.id)?;
+pub fn newest_advertisement<'a>(latest: Option<&'a Node>, node: &'a Node) -> Option<&'a Node> {
+    (node.kind == ElementKind::Ext && node.str_attr(attr::TYPE) == Some(COMMANDS)
+        && latest.is_none_or(|previous| node.id > previous.id)).then_some(node).or(latest)
+}
+
+pub fn read_advertisement(listed: &Node, protocol: &str) -> Option<Vec<Json>> {
     if listed.str_attr(attr::HARNESS) != Some(protocol) { return None; }
     let mut raw: Json = serde_json::from_str(&listed.text).ok()?;
     let key = commands_key(&raw);
@@ -18,11 +21,11 @@ fn latest_commands(dom: &Dom, since: NodeId, protocol: &str) -> Option<Vec<Json>
 }
 
 pub fn latest_omp_commands(dom: &Dom, since: NodeId) -> Option<Vec<Json>> {
-    latest_commands(dom, since, "omp")
+    read_advertisement(dom.iter().fold(None, newest_advertisement).filter(|node| node.id >= since)?, "omp")
 }
 
 pub fn latest_acp_commands(dom: &Dom) -> Option<Vec<Json>> {
-    Some(latest_commands(dom, omgui_core_api::DOCUMENT, "acp")?.into_iter().filter_map(command).collect())
+    Some(read_advertisement(dom.iter().fold(None, newest_advertisement)?, "acp")?.into_iter().filter_map(command).collect())
 }
 
 fn command(raw: Json) -> Option<Json> {

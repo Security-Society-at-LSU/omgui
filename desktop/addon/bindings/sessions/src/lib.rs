@@ -16,15 +16,9 @@ use serde_json::Value;
 use session_changes::SessionResources;
 pub use session_changes::attach;
 
-use omgui_core_api::{Dom, Node, attr};
+use omgui_core_api::{Node, attr};
 use omgui_session::library::Library;
-
-pub fn with_session_dom<T>(library: &Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
-    match library.live_for_read(id) {
-        Some(live) => Ok(live.writer.with_dom(read)),
-        None => library.load(id).map(|dom| read(&dom)),
-    }
-}
+pub use omgui_session::library::with_session_dom;
 
 fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&Node) -> bool) -> Option<bool> {
     with_session_dom(library, session, |dom| {
@@ -100,24 +94,19 @@ pub async fn transcript(data_dir: String, id: String) -> Result<String> {
     Lease::history(data_dir, id, |app, resources, id| {
         let binding = app.binding(id);
         let (dom, stream) = resources.snapshot(app, id, binding.is_some())?;
-        let mut projected = transcript::project_local_chat(&dom, binding.is_some());
+        let mut projected = transcript::project_local_chat(&dom, binding.as_ref().map(|binding| binding.harness()));
         if let Some(token) = stream { projected["stream"] = Value::String(token); }
-        if let Some(commands) = transcript::project_commands(&dom, binding.as_deref().map(|binding| binding.harness())) {
-            projected["commands"] = commands;
-        }
-        if binding.as_ref().is_some_and(|binding| binding.state() == omgui_harness_api::SessionState::Running)
-            && let Some(turn) = dom.turns().next_back()
-                .filter(|turn| turn.str_attr(omgui_core_api::attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
-        {
-            projected["activeTurn"] = Value::String(turn.id.0.to_string());
-        }
-        if binding.is_none() {
-            if let Some(reason) = app.session_disconnect(id) {
-                projected["disconnect"] = Value::String(reason);
+        if let Some(binding) = binding {
+            if binding.state() == omgui_harness_api::SessionState::Running
+                && let Some(turn) = dom.turns().next_back()
+                    .filter(|turn| turn.str_attr(attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
+            {
+                projected["activeTurn"] = Value::String(turn.id.0.to_string());
             }
-        } else {
             let rows = projected["messages"].as_array_mut().expect("transcript message list");
             app.visit_queued_prompts(id, &mut |sequence, prompt| rows.push(transcript::queued(sequence, prompt)));
+        } else if let Some(reason) = app.session_disconnect(id) {
+            projected["disconnect"] = Value::String(reason);
         }
         Ok(projected.to_string())
     }).await
@@ -212,7 +201,7 @@ mod startup_tests {
 mod fixtures {
     use super::*;
     use omgui_core::DomEdit;
-    use omgui_core_api::{ElementKind, NodeId, Role, TurnStatus, Value, writer::DomWriter};
+    use omgui_core_api::{Dom, ElementKind, NodeId, Role, TurnStatus, Value, writer::DomWriter};
 
     pub fn session(writer: &DomWriter<'_>, id: &str, harness: &str, origin: &str) -> NodeId {
         writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [

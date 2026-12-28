@@ -4,20 +4,32 @@ import {type UserTileInstance, parseUserTileInstance} from '../../user-tiles/sha
 
 export const DETACHED_DOCUMENT_RESOURCE_TYPES = ['stylesheet', 'font', 'image'] as const;
 
-export const CORE_TILES = [
-  'sidebar', 'chat', 'files', 'terminal', 'process-manager', ...Object.keys(surfaceTiles) as (keyof typeof surfaceTiles)[],
-  'agents', 'session', 'btw', 'tools',
-  'sandbox', 'screen.models',
-  'profiles', 'peers', 'blank',
-] as const;
-export type CoreTile = (typeof CORE_TILES)[number];
+export const coreCatalog = Object.freeze({
+  sidebar: {title: 'Sidebar', scope: 'Workspace', icon: 'viewColumns', lifecycle: 'retain', category: 'View'},
+  chat: {title: 'Chat', scope: 'Session', icon: 'chat', lifecycle: 'slots', category: 'View'},
+  files: {title: 'Files', scope: 'Project files and diff', icon: 'folder', lifecycle: 'pause', category: 'View'},
+  terminal: {title: 'Terminal', scope: 'Local project or remote shell', icon: 'script', lifecycle: 'own', category: 'View'},
+  'process-manager': {title: 'Process Manager', scope: 'Workspace', icon: 'arrowsUpDown', lifecycle: 'own', category: 'Manage'},
+  surfaces: {...surfaceTiles.surfaces, scope: 'Session or shared', category: 'View'},
+  agents: {title: 'Agents', scope: 'Session', icon: 'viewColumns', lifecycle: 'own', category: 'Manage'},
+  session: {title: 'Session', scope: 'Decisions, activity, jobs, notes and history', icon: 'arrowsUpDown', lifecycle: 'own', category: 'View'},
+  btw: {title: 'Side questions', scope: 'OMP session', icon: 'chat', lifecycle: 'own', category: 'View'},
+  tools: {title: 'Tools', scope: 'App and harnesses', icon: 'wrench', lifecycle: 'pause', category: 'Configuration'},
+  sandbox: {title: 'Sandbox', scope: 'App and OMP workers', icon: 'folder', lifecycle: 'pause', category: 'Configuration'},
+  'screen.models': {title: 'OMP editor', scope: 'Models, providers, agents and workflows', icon: 'viewColumns', lifecycle: 'pause', category: 'Configuration'},
+  profiles: {title: 'Workspace manager', scope: 'Profiles, appearance and buttons', icon: 'wrench', lifecycle: 'pause', category: 'Configuration'},
+  peers: {title: 'Peers', scope: 'Workspace', icon: 'arrowsUpDown', lifecycle: 'pause', category: 'Manage'},
+  blank: {title: 'Blank', scope: 'Workspace', icon: 'viewColumns', lifecycle: 'pause', category: 'View'},
+} as const);
+export type CoreTile = keyof typeof coreCatalog;
+export const CORE_TILES = Object.freeze(Object.keys(coreCatalog) as CoreTile[]);
 export type BuiltinTile = CoreTile | ExtensionTileId;
 
 export function builtinTiles(): readonly BuiltinTile[] {
   return [...CORE_TILES, ...extensionRegistry.tileIds()];
 }
 
-export const LEGACY_TILE_IDS: Readonly<Record<string, string>> = {
+export const LEGACY_TILE_IDS: Readonly<Record<string, CoreTile>> = {
   appearance: 'profiles',
   buttons: 'profiles',
   composer: 'chat',
@@ -43,10 +55,9 @@ export type Placement = {split: string; beside: string; axis: Split['axis']; rat
 export type HiddenPane = Pane & {placement?: Placement};
 export type TileMinimum = {width: number; height: number};
 export type LayoutState = {minimums?: Partial<Record<Tile, TileMinimum>>; root: Tree; focus: string; locked: boolean; maximized: string | null; hidden?: HiddenPane[]};
-const coreTiles = new Set<string>(CORE_TILES);
 
 export function isCoreTile<T extends string>(tile: T): tile is Extract<CoreTile, T> {
-  return coreTiles.has(tile);
+  return Object.hasOwn(coreCatalog, tile);
 }
 
 export function isBuiltinTile(tile: unknown): tile is BuiltinTile {

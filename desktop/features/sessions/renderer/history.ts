@@ -1,5 +1,5 @@
 import {createSubscriptions} from '../../../ui/subscriptions';
-import type {HistoryState, SessionSections, SessionGroups} from './api';
+import type {HistoryState, SessionListing, SessionSections, SessionGroups} from './api';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';
 
@@ -64,12 +64,11 @@ function sameRow(before: SessionRow, after: SessionRow, done: boolean | undefine
     && before.completed === after.completed && before.updated === after.updated;
 }
 
-interface HistorySnapshot {
+interface HistorySnapshot extends SessionListing {
   selectedId?: string | null;
   newProject?: string;
   active?: SessionRow;
   history: HistoryState;
-  historyRows: SessionRow[];
   rows: SessionRow[];
   hasDelegated: boolean;
 }
@@ -78,8 +77,8 @@ export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) 
   const {subscribe, notify} = createSubscriptions();
   const removed = new Set<(id: string) => void>();
   const empty: SessionRow[] = [];
-  const listed = new Map<string, SessionRow>();
-  let snapshot: HistorySnapshot = {history: {status: 'loading'}, historyRows: empty, rows: empty, hasDelegated: false};
+  let listed = new Map<string, SessionRow>();
+  let snapshot: HistorySnapshot = {history: {status: 'loading'}, historyRows: empty, listed, rows: empty, hasDelegated: false};
   let created: SessionRow | undefined;
   const navigation = {current: 0};
   const selection = {get current() { return snapshot.selectedId ?? null; }};
@@ -92,14 +91,14 @@ export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) 
   function publish(history: HistoryState, {selectedId, newProject}: Pick<HistorySnapshot, 'selectedId' | 'newProject'> = snapshot) {
     const historyRows = history.status === 'loading' ? empty : history.rows ?? empty;
     if (historyRows !== snapshot.historyRows) {
-      listed.clear();
+      listed = new Map<string, SessionRow>();
       for (const row of historyRows) listed.set(row.id, row);
       if (created && listed.has(created.id)) created = undefined;
     }
     const rows = !created ? historyRows
       : snapshot.historyRows === historyRows && snapshot.rows[0] === created ? snapshot.rows : [created, ...historyRows];
     const hasDelegated = rows === snapshot.rows ? snapshot.hasDelegated : rows.some(row => row.delegated);
-    snapshot = {history, historyRows, rows, hasDelegated, selectedId, newProject, active: getRow(selectedId)};
+    snapshot = {history, historyRows, listed, rows, hasDelegated, selectedId, newProject, active: getRow(selectedId)};
     notify();
   }
 

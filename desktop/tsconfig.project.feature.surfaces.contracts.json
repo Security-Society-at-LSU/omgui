@@ -7,6 +7,9 @@
   "references": [
     {
       "path": "./tsconfig.project.feature.images.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.shared.json"
     }
   ]
 }

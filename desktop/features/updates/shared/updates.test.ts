@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseUpdatesOverview, updateCount} from './updates';
-import {updatesRequests} from './wiring';
-import type {UpdateProduct} from './api';
+import {updateCount} from './updates';
+import {parseUpdatesOverview, updatesRequests, type UpdateGateReport, type UpdateProduct} from './api';
 
 const omp: UpdateProduct = {
   id: 'omp', label: 'omp', source: 'GitHub can1357/oh-my-pi', current: '1.0.0', installed: '/usr/bin/omp',
@@ -66,4 +65,18 @@ test('Electron can offer an unblocked app update, but not a blocked or unmanaged
   for (const invalid of [{...release, blocked: 'Unsupported platform'}, {...release, id: 'opencode'}]) {
     assert.throws(() => parseUpdatesOverview(JSON.stringify({...overview, products: [{...invalid, action: 'install'}]})), /Invalid native update overview/);
   }
+});
+
+test('update projection preserves checked product data and drops unrelated overview keys', () => {
+  const report: UpdateGateReport = {
+    from: '1.0.0', to: '1.1.0', checks: [{label: 'Safety', verdict: 'pass', details: ['ready']}],
+  };
+  const product = {...omp, gateReport: report, extra: 'kept'};
+  const overview = {
+    channel: 'nightly', checkIntervalSecs: 1, githubRequestsLeft: 0, warnings: ['limited'],
+    previousAppVersion: null, restoredAppVersion: null, products: [product],
+  };
+  assert.deepEqual(parseUpdatesOverview(JSON.stringify({...overview, extra: 'omitted'})), overview);
+  const invalid = {...product, gateReport: {...report, checks: [{...report.checks[0], verdict: 'unknown'}]}};
+  assert.throws(() => parseUpdatesOverview(JSON.stringify({...overview, products: [invalid]})), /Invalid native update overview/);
 });

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
+import {browserActions} from '../../../app/host/api';
+import {surfacesRequests as requests} from '../shared/api';
 import {externalLink, registerSurfaces, type SurfacesNative} from './surfaces';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -164,3 +166,21 @@ test('session files open by their checked path and the answer must be a surface 
   await assert.rejects(call('surfacesOpenSessionFile', null, 'a.pdf'), /Invalid session ID/);
   assert.equal(surfacesOpenSessionFile.mock.callCount(), 1);
 });
+
+for (const [name, method, allowed] of [
+  ['browser input to Docker surfaces is refused while other surfaces still receive it', 'surfacesInput', 'surface://browser/1'],
+  ['a browser cannot close a container shell but can close other surfaces', 'surfacesClose', 'surface://docker/logs/abc'],
+] as const) {
+  test(name, async () => {
+    const unexpected = () => assert.fail('Unexpected workspace effect');
+    const actions = browserActions(() => ({} as BrowserWindow), unexpected, unexpected);
+    const run = mock.fn(async () => {});
+    registerSurfaces(actions.share, {[method]: run} as unknown as SurfacesNative, '/data', {} as never);
+    const args = method === 'surfacesInput' ? [{kind: 'mouseMove', x: 1, y: 2}] : [];
+    const invoke = (uri: string) => actions.invoke({}, requests[method].channel, ['s1', uri, ...args]);
+    await assert.rejects(invoke('surface://docker/exec/abc'), /desktop computer/);
+    assert.equal(run.mock.callCount(), 0);
+    await invoke(allowed);
+    assert.equal(run.mock.callCount(), 1);
+  });
+}

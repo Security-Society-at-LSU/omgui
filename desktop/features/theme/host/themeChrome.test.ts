@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {themeRequests} from '../shared/wiring';
-import type {ThemeSnapshot} from '../shared/api';
+import {themeRequests, type ThemeSnapshot} from '../shared/api';
 import {windowTheme} from './themeChrome';
 
 const base: ThemeSnapshot = {schemaVersion: 1, revision: '1', active: 'system', profileName: 'Default',

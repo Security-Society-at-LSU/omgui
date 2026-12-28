@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import {test} from 'node:test';
+import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
-import type {AgentDraft, Workflow} from '../shared/api';
+import {type AgentDraft, type Workflow, domainScreensRequests as requests} from '../shared/api';
 import {createOmguiBridge} from '../../../app/composition/bridge';
 import {registerDomainScreens, type DomainScreensNative} from './domainScreens';
-import type {DesktopHandle} from '../../../app/host/api';
+import {browserActions, type DesktopHandle} from '../../../app/host/api';
 
 const revision = 'a'.repeat(64);
 const agent = {id: 'b'.repeat(64), revision};
@@ -96,4 +96,25 @@ test('managed routing is sent along with the saved-file revision and malformed r
   const malformed = {...workflow, rules: {...workflow.rules, allowed: 'scout'}} as unknown as Workflow;
   await assert.rejects(api.workflowEdit(revision, {...edit, workflow: malformed}), /Invalid/);
   assert.deepEqual((await api.workflowEdit(revision, edit))?.workflows[0]?.rules, workflow.rules);
+});
+
+test('desktop-only configuration edits are rejected before confirmation or native access', async () => {
+  const unexpected = () => assert.fail('Unexpected workspace effect');
+  const actions = browserActions(() => ({} as BrowserWindow), unexpected, unexpected);
+  const edit = mock.fn(async () => 'null');
+  const confirm = mock.fn(async () => { throw new Error('Unexpected prompt'); });
+  registerDomainScreens(actions.share, {modelsEdit: edit} as never, '/data', () => null, confirm);
+  const target = {session: null, projectToken: null};
+  const base = {id: revision, revision};
+  const draft = {name: 'demo', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
+  await assert.rejects(actions.invoke({}, requests.modelsEdit.channel, [revision, {kind: 'removeCustomProvider', id: 'gw'}]), /desktop computer/);
+  await assert.rejects(actions.invoke({}, requests.agentDefinitionEdit.channel, [target, {kind: 'delete', base}]), /desktop computer/);
+  await assert.rejects(actions.invoke({}, requests.agentDefinitionEdit.channel,
+    [target, {kind: 'save', base: null, template: null, replace: base, draft}]), /desktop computer/);
+  await assert.rejects(actions.invoke({}, requests.workflowEdit.channel, [revision, {kind: 'delete', role: 'review'}]), /desktop computer/);
+  await assert.rejects(actions.invoke({}, requests.modelsRefresh.channel, []), /requires the desktop app/);
+  assert.equal(confirm.mock.callCount(), 0);
+  assert.equal(edit.mock.callCount(), 0);
+  await actions.invoke({}, requests.modelsEdit.channel, [revision, {kind: 'provider', id: 'gw', enabled: false}]);
+  assert.equal(edit.mock.callCount(), 1);
 });

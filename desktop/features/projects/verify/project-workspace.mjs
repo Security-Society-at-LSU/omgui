@@ -271,7 +271,8 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
   await rowAction('Project', alpha, `New session in project: ${alpha}`, {until: contextIs, untilArgs: [original]});
   await click(contents, 'the composer for the unavailable project', editor);
   const {prompt} = repairedProjectSmoke;
-  await typeMessage(contents, prompt);
+  await typeMessage(contents, prompt, {until: ({button, composer, ready}) =>
+    document.activeElement === composer && ready(button('Send'))});
 
   const assertDraft = repaired => expectPage(contents, 'the retained draft and the result of the missing-folder prompt',
     ({composer, button, ready}, text, result) =>

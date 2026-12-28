@@ -18,7 +18,7 @@ use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, AudioCommand, AudioEvent, AudioRequest, BtwRecord, Availability, Capabilities, ContextDelivery, DeliveryError, DraftAttachments, Feature, GoalInfo, GoalOp, HarnessModel, ModelSelection, ModelSwitch, OMP_REWIND_TODOS_ATTR, OmpRewindTodo, Prompt, QueueKind, RecoveredInput, RewindBinding, RewindOutcome, RewindRecorder, SessionEvent, SessionOption, SessionState, SessionStats, SubagentTranscript, mention, unsupported};
 use omgui_harness_api::{AvailabilityStatus, NativeWorkerConfig, NativeWorkerStatus};
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_tools::interop_tool;
+use omgui_tools::host_tool_key;
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, ElementKind, JobKind, JobStatus, PatchSink, Value, attr};
@@ -216,15 +216,9 @@ fn tool_disabled(disabled: &[String], tool: &str) -> bool {
     disabled.iter().any(|off| off == tool || tool == "task" && off == "subagent")
 }
 
-fn canonical_tool(name: &str) -> &str {
-    if let Some(rest) = name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa__")) { return rest; }
-    if let Some(rest) = name.strip_prefix("loa_").filter(|rest| !rest.is_empty() && !rest.starts_with('_')) { return rest; }
-    interop_tool(name).unwrap_or(name)
-}
-
-fn host_tool_disabled(disabled: &[String], tool: &str) -> bool {
-    let bare = canonical_tool(tool);
-    disabled.iter().any(|name| name == tool || canonical_tool(name) == bare)
+fn host_tool_disabled<'a>(disabled: impl IntoIterator<Item = &'a String>, tool: &str) -> bool {
+    let bare = host_tool_key(tool);
+    disabled.into_iter().any(|name| name == tool || host_tool_key(name) == bare)
 }
 
 fn enabled_builtins(tools: &[&'static str], disabled: &[String]) -> Vec<&'static str> {

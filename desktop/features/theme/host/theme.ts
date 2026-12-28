@@ -1,6 +1,5 @@
 import type {BrowserWindow, Rectangle, Size} from 'electron';
-import {themeRequests} from '../shared/wiring';
-import type {ThemeSnapshot} from '../shared/api';
+import {themeRequests, type ThemeSnapshot} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 import {supportsSystemBackdrop, supportsWindowOpacity, usesTitleBarOverlay} from './platform';
 import {windowTheme, type WindowTheme} from './themeChrome';
@@ -82,7 +81,7 @@ export function registerTheme(handle: DesktopHandle, native: ThemeNative, dataDi
       for (const [window, state] of windows) paint(window, state);
     }
     return snapshot;
-  });
-  handle(themeRequests.themeEdit, (_window, edit) => native.themeEdit(dataDir, JSON.stringify(edit)));
+  }, {web: async (_client, ...args) => JSON.parse(await native.themeRead(dataDir, ...args))});
+  handle(themeRequests.themeEdit, (_window, edit) => native.themeEdit(dataDir, JSON.stringify(edit)), {web: true, effect: 'workspace'});
   return attach;
 }

@@ -8,8 +8,8 @@ use omgui_core_api::{Dom, JobStatus, Node};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::Errc;
 
-use crate::Application;
-use super::{DelegatedSend, Runtime, Spawn, Starting, finish};
+use crate::session::PromptTarget;
+use super::{Runtime, Spawn, Starting, finish};
 
 pub(crate) struct Session {
     pub writer: Arc<SessionWriter>,
@@ -82,8 +82,7 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
             }
             Ok(harness) => {
                 app.observe_orchestration(&id);
-                let delegated = app.begin_delegated_send(&id);
-                dispatch(&app, id, prompt, Dispatch::Bound(harness), delegated).await;
+                app.with_orchestration(|runtime| runtime.send(&id, prompt, Dispatch::Bound(harness)));
             }
             Err(_) => { let _ = app.library().close(&id); }
         }
@@ -99,11 +98,9 @@ pub fn interrupt(app: &mut Runtime, id: &str, harness: Arc<dyn HarnessSession>) 
 }
 
 pub fn interrupt_and_close(app: &mut Runtime, id: &str) {
-    if let Some(start) = app.state.interop.starting.get_mut(id) {
-        start.cancelled = true;
-        return finish(app, id, JobStatus::Cancelled, String::new());
-    }
-    if app.state.interop.launches.contains_key(id) {
+    let starting = app.state.interop.starting.get_mut(id);
+    if starting.is_some() || app.state.interop.launches.contains_key(id) {
+        if let Some(start) = starting { start.cancelled = true; }
         return finish(app, id, JobStatus::Cancelled, String::new());
     }
     let id = id.to_owned();
@@ -146,37 +143,32 @@ impl Runtime<'_> {
         }
     }
 
-    pub fn mark_sent(&mut self, id: &str) {
-        let turn = self.writer(id).and_then(|writer| writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id)));
-        self.state.sent.insert(id.to_owned(), turn);
+    pub fn mark_sent(&mut self, id: &str) -> Arc<Option<NodeId>> {
+        let turn = Arc::new(self.writer(id).and_then(|writer| writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id))));
+        self.state.sent.insert(id.to_owned(), turn.clone());
+        turn
     }
 
     pub fn send(&mut self, id: &str, mut prompt: Prompt, send: Dispatch) {
-        self.mark_sent(id);
+        let (reservation, opening) = self.reserve_send(id);
         if matches!(send, Dispatch::Notice(_)) && !self.state.interop.extensions.enabled(&prompt.by) {
             crate::extensions::prepare_send(self, id, &mut prompt);
         }
-        let delegated = super::begin_send(self, id);
         let id = id.to_owned();
-        self.defer(move |app| async move { dispatch(&app, id, prompt, send, delegated).await })
+        self.defer(move |app| async move {
+            let result = match send {
+                Dispatch::Notice(send) => send(prompt).await,
+                Dispatch::Bound(harness) => app.send_to(&id, prompt, PromptTarget::Reserved(&harness)).await,
+            };
+            if let Err(error) = result {
+                let settled = app.with_orchestration(|runtime| runtime.send_failed(&id, Some(reservation), opening.map(|send| (send, &error))));
+                if !settled { app.orchestration_notice(error.to_string()); }
+            }
+        })
     }
 }
 
 pub(crate) enum Dispatch {
     Bound(Arc<dyn HarnessSession>),
     Notice(NoticeSender),
-}
-
-async fn dispatch(app: &Application, id: String, prompt: Prompt, send: Dispatch, delegated: Option<DelegatedSend>) {
-    let output = match send {
-        Dispatch::Notice(send) => send(prompt).await,
-        Dispatch::Bound(harness) => app.send_bound(&id, &harness, prompt, None).await,
-    };
-    if let Err(error) = output {
-        app.with_orchestration(|runtime| { runtime.state.sent.remove(&id); });
-        if delegated.as_ref().is_some_and(|send| app.opens_delegated_turn(send, &id)) {
-            app.finish_delegation(&id, JobStatus::Error, error.to_string());
-        } else { app.orchestration_notice(error.to_string()); }
-        app.release_orchestration(&id);
-    }
 }

@@ -1,8 +1,6 @@
 import {windowSizeFloor} from './platform';
 import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
-import {randomUUID} from 'node:crypto';
-import {constants} from 'node:fs';
-import {mkdir, open, rename, rm} from 'node:fs/promises';
+import {readPrivateFile, replacePrivateFile} from './api';
 import {join} from 'node:path';
 
 export const WINDOW_PLACEMENT_FILE = 'electron-window-placement.json';
@@ -94,11 +92,6 @@ interface WindowPlacementOptions {
   maxBytes?: number;
   platform?: NodeJS.Platform;
   warn?: (message: string, error?: unknown) => void;
-}
-
-interface StoredPlacementFile {
-  version: 1;
-  profiles: Record<string, Record<string, WindowPlacement>>;
 }
 
 interface WindowTracker {
@@ -288,29 +281,24 @@ function readWindowNormalBounds(win: ManagedWindow): WindowBounds | undefined {
   return readBounds(typeof win.getNormalBounds === 'function' ? win.getNormalBounds() : win.getBounds(), false);
 }
 
-function serializeStore(store: Map<string, Map<string, WindowPlacement>>): StoredPlacementFile {
+function encodeStore(store: Map<string, Map<string, WindowPlacement>>): Buffer {
   const profiles: Record<string, Record<string, WindowPlacement>> = Object.create(null);
   for (const [slug, windows] of store) {
     if (windows.size === 0) continue;
     const serializedWindows: Record<string, WindowPlacement> = Object.create(null);
-    for (const [key, entry] of windows) {
-      serializedWindows[key] = {
-        bounds: {...entry.bounds},
-        maximized: entry.maximized,
-      };
-    }
+    for (const [key, entry] of windows) serializedWindows[key] = entry;
     profiles[slug] = serializedWindows;
   }
-  return {version: 1, profiles};
+  return Buffer.from(JSON.stringify({version: 1, profiles}), 'utf8');
 }
 
 function boundStoreToByteLimit(
   store: Map<string, Map<string, WindowPlacement>>,
   activeSlug: string,
   maxBytes: number,
-): StoredPlacementFile {
-  const full = serializeStore(store);
-  if (Buffer.byteLength(JSON.stringify(full), 'utf8') <= maxBytes) return full;
+): Buffer {
+  const full = encodeStore(store);
+  if (full.byteLength <= maxBytes) return full;
 
   const tiers: Array<Array<{slug: string; key: string; entry: WindowPlacement}>> = [[], [], [], []];
   for (const [slug, windows] of [...store.entries()].reverse()) {
@@ -347,33 +335,16 @@ function boundStoreToByteLimit(
   for (const [slug, windows] of [...kept.entries()].reverse()) {
     store.set(slug, new Map([...windows.entries()].reverse()));
   }
-  return serializeStore(store);
+  return encodeStore(store);
 }
 
 async function readPlacementFile(filePath: string, parseStoredTileKey: TileKeyParser, warn: (message: string, error?: unknown) => void): Promise<Map<string, Map<string, WindowPlacement>>> {
   try {
-    const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_WINDOW_PLACEMENT_BYTES) {
-        if (stat.size > MAX_WINDOW_PLACEMENT_BYTES) {
-          warn('Window placement file exceeds size limit; ignoring saved placement.');
-        }
-        return new Map();
-      }
-      const bytes = Buffer.allocUnsafe(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const {bytesRead} = await file.read(bytes, length, bytes.length - length);
-        if (!bytesRead) break;
-        length += bytesRead;
-      }
-      if (length === bytes.length) return new Map();
-      const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes.subarray(0, length));
+    const entries = await readPrivateFile(filePath, MAX_WINDOW_PLACEMENT_BYTES, bytes => {
+      const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
       return parseWindowPlacementStore(JSON.parse(text), parseStoredTileKey);
-    } finally {
-      await file.close();
-    }
+    }, () => warn('Window placement file exceeds size limit; ignoring saved placement.'));
+    return entries ?? new Map();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       warn('Unable to read window placement:', error);
@@ -385,29 +356,14 @@ async function readPlacementFile(filePath: string, parseStoredTileKey: TileKeyPa
 export async function writePlacementFile(
   dataDir: string,
   filePath: string,
-  data: StoredPlacementFile,
+  snapshot: Buffer,
   maxBytes = MAX_WINDOW_PLACEMENT_BYTES,
 ): Promise<void> {
   const limit = Math.min(maxBytes, MAX_WINDOW_PLACEMENT_BYTES);
-  const json = JSON.stringify(data);
-  if (Buffer.byteLength(json, 'utf8') > limit) {
+  if (snapshot.byteLength > limit) {
     throw new RangeError('Window placement exceeds maximum size');
   }
-  await mkdir(dataDir, {recursive: true, mode: 0o700});
-  const temp = `${filePath}.${randomUUID()}.tmp`;
-  const file = await open(temp, 'wx', 0o600);
-  try {
-    try {
-      await file.writeFile(json, 'utf8');
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(temp, filePath);
-  } catch (error) {
-    await rm(temp, {force: true});
-    throw error;
-  }
+  return replacePrivateFile(dataDir, filePath, 'sync', () => snapshot);
 }
 
 export function createWindowPlacement(options: WindowPlacementOptions) {

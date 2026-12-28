@@ -4,16 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use omgui_harness_api::workspace::AppEvent;
 use omgui_remote::host_prompts;
 use omgui_remote::{Prompt, PromptView};
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_account_api::{McpServerSpec, McpTransport};
-use omgui_tools_api::{CallCtx, ToolSpec};
+use omgui_account_api::McpTransport;
 use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, Details, Listing, Plugin, Preview, capabilities};
 use omgui_mcp::import::{self, Found, Outcome as ImportOutcome};
-use omgui_mcp::{HttpHost, Manager, Options, Registry, ServerSpec, Status, ToolServer};
+use omgui_mcp::{CancellationToken, Manager, Options, Registry, ServerSpec, Status};
 use super::sandbox::ProviderRow;
 use omgui_settings::app::{Config, ConfigStore};
 use omgui_settings_api::ProjectTools;
@@ -60,36 +58,11 @@ struct HostPublication {
     problems: Vec<String>,
 }
 
-struct SessionEndpoint {
-    id: u64,
-    _cleanup: omgui_task::OwnedTask,
-    _host: HttpHost,
-}
-
-pub struct SessionToolsLaunch {
-    runtime: Arc<Runtime>,
-    session: Arc<str>,
-    id: u64,
-    committed: bool,
-}
-
-impl SessionToolsLaunch {
-    pub fn commit(mut self) { self.committed = true; }
-}
-
-impl Drop for SessionToolsLaunch {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.runtime.remove_endpoint(&self.session, self.id);
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Runtime {
     registry: OnceCell<std::result::Result<Arc<Registry>, String>>,
     remote: std::sync::OnceLock<std::result::Result<Arc<omgui_remote::RemoteService>, String>>,
-    session_tools: Mutex<HashMap<Arc<str>, SessionEndpoint>>,
+    pub(super) session_tools: CancellationToken,
     host_publication: Mutex<HostPublication>,
     omp_tools: Mutex<OmpTools>,
     sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Arc<[ProviderRow]>)>>,
@@ -100,12 +73,16 @@ pub struct Runtime {
     stamp: AtomicU64,
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) { self.session_tools.cancel(); }
+}
+
 #[async_trait::async_trait]
 impl omgui_napi::Resource for Runtime {
     fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Tools }
 
     async fn shutdown(&self) -> napi::Result<()> {
-        self.session_tools.locked().clear();
+        self.session_tools.cancel();
         if let Some(Ok(registry)) = self.registry.get() {
             registry.manager().shutdown().await;
         }
@@ -192,62 +169,6 @@ impl Runtime {
         if let Some(Ok(service)) = self.remote.get() {
             service.hosts().replace_all(Vec::new());
         }
-    }
-
-    pub(crate) async fn session_tools_spec(
-        self: &Arc<Self>,
-        mut events: tokio::sync::broadcast::Receiver<AppEvent>,
-        session: &str,
-        tools: Vec<ToolSpec>,
-    ) -> std::result::Result<(McpServerSpec, SessionToolsLaunch), String> {
-        if session.is_empty() {
-            return Err("The session is not available for tools".to_owned());
-        }
-        let id = self.next();
-        let session: Arc<str> = session.into();
-        let expected = session.clone();
-        let owner = Arc::downgrade(self);
-        let server = ToolServer::new(tools, "workspace")
-            .with_instructions("Tools this session may use. Calls follow the project's tool settings and the host's limits.")
-            .with_tool_filter(move |_, ctx| {
-                ctx.is_some_and(|ctx| ctx.session_id == expected.as_ref()) && owner.upgrade().is_some_and(|runtime| {
-                    runtime.session_tools.locked().get(&expected).is_some_and(|endpoint| endpoint.id == id)
-                })
-            });
-        let host = HttpHost::start(vec![("mcp".to_owned(), server)]).await.map_err(|error| format!("Can't serve session tools: {error}"))?;
-        let token = host.token(CallCtx { session_id: session.to_string(), ..CallCtx::default() });
-        let spec = host.spec("workspace", "mcp", &token);
-        let mut endpoints = self.session_tools.locked();
-        if endpoints.contains_key(&session) {
-            return Err("This session already has a workspace tool endpoint".to_owned());
-        }
-        let weak = Arc::downgrade(self);
-        let cleanup_session = session.clone();
-        let cleanup = tokio::spawn(async move {
-            loop {
-                match events.recv().await {
-                    Ok(AppEvent::Closed { session }) if session == cleanup_session.as_ref() => break,
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return,
-                }
-            }
-            if let Some(runtime) = weak.upgrade() {
-                runtime.remove_endpoint(&cleanup_session, id);
-            }
-        });
-        endpoints.insert(session.clone(), SessionEndpoint { id, _host: host, _cleanup: omgui_task::OwnedTask::new(cleanup) });
-        Ok((spec, SessionToolsLaunch { runtime: Arc::clone(self), session, id, committed: false }))
-    }
-
-    fn remove_endpoint(&self, session: &str, id: u64) {
-        let mut endpoints = self.session_tools.locked();
-        if endpoints.get(session).is_some_and(|endpoint| endpoint.id == id) {
-            endpoints.remove(session);
-        }
-    }
-
-    pub fn forget_session(&self, session: &str) {
-        self.session_tools.locked().remove(session);
     }
 
     fn next(&self) -> u64 { self.stamp.fetch_add(1, Ordering::Relaxed) + 1 }

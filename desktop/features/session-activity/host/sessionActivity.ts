@@ -4,8 +4,8 @@ import {parseSessionId} from '../../../app/shared/sessionId';
 import {
   parseAgentTranscriptPayload, parseAgentTranscriptPreview, parseBtwRecord, parseBtwSnapshot,
   parseHarnessesOverview, parseRewindResult, parseSessionActivitySnapshot, parseSessionTreeSnapshot,
-} from '../shared/sessionActivity';
-import {sessionActivityRequests} from '../shared/wiring';
+  sessionActivityRequests,
+} from '../shared/api';
 import {parseTimelineUpdate} from '../shared/sessionTimeline';
 import type {DesktopHandle} from '../../../app/host/api';
 
@@ -34,53 +34,53 @@ export function registerSessionActivity(
   chooseExecutable: (window: BrowserWindow, harness: string) => Promise<string | null>,
 ): void {
   handle(sessionActivityRequests.sessionActivity, async (_window, sessionId) =>
-    parseSessionActivitySnapshot(await native.sessionActivity(dataDir, sessionId)));
+    parseSessionActivitySnapshot(await native.sessionActivity(dataDir, sessionId)), {web: true});
   handle(sessionActivityRequests.sessionTimeline, async (_window, sessionId, revision) =>
     parseTimelineUpdate(await native.sessionTimeline(dataDir, sessionId, revision)));
 
   handle(sessionActivityRequests.sessionAgentTranscript, async (_window, sessionId, nodeId) =>
-    parseAgentTranscriptPayload(await native.sessionAgentTranscript(dataDir, sessionId, String(nodeId))));
+    parseAgentTranscriptPayload(await native.sessionAgentTranscript(dataDir, sessionId, String(nodeId))), {web: true});
 
   handle(sessionActivityRequests.sessionAgentTranscriptPreview, async (_window, sessionId, nodeId) =>
-    parseAgentTranscriptPreview(await native.sessionAgentTranscriptPreview(dataDir, sessionId, String(nodeId))));
+    parseAgentTranscriptPreview(await native.sessionAgentTranscriptPreview(dataDir, sessionId, String(nodeId))), {web: true});
 
   handle(sessionActivityRequests.sessionAgentDetach, async (_window, sessionId, nodeId) =>
-    parseSessionId(await native.sessionAgentDetach(dataDir, sessionId, String(nodeId))));
+    parseSessionId(await native.sessionAgentDetach(dataDir, sessionId, String(nodeId))), {web: true});
 
   handle(sessionActivityRequests.sessionJobStop, async (_window, sessionId, nodeId) =>
-    native.sessionJobStop(dataDir, sessionId, String(nodeId)));
+    native.sessionJobStop(dataDir, sessionId, String(nodeId)), {web: true});
 
   handle(sessionActivityRequests.sessionTree, async (_window, sessionId) =>
-    parseSessionTreeSnapshot(await native.sessionTree(dataDir, sessionId)));
+    parseSessionTreeSnapshot(await native.sessionTree(dataDir, sessionId)), {web: true});
 
   handle(sessionActivityRequests.sessionTreeFork, async (_window, sessionId, nodeId) =>
-    parseSessionId(await native.sessionTreeFork(dataDir, sessionId, String(nodeId))));
+    parseSessionId(await native.sessionTreeFork(dataDir, sessionId, String(nodeId))), {web: true});
 
   handle(sessionActivityRequests.sessionTreeRewind, async (_window, sessionId, nodeId) =>
-    parseRewindResult(await native.sessionTreeRewind(dataDir, sessionId, String(nodeId))));
+    parseRewindResult(await native.sessionTreeRewind(dataDir, sessionId, String(nodeId))), {web: true});
 
   handle(sessionActivityRequests.sessionBtw, async (_window, sessionId) =>
-    parseBtwSnapshot(await native.sessionBtw(dataDir, sessionId)));
+    parseBtwSnapshot(await native.sessionBtw(dataDir, sessionId)), {web: true});
 
   handle(sessionActivityRequests.sessionBtwAsk, async (_window, sessionId, question, recordId) =>
-    parseBtwRecord(await native.sessionBtwAsk(dataDir, sessionId, question, recordId ?? undefined)));
+    parseBtwRecord(await native.sessionBtwAsk(dataDir, sessionId, question, recordId ?? undefined)), {web: true});
 
   handle(sessionActivityRequests.sessionBtwCancel, async (_window, sessionId, recordId) =>
-    native.sessionBtwCancel(dataDir, sessionId, recordId ?? undefined));
+    native.sessionBtwCancel(dataDir, sessionId, recordId ?? undefined), {web: true});
 
   handle(sessionActivityRequests.harnessesOverview, async () =>
-    parseHarnessesOverview(await native.harnessesOverview(dataDir)));
+    parseHarnessesOverview(await native.harnessesOverview(dataDir)), {web: true});
 
   handle(sessionActivityRequests.harnessesSetDefault, async (_window, id) =>
-    parseHarnessesOverview(await native.harnessesSetDefault(dataDir, id)));
+    parseHarnessesOverview(await native.harnessesSetDefault(dataDir, id)), {web: true, effect: 'harnesses'});
 
   handle(sessionActivityRequests.harnessesChooseExecutable, async (window, id) => {
     const executable = await chooseExecutable(window, id);
     if (executable === null) return parseHarnessesOverview(await native.harnessesOverview(dataDir));
     if (!(await stat(executable)).isFile()) throw new Error(`${executable} isn't a file`);
     return parseHarnessesOverview(await native.harnessesSetExecutable(dataDir, id, executable));
-  });
+  }, {effect: 'harnesses'});
 
   handle(sessionActivityRequests.harnessesResetExecutable, async (_window, id) =>
-    parseHarnessesOverview(await native.harnessesSetExecutable(dataDir, id, undefined)));
+    parseHarnessesOverview(await native.harnessesSetExecutable(dataDir, id, undefined)), {effect: 'harnesses'});
 }

@@ -1,4 +1,4 @@
-import {useEffect, useRef, useSyncExternalStore} from 'react';
+import {useEffect, useRef} from 'react';
 import {hostClient, rendererClient} from '../../../ui/client';
 import {
   extensionRegistry, frameActionOwner, frameURL, type ExtensionRegistry, type ExtensionSettingsApi, type RpcResponse,
@@ -34,7 +34,6 @@ export async function dispatchFrameMessage(event: MessageEvent, source: Window |
 
 export function ExtensionFrame({tile, registry = extensionRegistry}: {tile: string; registry?: ExtensionRegistry}) {
   const ref = useRef<HTMLIFrameElement>(null);
-  useSyncExternalStore(registry.subscribe, registry.snapshot, registry.snapshot);
   const item = registry.tile(tile);
   const manifest = item && registry.get(item.owner);
   const url = manifest && registry.isEnabled(manifest.id) && frameURL(manifest, tile);

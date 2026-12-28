@@ -1,4 +1,4 @@
-import {useMemo, useSyncExternalStore, type ComponentType, type ReactNode} from 'react';
+import {useSyncExternalStore, type ComponentType} from 'react';
 import {Text} from '@astryxdesign/core/Text';
 import {extensionRegistry, type ExtensionRegistry} from '../shared/api';
 import type {ExtensionSlotProps} from './api';
@@ -7,7 +7,7 @@ import {ExtensionFrame} from './ExtensionFrame';
 type SlotComponent = ComponentType<Omit<ExtensionSlotProps, 'slot'>>;
 interface RendererExtension {
   id: string;
-  tiles?(sessionId: string | null): Record<string, () => ReactNode>;
+  tiles?: Record<string, ComponentType<{sessionId: string | null}>>;
   slots?: Record<string, SlotComponent>;
   notices?: Record<string, (text: string) => string>;
 }
@@ -36,25 +36,16 @@ export function extensionRenderers(extensions: readonly RendererExtension[], reg
     });
   }
 
-  function tileRenderers(sessionId: string | null) {
-    const renderers = new Map<string, () => ReactNode>();
-    for (const extension of extensions) {
-      if (!registry.isEnabled(extension.id)) continue;
-      const views = extension.tiles?.(sessionId);
-      for (const {id, view} of registry.get(extension.id)!.contributes.tiles ?? []) {
-        const render = view.kind === 'frame' ? () => <ExtensionFrame tile={id} registry={registry} /> : views?.[view.entry];
-        if (!render) throw new Error('Missing tile renderer: ' + id);
-        renderers.set(id, render);
-      }
-    }
-    return (tile: string) => {
-      const render = renderers.get(tile);
-      return render ? render() : <Text role="status">This extension is disabled.</Text>;
-    };
+  function ExtensionTile({tile, sessionId}: {tile: string; sessionId: string | null}) {
+    useRevision();
+    const item = registry.tile(tile);
+    const owner = item && extensions.find(extension => extension.id === item.owner);
+    if (!item || !owner || !registry.isEnabled(owner.id)) return <Text role="status">This extension is disabled.</Text>;
+    const {view} = item.tile;
+    if (view.kind === 'frame') return <ExtensionFrame tile={tile} registry={registry} />;
+    const Component = owner.tiles?.[view.entry];
+    if (!Component) throw new Error('Missing tile renderer: ' + tile);
+    return <Component sessionId={sessionId} />;
   }
-  function useExtensionTiles(sessionId: string | null) {
-    const revision = useRevision();
-    return useMemo(() => tileRenderers(sessionId), [sessionId, revision]);
-  }
-  return {ExtensionSlot, useExtensionTiles};
+  return {ExtensionSlot, ExtensionTile};
 }

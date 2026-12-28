@@ -1,7 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {parseSessionUsage, USAGE_REFRESH_MS} from '../shared/usage';
-import {usageRequests} from '../shared/wiring';
-import type {UsageMode, UsageReport} from '../shared/api';
+import {USAGE_REFRESH_MS} from '../shared/usage';
+import {parseSessionUsage, usageRequests, type UsageMode, type UsageReport} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface UsageNative {
@@ -77,9 +76,9 @@ export function registerUsage(handle: DesktopHandle, native: UsageNative, dataDi
     } finally {
       state.pending = undefined;
     }
-  });
+  }, {web: true});
 
-  handle(usageRequests.sessionUsage, async (_window, id) => parseSessionUsage(await native.sessionUsage(dataDir, id)));
+  handle(usageRequests.sessionUsage, async (_window, id) => parseSessionUsage(await native.sessionUsage(dataDir, id)), {web: true});
 
   handle(usageRequests.usageRedeemReset, async (_window, ticket) => {
     const grant = resetTickets.get(ticket);

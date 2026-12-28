@@ -11,11 +11,11 @@ export interface JamNative {
 export function registerJam(handle: DesktopHandle, native: JamNative, dataDir: string): void {
   const {requests: jamRequests} = jamExtension;
   handle(jamRequests.jamLibrary, async (_, sessionId, request) =>
-    JSON.parse(await native.jamLibrary(dataDir, sessionId, JSON.stringify(request))) as JamLibraryResult | null);
+    JSON.parse(await native.jamLibrary(dataDir, sessionId, JSON.stringify(request))) as JamLibraryResult | null, {web: true});
   handle(jamRequests.jamReviews, async (_, sessionId, revision, waitMs) =>
-    JSON.parse(await native.jamSnapshot(dataDir, sessionId, revision, null, waitMs, true)) as JamReviews | null);
+    JSON.parse(await native.jamSnapshot(dataDir, sessionId, revision, null, waitMs, true)) as JamReviews | null, {web: true});
   handle(jamRequests.jamSnapshot, async (_, sessionId, revision, detail, waitMs) =>
-    JSON.parse(await native.jamSnapshot(dataDir, sessionId, revision, detail, waitMs)) as JamSnapshot | null);
+    JSON.parse(await native.jamSnapshot(dataDir, sessionId, revision, detail, waitMs)) as JamSnapshot | null, {web: true});
   handle(jamRequests.jamAction, (_, sessionId, action) =>
-    native.jamAction(dataDir, sessionId, JSON.stringify(action)));
+    native.jamAction(dataDir, sessionId, JSON.stringify(action)), {web: true});
 }

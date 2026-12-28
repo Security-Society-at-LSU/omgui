@@ -1,6 +1,8 @@
-export interface DiffApi {
-  projectDiff(session: string, project: string): Promise<ProjectDiff>;
-}
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
+import {parseSessionId} from '../../../app/shared/sessionId';
+import {parseProjectName} from '../../../app/shared/projectName';
+
+export type DiffApi = ApiFor<typeof diffRequests>;
 
 export type ProjectDiff =
   | {status: 'not-repository' | 'clean'}
@@ -14,3 +16,7 @@ export type ProjectDiffFile = {
   added: number | null;
   removed: number | null;
 };
+
+export const diffRequests = defineRequests({
+  projectDiff: request<ProjectDiff, [session: string, project: string]>(2, ([id, project]) => [parseSessionId(id), parseProjectName(project)]),
+});

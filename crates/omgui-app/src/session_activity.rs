@@ -5,7 +5,7 @@ use omgui_session_view::session_activity::{attr_of, job_kind};
 use omgui_core_api::session::turn_prompt;
 use omgui_session_view::session::SessionSummary;
 use omgui_session_view::session_activity::{ChildSessionState, SessionActivitySnapshot, can_stop_job, job_detached, project_session_activity};
-use omgui_session_view::session_tree::{SessionTreeSnapshot, TreeSessionInfo, TreeTurn, collect_family_ids, project_session_tree};
+use omgui_session_view::session_tree::{SessionTreeSnapshot, TreeSessionInfo, TreeTurn, session_family};
 use omgui_harness_api::{BtwRecord, Feature, SessionEvent};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, JobKind, attr};
@@ -16,7 +16,7 @@ use omgui_util_api::error::{Errc, Result, err, fail};
 use tokio::sync::mpsc::UnboundedReceiver;
 use omgui_task::OwnedTask;
 
-use crate::Application;
+use crate::{Application, read_journal};
 
 use omgui_harness_api::workspace::{BtwSnapshot, RewindResult};
 
@@ -117,15 +117,8 @@ fn job_target(dom: &Dom, id: NodeId, action: JobAction) -> Result<JobTarget> {
 }
 
 impl Application {
-    fn read_activity<T>(&self, id: &str, read: impl FnOnce(&Dom) -> T) -> Result<T> {
-        match self.library().live_for_read(id) {
-            Some(live) => Ok(live.writer.with_dom(read)),
-            None => Ok(read(self.snapshot(id)?.as_ref())),
-        }
-    }
-
     fn check_activity_recovery(&self, id: &str) -> Result<()> {
-        match self.read_activity(id, rewind::recovery_block)?? {
+        match read_journal(self.library(), id, rewind::recovery_block)?? {
             Some(reason) => fail(Errc::Busy, reason),
             None => Ok(()),
         }
@@ -137,7 +130,7 @@ impl Application {
         Ok(project_session_activity(id, &dom, parent_live, now_ms(), |child_id| {
             let open_local = self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
             let child_state = match self.binding(child_id) {
-                Some(h) if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
+                Some(h) if h.has_pending_input() || read_journal(self.library(), child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
                 Some(_) => ChildSessionState::Idle,
                 _ if self.starting_delegation(child_id) => ChildSessionState::Starting,
                 _ => ChildSessionState::Asleep,
@@ -147,7 +140,7 @@ impl Application {
     }
 
     pub async fn stop_session_job(&self, session_id: &str, node_id: u64) -> Result<()> {
-        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Stop))??;
+        let target = read_journal(self.library(), session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Stop))??;
         match target {
             JobTarget::Inactive => Ok(()),
             JobTarget::Session => self.interrupt(session_id).await,
@@ -162,7 +155,7 @@ impl Application {
     }
 
     pub fn detach_session_agent(&self, session_id: &str, node_id: u64) -> Result<String> {
-        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Detach))??;
+        let target = read_journal(self.library(), session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Detach))??;
         let JobTarget::Delegate(child_id) = target else {
             return fail(Errc::Conflict, "This subagent cannot be detached");
         };
@@ -183,20 +176,13 @@ impl Application {
         if current.lineage.is_none() {
             current.lineage = Some(omgui_bus::SessionLineage::from_dom(self.snapshot(id)?.as_ref()));
         }
-        let family = collect_family_ids(catalog.iter().filter_map(|(id, entry)| {
+        let family = session_family(catalog.iter().filter_map(|(id, entry)| {
             Some((id, entry.lineage.as_ref()?.parent.as_deref()))
         }), id);
-        let count = family.len();
-        let mut infos = Vec::with_capacity(count);
-        for (member_id, has_children) in family {
+        let tree = family.load(|member_id, needs_turns| -> Result<_> {
             let entry = catalog.entry(&member_id);
-            let needs_turns = member_id == id || has_children;
             if entry.row.is_none() || (needs_turns && entry.turns.is_none()) {
-                let dom = match self.snapshot(&member_id) {
-                    Ok(dom) => dom,
-                    Err(error) if member_id == id => return Err(error),
-                    Err(_) => continue,
-                };
+                let dom = self.snapshot(&member_id)?;
                 if entry.row.is_none() { entry.project_snapshot(&member_id, &dom); }
                 if needs_turns {
                     entry.turns = self.library().turn_seqs_for(&member_id, &dom).ok().map(|turns| {
@@ -209,25 +195,17 @@ impl Application {
                 }
             }
             let row = entry.row.as_ref().and_then(Option::as_ref);
-            let lineage = entry.lineage.as_ref().expect("family member has lineage");
-            infos.push(TreeSessionInfo {
+            Ok(TreeSessionInfo {
                 id: member_id,
-                parent: lineage.parent.clone(),
-                forked_at: lineage.forked_at,
+                forked_at: entry.lineage.as_ref().and_then(|lineage| lineage.forked_at),
                 title: row.map(|r| r.title.clone()).unwrap_or_default(),
                 harness: row.and_then(|r| r.harness.clone()),
                 delegated: row.is_some_and(|r| r.delegated),
                 turns: entry.turns.clone().unwrap_or_default(),
-            });
-        }
+            })
+        })?;
         drop(catalog);
-
-        if infos.len() != count {
-            let links = infos.iter().map(|info| (info.id.as_str(), info.parent.as_deref()));
-            let connected: std::collections::HashSet<_> = collect_family_ids(links, id).into_iter().map(|(id, _)| id).collect();
-            infos.retain(|info| connected.contains(&info.id));
-        }
-        Ok(project_session_tree(infos, id, harness_label))
+        Ok(tree.project(id, harness_label))
     }
 
     pub async fn fork_at_turn(&self, id: &str, turn_node_id: u64) -> Result<String> {
@@ -276,7 +254,7 @@ impl Application {
     }
 
     pub fn btw_snapshot(&self, id: &str) -> Result<BtwSnapshot> {
-        let harness = self.read_activity(id, |dom| {
+        let harness = read_journal(self.library(), id, |dom| {
             dom.root().filter(|r| r.attr(attr::DELEGATED_ACCESS).is_none())
                 .and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned)
         })?;
@@ -461,6 +439,25 @@ mod tests {
     }
 
     #[test]
+    fn journal_projections_borrow_closing_and_saved_state_while_owned_snapshots_stay_frozen() {
+        let (_dir, app) = Application::test_local("test-node");
+        let library = app.library();
+        let writer = library.create("history").unwrap().writer;
+        let root = writer.commit(session_root("history", "Original")).unwrap().node;
+        let before = app.snapshot("history").unwrap();
+        writer.commit(Draft::set(root, attr::TITLE, "Updated")).unwrap();
+        let original = writer.with_dom(std::ptr::from_ref);
+        let closing = library.defer_close(&writer).unwrap();
+        assert!(library.live("history").is_none());
+        assert_eq!(read_journal(library, "history", std::ptr::from_ref).unwrap(), original);
+        assert_eq!(before.root().unwrap().str_attr(attr::TITLE), Some("Original"));
+        assert!(closing.finish(false).unwrap());
+        let saved = app.snapshot("history").unwrap();
+        assert_eq!(saved.root().unwrap().str_attr(attr::TITLE), Some("Updated"));
+        assert_eq!(read_journal(library, "history", std::ptr::from_ref).unwrap(), Arc::as_ptr(&saved));
+    }
+
+    #[test]
     fn recents_follow_user_messages_and_turn_endings_across_reloads() {
         use omgui_core_api::ElementKind;
 
@@ -575,6 +572,49 @@ mod tests {
         let history = app.list().unwrap().remove(0);
         assert_eq!((history.bound, history.working, history.seq), (false, false, busy.seq));
         app.close("active", false).await.unwrap();
+    }
+
+    #[test]
+    fn delegated_trees_skip_parent_history_until_a_fork_needs_its_marker() {
+        use omgui_core_api::ElementKind;
+        use omgui_session_view::session_tree::SessionTreeRowKind;
+
+        for saved in [false, true] {
+            let (_dir, app) = Application::test_local("test-node");
+            let library = app.library();
+            let parent = library.create("parent").unwrap();
+            let child = library.create("child").unwrap();
+            let root = parent.writer.commit(session_root("parent", "Parent")).unwrap().node;
+            let child_root = child.writer.commit(session_root("child", "Child")).unwrap().node;
+            child.writer.commit(Draft::set(child_root, attr::PARENT_SESSION, "parent")).unwrap();
+            child.writer.commit(Draft::set(child_root, attr::DELEGATED_ACCESS, "read-only")).unwrap();
+            let turn = |root| Draft::insert(root, ElementKind::Turn, std::iter::empty::<(&str, &str)>(), "");
+            let first = parent.writer.commit(turn(root)).unwrap();
+            let prompt = parent.writer.commit(Draft::insert(first.node, ElementKind::Message, [(attr::ROLE, "user")], "Before fork")).unwrap();
+            let current = child.writer.commit(turn(child_root)).unwrap();
+            if saved {
+                library.close("child").unwrap();
+                library.close("parent").unwrap();
+            }
+            let tree = app.session_tree("child", str::to_owned).unwrap();
+            assert!(!tree.rows.iter().any(|row| row.kind == SessionTreeRowKind::ForkPoint));
+            let current_row = tree.rows.iter().find(|row| row.kind == SessionTreeRowKind::Turn).unwrap();
+            assert_eq!((current_row.session_id.as_str(), current_row.seq), ("child", Some(current.seq)));
+            {
+                let mut catalog = library.session_catalog(false).unwrap();
+                assert!(catalog.entry("child").turns.is_some());
+                assert!(catalog.entry("parent").turns.is_none());
+            }
+
+            library.fork("parent", prompt.seq, "peer").unwrap();
+            if saved { library.close("peer").unwrap(); }
+            let tree = app.session_tree("child", str::to_owned).unwrap();
+            let point = tree.rows.iter().find(|row| row.kind == SessionTreeRowKind::ForkPoint).unwrap();
+            assert_eq!((point.seq, point.turn_node_id, point.label.as_str()), (Some(first.seq), Some(first.node.0), "Before fork"));
+            let mut catalog = library.session_catalog(false).unwrap();
+            assert!(catalog.entry("parent").turns.is_some());
+            assert!(catalog.entry("peer").turns.is_none());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use omgui_account_api::ports::{HarnessAccount, LoginStrategy};
 use omgui_account_api::rpc::{self, LoginProvider, OmpRpc};
 use omgui_exec::exec;
 use omgui_model_config::{config::OmpConfig, keys, models_yml::ModelsYml};
-use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
+use omgui_model_config::settings::{self, HarnessModel, ModelSettings, STALE, ValidationError};
 use omgui_model_config::workflows::WorkflowFiles;
 use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValidator}};
 use omgui_settings_api::selector::{Catalog, ModelInfo, RoleAssignment, Selector};
@@ -46,6 +46,19 @@ pub struct SubscriptionAccount {
 
 impl std::fmt::Debug for SubscriptionAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("SubscriptionAccount(..)") }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ModelChange {
+    Model { id: String, enabled: bool },
+    Provider { id: String, enabled: bool },
+    Override { value: settings::ModelOverride },
+    RemoveOverride { id: String },
+    CustomProvider { value: settings::ProviderInput },
+    RemoveCustomProvider { id: String },
+    #[serde(rename_all = "camelCase")]
+    Harness { id: String, before_model: String, before_effort: String, model: String, effort: String },
 }
 
 pub struct SettingsLoad {
@@ -323,66 +336,85 @@ impl Backend {
         catalog(&self.0.parts.rpc.get_available_models().await?, &config, &self.provider_names().await)
     }
 
-    pub async fn load_settings(&self, documents: SettingsDocuments, section: Section) -> SettingsLoad {
-        use Section::*;
-        let available = match section {
-            All | Models | Providers => self.prepare_catalog(false).and_then(|_| self.0.parts.rpc.get_available_models()).await,
-            _ => Ok(Vec::new()),
-        };
+    async fn available_models(&self) -> Result<Vec<RpcModel>> {
+        self.prepare_catalog(false).and_then(|_| self.0.parts.rpc.get_available_models()).await
+    }
+
+    pub async fn load_settings(&self, documents: SettingsDocuments) -> SettingsLoad {
+        let available = self.available_models().await;
         let catalog_error = available.as_ref().err().map(ToString::to_string);
-        let names = if matches!(section, All | Providers) { self.provider_names().await } else { HashMap::new() };
-        let mut settings = settings::settings(&documents.config, &documents.models, available.as_deref().unwrap_or_default(), &names, section);
-        if matches!(section, All | Harnesses) {
-            settings.harnesses = self.0.parts.harnesses.iter().filter_map(|h| {
-                let settings = h.read_model().ok()?;
-                Some(HarnessModel {
-                    harness: h.id().into(), name: h.name().into(), efforts: h.efforts().iter().copied().map(String::from).collect(),
-                    config_path: h.config_path().map_or_else(String::new, |path| path.display().to_string()),
-                    model: settings.model.unwrap_or_default(), effort: settings.effort.unwrap_or_default(),
-                })
-            }).collect();
-        }
+        let mut settings = settings::settings(&documents.config, &documents.models, available.as_deref().unwrap_or_default(), &self.provider_names().await);
+        settings.harnesses = self.0.parts.harnesses.iter().filter_map(|h| {
+            let settings = h.read_model().ok()?;
+            Some(HarnessModel {
+                harness: h.id().into(), name: h.name().into(), efforts: h.efforts().iter().copied().map(String::from).collect(),
+                config_path: h.config_path().map_or_else(String::new, |path| path.display().to_string()),
+                model: settings.model.unwrap_or_default(), effort: settings.effort.unwrap_or_default(),
+            })
+        }).collect();
         SettingsLoad { settings, documents, catalog_error }
     }
 
     pub async fn settings_stamp(&self) -> Option<SettingsStamp> { self.files().await.ok().map(|files| SettingsStamp::of(&files)) }
 
-    pub async fn save_settings(&self, loaded: SettingsLoad, settings: ModelSettings) -> Result<SettingsLoad, Vec<ValidationError>> {
+    pub async fn save_settings(&self, documents: SettingsDocuments, change: ModelChange) -> Result<SettingsLoad, Vec<ValidationError>> {
         let err = |location: &'static str| move |error: Error| vec![ValidationError { location: location.into(), message: error.message }];
-        let SettingsDocuments { mut config, mut models, .. } = loaded.documents;
-        let edited = settings::apply_settings(&mut config, &mut models, &loaded.settings, &settings)?;
-        let mut errors = Vec::new();
-        let harness_edits: Vec<_> = settings.harnesses.iter().filter_map(|after| {
-            let before = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness).filter(|&b| b != after)?;
-            let harness = self.harness(&after.harness).ok()?;
-            let message = if after.model.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                format!("model `{}` must have no spaces", after.model)
-            } else if !after.effort.is_empty() && !harness.efforts().contains(&after.effort.as_str()) {
-                format!("effort `{}` is not one of {}", after.effort, harness.efforts().join(", "))
-            } else { return Some((harness, before, after)) };
-            errors.push(ValidationError { location: harness.name().into(), message });
-            None
-        }).collect();
-        if !errors.is_empty() { return Err(errors); }
+        let SettingsDocuments { mut config, mut models, .. } = documents;
+        let models_edited = match change {
+            ModelChange::Model { id, enabled } => {
+                let available = self.available_models().await.unwrap_or_default();
+                settings::set_model(&mut config, &available, &id, enabled)?;
+                false
+            }
+            ModelChange::Provider { id, enabled } => {
+                let available = self.available_models().await.unwrap_or_default();
+                settings::set_provider(&mut config, &available, &id, enabled)?;
+                false
+            }
+            ModelChange::Override { value } => settings::set_override(&mut models, value)?,
+            ModelChange::RemoveOverride { id } => settings::set_override(&mut models, settings::ModelOverride { selector: id, fields: Default::default() })?,
+            ModelChange::CustomProvider { value } => settings::set_custom_provider(&mut models, value)?,
+            ModelChange::RemoveCustomProvider { id } => settings::remove_custom_provider(&mut models, &id)?,
+            ModelChange::Harness { id, before_model, before_effort, model, effort } => {
+                let stale = || vec![ValidationError { location: id.clone(), message: STALE.into() }];
+                let harness = self.harness(&id).map_err(|_| stale())?;
+                let mut current = harness.read_model().map_err(|_| stale())?;
+                if current.model.as_deref().unwrap_or_default() != before_model || current.effort.as_deref().unwrap_or_default() != before_effort {
+                    return Err(stale());
+                }
+                let (model, effort) = (model.trim(), effort.trim());
+                if model != before_model || effort != before_effort {
+                    let invalid = |message| vec![ValidationError { location: harness.name().into(), message }];
+                    if model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        return Err(invalid(format!("model `{model}` must have no spaces")));
+                    }
+                    if !effort.is_empty() && !harness.efforts().contains(&effort) {
+                        return Err(invalid(format!("effort `{effort}` is not one of {}", harness.efforts().join(", "))));
+                    }
+                    if model != before_model { current.model = (!model.is_empty()).then(|| model.to_owned()); }
+                    if effort != before_effort { current.effort = (!effort.is_empty()).then(|| effort.to_owned()); }
+                    harness.write_model(&current).map_err(err(harness.name()))?;
+                }
+                false
+            }
+        };
         let validator = self.0.parts.validator.as_ref();
-        if edited.config { config.validate(validator).await.map_err(err("config.yml"))?; }
-        if edited.models { models.validate(validator).await.map_err(err("models.yml"))?; }
-        if edited.config { config.save().map_err(err("config.yml"))?; }
-        if edited.models { models.save().map_err(err("models.yml"))?; }
-        for (harness, before, after) in harness_edits {
-            let mut current = harness.read_model().map_err(err(harness.name()))?;
-            if before.model != after.model { current.model = (!after.model.is_empty()).then(|| after.model.clone()); }
-            if before.effort != after.effort { current.effort = (!after.effort.is_empty()).then(|| after.effort.clone()); }
-            harness.write_model(&current).map_err(err(harness.name()))?;
+        if config.is_edited() {
+            config.validate(validator).await.map_err(err("config.yml"))?;
+            config.save().map_err(err("config.yml"))?;
+        }
+        if models_edited {
+            models.validate(validator).await.map_err(err("models.yml"))?;
+            models.save().map_err(err("models.yml"))?;
         }
         let files = self.files().await.map_err(err("Model settings"))?;
         let documents = SettingsDocuments::read(&files).map_err(|e| vec![e])?;
-        if edited.models && documents.models.text() == models.text() {
+        if models_edited && documents.models.text() == models.text() {
             let mut current = self.0.catalog_stamp.lock().await;
             self.0.parts.rpc.invalidate_catalog().await;
             *current = Some((documents.stamp, Ok(())));
         }
-        Ok(self.load_settings(documents, Section::All).await)
+        Ok(self.load_settings(documents).await)
     }
 }
 

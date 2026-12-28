@@ -1,7 +1,6 @@
 import {requestsFor, type Request} from '../../../app/shared/request';
 import {applyExtensionStates, EXTENSIONS_CHANGED, extensionRegistry, frameActionOwner, type ExtensionManifest, type ExtensionSettingsApi} from './api';
-
-export type Combined<T> = (T extends unknown ? (part: T) => void : never) extends (part: infer All) => void ? All : never;
+import type {Combined} from '../../../app/shared/features';
 
 interface SharedExtension {
   manifest: ExtensionManifest;
@@ -32,26 +31,24 @@ export function syncExtensionBridge(ipc: {on(channel: string, receive: () => voi
   };
 }
 
-const request = requestsFor<ExtensionSettingsApi>({activation: {
-  extensionChange: 'Changing extensions requires a user gesture.',
-  extensionFrameAction: 'Frame actions require a user gesture.',
-}});
-
-export const extensionSettingsRequests = {
-  extensionList: request('extensionList', 0, () => []),
-  extensionChange: request('extensionChange', 3, ([id, revision, change]) => {
+export const extensionSettingsRequests = requestsFor<ExtensionSettingsApi>()({
+  extensionList: [0, () => []],
+  extensionChange: [3, ([id, revision, change]) => {
     if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{1,31}$/.test(id) || typeof revision !== 'string' || !revision ||
         (change !== 'enable' && change !== 'disable' && change !== 'approve' && change !== 'revoke')) {
       throw new TypeError('Invalid extension change');
     }
     return [id, revision, change];
-  }),
-  extensionFrameAction: request('extensionFrameAction', 3, ([tile, action, payload]) => {
+  }],
+  extensionFrameAction: [3, ([tile, action, payload]) => {
     if (typeof tile !== 'string' || typeof action !== 'string' || typeof payload !== 'string' || payload.length > 65536) {
       throw new TypeError('Invalid frame action');
     }
     frameActionOwner(tile, action);
     JSON.parse(payload);
     return [tile, action, payload];
-  }),
-};
+  }],
+}, {activation: {
+  extensionChange: 'Changing extensions requires a user gesture.',
+  extensionFrameAction: 'Frame actions require a user gesture.',
+}});

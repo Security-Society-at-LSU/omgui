@@ -1,7 +1,6 @@
-import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
-import {domainScreensRequests as requests} from '../shared/wiring';
-import type {AgentTarget} from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import type {BrowserWindow} from 'electron';
+import {domainScreensRequests as requests, type AgentTarget} from '../shared/api';
+import {windowDialogs, type DesktopHandle, type ShowConfirmation} from '../../../app/host/api';
 import type {SessionRootNative} from '../../projects/host/api';
 
 export interface DomainScreensNative extends SessionRootNative {
@@ -21,39 +20,30 @@ export interface DomainScreensNative extends SessionRootNative {
 
 export function registerDomainScreens(handle: DesktopHandle, native: DomainScreensNative, dataDir: string,
   preferencesProject: (window: BrowserWindow, token: string | null) => string | null,
-  showConfirmation: (window: BrowserWindow, options: MessageBoxOptions) => Promise<MessageBoxReturnValue>,
+  showConfirmation: ShowConfirmation,
 ) {
-  const prompting = new WeakSet<BrowserWindow>();
-  async function confirm(window: BrowserWindow, title: string, detail: string, label: string) {
-    if (prompting.has(window)) throw new Error('A confirmation is already open');
-    prompting.add(window);
-    const frame = window.webContents.mainFrame;
-    try {
-      const answer = await showConfirmation(window, {type: 'warning', title, message: title, detail,
-        buttons: ['Cancel', label], cancelId: 0, defaultId: 0, noLink: true});
-      return answer.response === 1 && !window.isDestroyed() && !window.webContents.isDestroyed() && window.webContents.mainFrame === frame;
-    } finally {
-      prompting.delete(window);
-    }
+  const dialogs = windowDialogs('A confirmation is already open', showConfirmation);
+  function confirm(window: BrowserWindow, title: string, detail: string, button: string) {
+    return dialogs.confirm(window, {title, message: title, detail, button});
   }
   async function project(window: BrowserWindow, target: AgentTarget) {
     if (target.projectToken !== null) return preferencesProject(window, target.projectToken);
     return target.session === null ? null : native.sessionProjectRoot(dataDir, target.session, true).catch(() => null);
   }
 
-  handle(requests.modelsCatalog, async () => JSON.parse(await native.modelsCatalog(dataDir)));
+  handle(requests.modelsCatalog, async () => JSON.parse(await native.modelsCatalog(dataDir)), {web: true});
   handle(requests.modelsRefresh, () => native.modelsRefresh(dataDir));
-  handle(requests.modelsSettings, async () => JSON.parse(await native.modelsSettings(dataDir)));
-  handle(requests.modelsSettingsStamp, (_, project) => native.modelsSettingsStamp(dataDir, project));
+  handle(requests.modelsSettings, async () => JSON.parse(await native.modelsSettings(dataDir)), {web: true});
+  handle(requests.modelsSettingsStamp, (_, project) => native.modelsSettingsStamp(dataDir, project), {web: true});
   handle(requests.modelsEdit, async (window, revision, change) => {
     if (change.kind === 'removeCustomProvider' && !await confirm(window, 'Remove this custom provider?',
       'This removes its configuration, including any credentials stored with that provider.', 'Remove provider')) return null;
     return JSON.parse(await native.modelsEdit(dataDir, revision, JSON.stringify(change)));
-  });
-  handle(requests.agentDefinitions, async (window, target) => JSON.parse(await native.agentDefinitions(dataDir, await project(window, target))));
+  }, {web: {desktopOnly: (_, change) => change.kind === 'removeCustomProvider'}});
+  handle(requests.agentDefinitions, async (window, target) => JSON.parse(await native.agentDefinitions(dataDir, await project(window, target))), {web: true});
   handle(requests.agentDefinitionDraft, async (window, target, agent) =>
     JSON.parse(await native.agentDefinitionDraft(dataDir, await project(window, target), JSON.stringify(agent))));
-  handle(requests.agentDefinitionChoices, async (window, target) => JSON.parse(await native.agentDefinitionChoices(dataDir, await project(window, target))));
+  handle(requests.agentDefinitionChoices, async (window, target) => JSON.parse(await native.agentDefinitionChoices(dataDir, await project(window, target))), {web: true});
   handle(requests.agentDefinitionEdit, async (window, target, change) => {
     const folder = await project(window, target);
     const deleting = change.kind === 'delete';
@@ -63,13 +53,13 @@ export function registerDomainScreens(handle: DesktopHandle, native: DomainScree
       if (folder !== await project(window, target)) throw new Error('The project folder changed. Reload the agent definitions first.');
     }
     return JSON.parse(await native.agentDefinitionEdit(dataDir, folder, JSON.stringify(change)));
-  });
+  }, {web: {desktopOnly: (_, change) => change.kind === 'delete' || change.kind === 'save' && change.replace !== null}});
   handle(requests.workflowAgents, async (window, session, stamp) =>
     JSON.parse(await native.workflowAgents(dataDir, await project(window, {session, projectToken: null}), stamp)));
-  handle(requests.workflowDefinitions, async (_, revision) => JSON.parse(await native.workflowDefinitions(dataDir, revision)));
+  handle(requests.workflowDefinitions, async (_, revision) => JSON.parse(await native.workflowDefinitions(dataDir, revision)), {web: true});
   handle(requests.workflowEdit, async (window, revision, change) => {
     if (change.kind === 'delete' && !await confirm(window, 'Delete this workflow?',
       `The model role and matching RULES.md section for “${change.role}” will be removed.`, 'Delete workflow')) return null;
     return JSON.parse(await native.workflowEdit(dataDir, revision, JSON.stringify(change)));
-  });
+  }, {web: {desktopOnly: (_, change) => change.kind === 'delete'}});
 }

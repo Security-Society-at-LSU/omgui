@@ -16,6 +16,9 @@ import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type 
 import {MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, tileLifecycle, type LayoutAction, type LayoutSnapshot} from './model';
+import {profileLayoutForSave, profileLayoutToElectronLayout} from './profileLayout';
+import type {ProfileLayoutCommands} from '../../profiles/renderer/api';
+import type {ActiveProfile} from '../../profiles/shared/api';
 import {useLayout} from './useLayout';
 import {bindZoomKeys, zoomTile} from '../../../ui/tileZoom';
 import './tiling.css';
@@ -343,7 +346,7 @@ function getDropTarget(pane: Pane, bounds: DOMRect, event: DragEvent, drag: Drag
   return {pane: pane.id, zone};
 }
 
-export interface TileWorkbenchCommands {
+export interface TileWorkbenchCommands extends ProfileLayoutCommands {
   activeTileHost(): HTMLElement | null;
   openCommandPalette(owner: Document): void;
   instanceFor(kind: BuiltinTile): BuiltinInstance;
@@ -356,8 +359,6 @@ export interface TileWorkbenchCommands {
   maximizeActivePane(): void;
   resetLayout(): void;
   runLayoutCommand(command: LayoutShortcutId): void;
-  applyLayout(next: LayoutState, slug: string): void;
-  markSaved(snapshot: LayoutSnapshot): void;
   readonly visible: ReadonlySet<Tile>;
   readonly snapshot: LayoutSnapshot | undefined;
 }
@@ -387,6 +388,7 @@ type WorkbenchProps = {
   openTemplates: (host?: HTMLElement | null) => void;
   addWorkspaceActions: (actions: PickerAction[], host?: HTMLElement) => void;
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
+  onApplyProfile?: () => void;
   onLayoutRecovery?: (recovery: LayoutRecovery) => void;
 };
 
@@ -430,7 +432,7 @@ function createTileMount() {
 
 export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, addWorkspaceActions,
-  openTemplates, commandsRef, onLayoutRecovery}: WorkbenchProps) {
+  openTemplates, commandsRef, onApplyProfile, onLayoutRecovery}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
   const {snapshot, recovery, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
@@ -669,11 +671,12 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     return () => { for (const cleanup of cleanups) cleanup(); };
   }, [activeTile, dialogOpen, resolveLayoutCommand, mounts, picker, resetFrom, runWorkspaceAction, sessionsPicker, windows, workspaceDialogOpen]);
 
-  function setLayout(...args: [] | [LayoutState, string]) {
+  function setLayout(profile?: ActiveProfile) {
     closeAll();
     setDetachError(undefined);
-    if (args.length === 2) replaceLayout(...args);
-    else dispatch({type: 'reset'});
+    if (!profile) return dispatch({type: 'reset'});
+    onApplyProfile?.();
+    replaceLayout(profileLayoutToElectronLayout(profile.layout), profile.slug);
   }
 
   function closeFromCommand(tile?: Tile) {
@@ -683,7 +686,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
   }
 
   useImperativeHandle(commandsRef, (): TileWorkbenchCommands => ({
-    activeTileHost, snapshot, visible,
+    activeTileHost, snapshot, visible, markSaved,
     openCommandPalette(owner) {
       if (dialogOpen || resetFrom) return;
       if (owner === document) {
@@ -726,9 +729,10 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     runLayoutCommand(command) {
       if (!resetFrom) resolveLayoutCommand(command)?.();
     },
-    applyLayout: setLayout, markSaved,
+    applyLayout: setLayout,
+    exportLayout: (slug, dirtyOnly) => profileLayoutForSave(snapshot, slug, dirtyOnly),
   }), [activeTile, activeTileHost, allPanes, apply, canClose, closeAll, compact, dialogOpen, dispatch, docked, focusedPane,
-    resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, resetFrom, focusDetached, snapshot, visible, windows]);
+    resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, onApplyProfile, resetFrom, focusDetached, snapshot, visible, windows]);
 
   if (hostsChanged) {
     const next = new Map<Tile, HTMLElement>();

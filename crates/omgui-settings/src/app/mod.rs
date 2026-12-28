@@ -92,19 +92,22 @@ impl ConfigStore {
         Ok(Arc::unwrap_or_clone(config))
     }
 
-    pub fn load_shared(&self) -> Result<Arc<Config>> {
+    pub fn load_shared(&self) -> Result<Arc<Config>> { self.read_shared(false) }
+
+    pub fn read_shared(&self, recheck: bool) -> Result<Arc<Config>> {
+        let mut cache = self.cache.locked();
         let on_disk = stamp(&self.path);
-        if let Some((cached, config)) = self.cache.locked().as_ref()
+        if !recheck && let Some((cached, config)) = cache.as_ref()
             && Some(*cached) == on_disk
         {
             return Ok(config.clone());
         }
+        *cache = None;
         let Some(text) = omgui_fs::read_optional(&self.path).with_context(|| format!("can't read {}", self.path.display()))? else {
-            *self.cache.locked() = None;
             return Ok(Arc::default());
         };
         let config = Arc::new(Self::decode(&text)?);
-        *self.cache.locked() = on_disk.map(|at| (at, config.clone()));
+        *cache = on_disk.map(|at| (at, config.clone()));
         Ok(config)
     }
 

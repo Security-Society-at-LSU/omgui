@@ -1,11 +1,14 @@
 import {fitsUtf8} from '../../../app/shared/validation';
+import {useSessionRevision} from '../../../ui/sessionFeed';
 import {client} from './client';
 import {useSlots} from './slots';
 import {preview, workerHost} from './workerHost';
 import {Button, List, ListItem, Stack, Text, TextInput, VStack, type SpacingStep} from '@astryxdesign/core';
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance} from '../shared/api';
-import {fitsTileEventBudget} from '../shared/tileEvent';
+import {
+  MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance,
+  fitsTileEventBudget,
+} from '../shared/api';
 import './userTile.css';
 
 type View = {node: TileNode} | {error: string};
@@ -280,7 +283,6 @@ export function UserTileBody(props: {
   definition: UserTileDef;
   instance: UserTileInstance;
   session: string | null;
-  revision?: number;
 }) {
   const {definition} = props;
   if (definition.outdated) return <p role="status">Outdated tile: open in editor</p>;
@@ -288,9 +290,9 @@ export function UserTileBody(props: {
   return <ActiveTile {...props} />;
 }
 
-function ActiveTile({definition, instance, session, revision}: Parameters<typeof UserTileBody>[0]) {
+function ActiveTile({definition, instance, session}: Parameters<typeof UserTileBody>[0]) {
   const selected = definition.granted && definition.sessionRead ? session : null;
-  const refreshRevision = selected === null ? undefined : revision;
+  const refreshRevision = useSessionRevision(selected);
   const target = definition.manifest.permissions.some(cap => cap === 'exec.gated' || cap === 'sessions.send') ? session : null;
   const scope = useMemo(() => ({instance, selected, target, revision: definition.revision}),
     [instance, selected, target, definition.revision, definition.granted, definition.extension?.granted.join(','), refreshRevision]);

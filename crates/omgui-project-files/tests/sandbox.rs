@@ -88,22 +88,26 @@ fn the_helper_lists_previews_and_searches_inside_the_project_only() {
     assert!(!inspect(&["..", "outside", "secret.txt"], true).0);
 }
 
+fn assert_child(base: &Path, child: &str, env: &str, prefix: &str, expected: BTreeMap<&str, &str>) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", child, "--nocapture", "--ignored"])
+        .env(env, base)
+        .output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    let results: BTreeMap<&str, &str> = stdout.lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(results, expected, "{child}");
+}
+
 #[test]
 fn the_kernel_refuses_what_the_confined_helper_must_never_open() {
     let (_temp, base) = fixture();
     let pipe = base.join("project/pipe");
     let still_blocked = blocked_writer(pipe);
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "confined_child", "--nocapture", "--ignored"])
-        .env(CHILD_ENV, &base)
-        .output().unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
-    let results: BTreeMap<&str, &str> = stdout.lines()
-        .filter_map(|line| line.strip_prefix("confined "))
-        .filter_map(|line| line.split_once('='))
-        .collect();
-    assert_eq!(results, BTreeMap::from([
+    assert_child(&base, "confined_child", CHILD_ENV, "confined ", BTreeMap::from([
         ("absolute path outside", "EPERM"),
         ("directory moved outside", "EPERM"),
         ("fifo", "EPERM"),
@@ -203,17 +207,7 @@ fn diff_listings_count_special_entries_against_the_limit() {
 #[test]
 fn both_helper_modes_close_every_descriptor_they_inherit_beyond_stdio() {
     let (_temp, base) = fixture();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "inheriting_child", "--nocapture", "--ignored"])
-        .env(INHERITING_ENV, &base)
-        .output().unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
-    let results: BTreeMap<&str, &str> = stdout.lines()
-        .filter_map(|line| line.strip_prefix("inherited "))
-        .filter_map(|line| line.split_once('='))
-        .collect();
-    assert_eq!(results, BTreeMap::from([
+    assert_child(&base, "inheriting_child", INHERITING_ENV, "inherited ", BTreeMap::from([
         ("control", "kept"),
         ("diff helper", "closed"),
         ("search helper", "closed"),

@@ -103,9 +103,23 @@ test('wheel movement scales to surface pixels in the DOM direction', () => {
   assert.equal(wheelDelta({deltaX: 0, deltaY: 1e9, deltaMode: 0}, 1, 500).dy, 100_000);
 });
 
-test('printable keys type text; other keys press and release only what was pressed', async () => {
+function recordingQueue(gate?: Promise<void>) {
   const sent: SurfaceInput[] = [];
-  const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+  const queue = new InputQueue(async input => {
+    if (gate && sent.length === 0) await gate;
+    sent.push(input);
+  }, error => assert.fail(String(error)));
+  return {queue, sent};
+}
+
+function blockedQueue() {
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  return {...recordingQueue(gate), open};
+}
+
+test('printable keys type text; other keys press and release only what was pressed', async () => {
+  const {queue, sent} = recordingQueue();
   assert.equal(queue.key(key('a', 'KeyA'), true), true);
   assert.equal(queue.key(key('a', 'KeyA'), false), false, 'a typed character sends no release');
   assert.equal(queue.key(key('a', 'KeyA', {ctrlKey: true}), true), true);
@@ -179,8 +193,7 @@ const buttonRelease = (x: number, y: number): SurfaceInput =>
   ({kind: 'mouseButton', x, y, button: 'left', pressed: false, modifiers: noModifiers});
 
 test('losing focus releases the keys and buttons the surface still holds, once', async () => {
-  const sent: SurfaceInput[] = [];
-  const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+  const {queue, sent} = recordingQueue();
   queue.push(keyPress('Control', 'ControlLeft'));
   queue.push(buttonPress(10, 20));
   await settled();
@@ -193,8 +206,7 @@ test('losing focus releases the keys and buttons the surface still holds, once',
 });
 
 test('a normal release is not sent twice when focus or capture is lost', async () => {
-  const sent: SurfaceInput[] = [];
-  const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+  const {queue, sent} = recordingQueue();
   queue.push(keyPress('Shift', 'ShiftLeft'));
   queue.push(keyRelease('Shift', 'ShiftLeft'));
   await settled();
@@ -212,8 +224,7 @@ test('a normal release is not sent twice when focus or capture is lost', async (
 });
 
 test('losing pointer capture releases only the button, where the pointer last was', async () => {
-  const sent: SurfaceInput[] = [];
-  const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+  const {queue, sent} = recordingQueue();
   queue.push(keyPress('Shift', 'ShiftLeft'));
   queue.push(buttonPress(1, 2));
   queue.push({kind: 'mouseMove', x: 30, y: 40});
@@ -230,13 +241,7 @@ test('losing pointer capture releases only the button, where the pointer last wa
 });
 
 test('a key still queued when focus is lost is pressed and released in order', async () => {
-  const sent: SurfaceInput[] = [];
-  let open!: () => void;
-  const blocked = new Promise<void>(resolve => { open = resolve; });
-  const queue = new InputQueue(async input => {
-    if (sent.length === 0) await blocked;
-    sent.push(input);
-  }, error => assert.fail(String(error)));
+  const {queue, sent, open} = blockedQueue();
   queue.push({kind: 'mouseMove', x: 1, y: 1});
   queue.push(keyPress('Shift', 'ShiftLeft'));
   queue.releaseHeld();
@@ -247,13 +252,7 @@ test('a key still queued when focus is lost is pressed and released in order', a
 });
 
 test('closing the queue drops stale input but releases what the surface received', async () => {
-  const sent: SurfaceInput[] = [];
-  let open!: () => void;
-  const blocked = new Promise<void>(resolve => { open = resolve; });
-  const queue = new InputQueue(async input => {
-    if (sent.length === 0) await blocked;
-    sent.push(input);
-  }, error => assert.fail(String(error)));
+  const {queue, sent, open} = blockedQueue();
   queue.push(keyPress('Control', 'ControlLeft'));
   queue.push({kind: 'mouseMove', x: 5, y: 6});
   queue.push(buttonPress(5, 6));
@@ -268,13 +267,7 @@ test('closing the queue drops stale input but releases what the surface received
 });
 
 test('closing keeps a release queued behind a delivered press', async () => {
-  const sent: SurfaceInput[] = [];
-  let open!: () => void;
-  const blocked = new Promise<void>(resolve => { open = resolve; });
-  const queue = new InputQueue(async input => {
-    if (sent.length === 0) await blocked;
-    sent.push(input);
-  }, error => assert.fail(String(error)));
+  const {queue, sent, open} = blockedQueue();
   queue.push(keyPress('Tab', 'Tab'));
   queue.push(keyRelease('Tab', 'Tab'));
   queue.push({kind: 'text', text: 'y'});
@@ -286,8 +279,7 @@ test('closing keeps a release queued behind a delivered press', async () => {
 
 test('closing owes one release per delivered press, even when the same button is pressed again', async () => {
   for (const releasedAgain of [false, true]) {
-    const sent: SurfaceInput[] = [];
-    const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+    const {queue, sent} = recordingQueue();
     queue.push(buttonPress(1, 2));
     queue.push(buttonRelease(3, 4));
     queue.push(buttonPress(5, 6));
@@ -300,8 +292,7 @@ test('closing owes one release per delivered press, even when the same button is
 });
 
 test('key repeats reach the surface but blur owes one release and consumes no late keyup', async () => {
-  const sent: SurfaceInput[] = [];
-  const queue = new InputQueue(async input => { sent.push(input); }, error => assert.fail(String(error)));
+  const {queue, sent} = recordingQueue();
   const enter = key('Enter', 'Enter');
   queue.key(enter, true);
   queue.key(enter, true);
@@ -312,10 +303,8 @@ test('key repeats reach the surface but blur owes one release and consumes no la
 });
 
 test('a closing surface releases through its own queue, never the surface shown next', async () => {
-  const first: SurfaceInput[] = [];
-  const second: SurfaceInput[] = [];
-  const older = new InputQueue(async input => { first.push(input); }, error => assert.fail(String(error)));
-  const newer = new InputQueue(async input => { second.push(input); }, error => assert.fail(String(error)));
+  const {queue: older, sent: first} = recordingQueue();
+  const {queue: newer, sent: second} = recordingQueue();
   older.push(keyPress('Meta', 'MetaLeft'));
   await settled();
   older.close();

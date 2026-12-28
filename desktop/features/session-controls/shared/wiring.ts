@@ -41,10 +41,8 @@ export function parseSessionLaunchChoices(value: unknown): SessionLaunchChoices 
   return result;
 }
 
-const request = requestsFor<SessionControlsApi>();
-
-export const sessionControlsRequests = {
-  sessionControls: request('sessionControls', null, (args): [string | null, string | null, boolean, string | null] => {
+export const sessionControlsRequests = requestsFor<SessionControlsApi>()({
+  sessionControls: [null, (args): [string | null, string | null, boolean, string | null] => {
     const [session, harness, catalog, project = null] = args;
     if (args.length < 3 || args.length > 4 || typeof catalog !== 'boolean' ||
         (harness !== null && (typeof harness !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(harness))) ||
@@ -52,8 +50,8 @@ export const sessionControlsRequests = {
       throw new TypeError('Invalid session controls target');
     }
     return [session === null ? null : parseSessionId(session), harness, catalog, project === null ? null : parseProjectName(project)];
-  }),
-  sessionControlsSet: request('sessionControlsSet', 2, ([session, selection]) => {
+  }],
+  sessionControlsSet: [2, ([session, selection]) => {
     if (!plainRecord(selection) || !Object.hasOwn(selection, 'kind')) {
       throw new TypeError('Invalid session control selection');
     }
@@ -74,5 +72,5 @@ export const sessionControlsRequests = {
       throw new TypeError('Unknown session control');
     }
     return [id, {kind, value: choice(kind, value)}];
-  }),
-};
+  }],
+});
