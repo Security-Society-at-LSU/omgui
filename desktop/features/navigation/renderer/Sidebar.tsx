@@ -13,13 +13,13 @@ import {sessionTitle} from '../../sessions/shared/api';
 import {type SessionHistoryProps, type SessionListing, type SessionAction, type SessionSections} from '../../sessions/renderer/api';
 import {MobileHost} from './MobileNav';
 import {
-  MAX_DELEGATED_DEPTH,
   formatDelegatedSummary,
+  indentDelegatedChildren,
   indexDelegatedSessions,
   loadDelegatedExpanded,
   saveDelegatedExpanded,
   sidebarSections,
-  type SessionTreeNode,
+  type SidebarSession,
   type SessionUrgency,
 } from './delegatedSessions';
 import type {ProjectAction} from '../../projects/renderer/api';
@@ -312,14 +312,6 @@ export const Sidebar = memo(function Sidebar({
   const desktop = hostClient().host === 'desktop';
   const delegatedIndex = useMemo(() => hasDelegated ? indexDelegatedSessions(historyRows, listed) : undefined,
     [hasDelegated, historyRows, listed]);
-  const {pinned, projects, recent, order} = useMemo(() => sidebarSections(sections, delegatedIndex, pins, {
-    showDelegated, showProjects, searching, expanded: mobile ? undefined : delegatedExpanded,
-  }), [sections, delegatedIndex, pins, showDelegated, showProjects, searching, mobile, delegatedExpanded]);
-  useLayoutEffect(() => {
-    if (!orders) return;
-    orders.set(instance, {host, order});
-    return () => { orders.delete(instance); };
-  }, [orders, instance, host, order]);
   const toggleDelegated = useCallback((parentId: string, open: boolean) => {
     saveDelegatedExpanded(parentId, open);
     setDelegatedExpanded(current => new Map(current).set(parentId, open));
@@ -398,12 +390,11 @@ export const Sidebar = memo(function Sidebar({
     </VStack>;
   }
 
-  function sessionTreeNode(node: SessionTreeNode): ReactNode {
-    const {row, depth, children, counts, urgency, isOrphan, isPinned, open} = node;
+  const sessionRow = useCallback(({row, depth, children, counts, urgency, showDelegatedCaption, pinned, open}: SidebarSession<ReactNode>) => {
     const summary = counts.total > 0 ? formatDelegatedSummary(counts) : undefined;
-    const entry = <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pins?.has(row.id)}
+    const entry = <SessionEntry key={row.id} row={row} active={row.id === selection} pinned={pinned}
       onSelect={onSelect} onPin={onPin} onAction={setAction} startDrag={startDrag} observe={observe} mobile={!!mobile}
-      showDelegatedCaption={row.delegated === true && (isOrphan || isPinned)}
+      showDelegatedCaption={showDelegatedCaption}
       summaryCaption={open === undefined ? summary : undefined}
       urgency={urgency} />;
     if (open === undefined) return entry;
@@ -417,20 +408,28 @@ export const Sidebar = memo(function Sidebar({
           <Text type="supporting">{summary}</Text>
         </Button>
         {open && (
-          <VStack gap={0.5} className="delegated-children" data-indented={depth < MAX_DELEGATED_DEPTH ? '' : undefined}>
-            {children.map(sessionTreeNode)}
+          <VStack gap={0.5} className="delegated-children" data-indented={indentDelegatedChildren(depth) ? '' : undefined}>
+            {children}
           </VStack>
         )}
       </VStack>
     );
-  }
+  }, [selection, onSelect, onPin, startDrag, observe, mobile, searching, toggleDelegated]);
+  const {pinned, projects, recent, order} = useMemo(() => sidebarSections<ReactNode>(sections, delegatedIndex, pins, {
+    showDelegated, showProjects, searching, expanded: mobile ? undefined : delegatedExpanded,
+  }, sessionRow), [sections, delegatedIndex, pins, showDelegated, showProjects, searching, mobile, delegatedExpanded, sessionRow]);
+  useLayoutEffect(() => {
+    if (!orders) return;
+    orders.set(instance, {host, order});
+    return () => { orders.delete(instance); };
+  }, [orders, instance, host, order]);
 
-  function sessionGroup(label: 'Pinned' | 'Recents', nodes: SessionTreeNode[]) {
+  function sessionGroup(label: 'Pinned' | 'Recents', nodes: ReactNode[]) {
     const acceptsDrop = label === 'Recents';
     if (!nodes.length && !(acceptsDrop && drag?.row.project)) return null;
     return <section aria-label={label} className="rail-group" {...(acceptsDrop && dropTarget(null))}>
       <Text as="h2" type="supporting" className="rail-caption">{label}</Text>
-      <VStack gap={0.5}>{nodes.map(sessionTreeNode)}</VStack>
+      <VStack gap={0.5}>{nodes}</VStack>
     </section>;
   }
 
@@ -528,7 +527,7 @@ export const Sidebar = memo(function Sidebar({
                     <StackItem size="fill"><Text weight={active ? 'semibold' : undefined} maxLines={1} hasTruncateTooltip={!status}>{project}</Text></StackItem>
                   </HStack>
                 </SidebarRow>
-                {open && <VStack gap={0.5} className="project-sessions">{nodes.map(sessionTreeNode)}</VStack>}
+                {open && <VStack gap={0.5} className="project-sessions">{nodes}</VStack>}
               </section>
             );
           })}

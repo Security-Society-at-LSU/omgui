@@ -1,12 +1,12 @@
 import {client} from './client';
 import {useFormAction} from '../../../ui/useFormAction';
-import {useImperativeHandle, useMemo, useRef, useState, type RefObject} from 'react';
+import {useImperativeHandle, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {Button, Card, CheckboxInput, HStack, Heading, ListItem, StackItem, Text, VStack} from '@astryxdesign/core';
 import type {SessionRow} from '../../../app/shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {sessionTitle, type SessionExportFormat} from '../shared/api';
 import type {SessionHistoryProps, SessionAction} from './api';
-import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
+import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryClock} from '../../../ui/HistoryList';
 import {SessionActionDialog} from './SessionActionDialog';
 import {canExportNativeSession, filterSessions, formatSessionMeta, resolveExportTarget} from './sessionsScreenModel';
 
@@ -48,7 +48,7 @@ export function SessionsScreen({
   onSessionChanged,
   onRefresh,
 }: SessionsScreenProps) {
-  const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
+  const now = useHistoryClock();
   const openAction = useRef<OpenAction>(null);
   const [exportTargetId, setExportTargetId] = useState<string | null>(null);
   const {busy: transferBusy, feedback, run} = useFormAction(errorMessage);
@@ -79,6 +79,22 @@ export function SessionsScreen({
         const result = await client().exportSession(row.id, format);
         if (result) return `Exported to ${result.path}`;
       }, format)} />;
+  }
+
+  function actions(row: SessionRow, pinned: boolean | undefined) {
+    return <HStack gap={1} align="center" wrap="wrap">
+      <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
+      <PinButton id={row.id} pinned={pinned} onPin={onPinSession} />
+      <Button label="Move…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'move', row})} />
+      <Button label="Rename…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'rename', row})} />
+      {exportButton(row, 'native', 'row')}
+      <Button label="Delete…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'delete', row})} />
+    </HStack>;
+  }
+
+  const items = new Map<SessionRow, ReactNode>();
+  for (const row of rows) {
+    items.set(row, <SessionResult key={row.id} row={row} now={now} pins={pins} activeSessionId={activeSessionId} actions={actions} />);
   }
 
   return (
@@ -118,35 +134,42 @@ export function SessionsScreen({
       </Card>
 
       <VStack gap={2}>
-        <HistoryList keepRowsWhileLoading title="Sessions" query={query} setQuery={setQuery}
-          placeholder="Search sessions by title, project, or harness…" onRetry={onRefresh}
-          onEnter={() => { if (filtered[0]) onSelectSession(filtered[0].id); }}
+        <SessionResults rows={rows} pins={pins} items={items} history={history} onRefresh={onRefresh} onSelectSession={onSelectSession}
           controls={hasDelegated && <CheckboxInput size="sm" label="Show delegated sessions"
-            value={showDelegated} onChange={onShowDelegated} />}
-          loading={history.status === 'loading' && (rows.length ? 'refreshing' : true)}
-          error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}>
-          {filtered.map(row => {
-            const isPinned = pins?.has(row.id);
-            const isActive = row.id === activeSessionId;
-            return <ListItem
-              key={row.id}
-              isSelected={isActive}
-              label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
-              description={formatSessionMeta(row, now, !!isPinned)}
-              endContent={<HStack gap={1} align="center" wrap="wrap">
-                <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
-                <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} />
-                <Button label="Move…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'move', row})} />
-                <Button label="Rename…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'rename', row})} />
-                {exportButton(row, 'native', 'row')}
-                <Button label="Delete…" size="sm" variant="ghost" onClick={() => openAction.current?.({kind: 'delete', row})} />
-              </HStack>}
-            />;
-          })}
-        </HistoryList>
+            value={showDelegated} onChange={onShowDelegated} />} />
       </VStack>
 
       <SessionActions open={openAction} onChanged={onSessionChanged} />
     </VStack>
   );
+}
+
+function SessionResults({rows, pins, items, history, onRefresh, onSelectSession, controls}: Pick<SessionsScreenProps,
+  'rows' | 'pins' | 'history' | 'onRefresh' | 'onSelectSession'> & {
+  items: ReadonlyMap<SessionRow, ReactNode>;
+  controls: ReactNode;
+}) {
+  const [query, setQuery] = useState('');
+  const filtered = useMemo(() => filterSessions(rows, query, pins), [rows, query, pins]);
+  return <HistoryList keepRowsWhileLoading title="Sessions" query={query} setQuery={setQuery}
+    placeholder="Search sessions by title, project, or harness…" onRetry={onRefresh}
+    onEnter={() => { if (filtered[0]) onSelectSession(filtered[0].id); }}
+    controls={controls}
+    loading={history.status === 'loading' && (rows.length ? 'refreshing' : true)}
+    error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}>
+    {filtered.map(row => items.get(row))}
+  </HistoryList>;
+}
+
+function SessionResult({row, now, pins, activeSessionId, actions}: Pick<SessionsScreenProps, 'pins' | 'activeSessionId'> & {
+  row: SessionRow;
+  now: number;
+  actions: (row: SessionRow, pinned: boolean | undefined) => ReactNode;
+}) {
+  const isPinned = pins?.has(row.id);
+  const isActive = row.id === activeSessionId;
+  return <ListItem isSelected={isActive}
+    label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
+    description={formatSessionMeta(row, now, !!isPinned)}
+    endContent={actions(row, isPinned)} />;
 }

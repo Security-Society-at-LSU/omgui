@@ -5,7 +5,7 @@ import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
 import {type VoiceStatus, voiceRequests as requests} from '../shared/api';
 import {browserActions, watchMainRenderer, type DesktopHandle} from '../../../app/host/api';
-import {registerVoice} from './voice';
+import {registerVoice} from './wiring';
 import type {VoiceNative} from './api';
 
 function harness(overrides: Partial<VoiceNative>) {

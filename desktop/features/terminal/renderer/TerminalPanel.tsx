@@ -3,7 +3,7 @@ import type {TerminalViewProps} from './api';
 import {useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Button, HStack, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand, terminalOutputLimit, type TerminalSnapshot} from '../shared/api';
-import {ansiRuns} from '../../../ui/ansi';
+import {parseAnsiOutput} from '../../../ui/ansi';
 
 const pollMs = 200;
 
@@ -13,10 +13,20 @@ function errorMessage(cause: unknown) {
 
 export function TerminalOutput({text, label, isVisible = true}: TerminalViewProps & {isVisible?: boolean}) {
   const output = useMemo(() => {
-    const runs = ansiRuns(text);
-    return typeof runs === 'string' ? runs : runs.map(({text: chunk, fg, bg}, index) => fg || bg
-      ? <Text key={index} type="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
-      : chunk);
+    const {text: plain, spans} = parseAnsiOutput(text);
+    if (!spans) return plain;
+    const parts = [];
+    let offset = 0;
+    for (const {start, end, fg, bg} of spans) {
+      if (start > offset) parts.push(plain.slice(offset, start));
+      const chunk = plain.slice(start, end);
+      parts.push(fg || bg
+        ? <Text key={parts.length} type="inherit" style={{color: fg, backgroundColor: bg}}>{chunk}</Text>
+        : chunk);
+      offset = end;
+    }
+    if (offset < plain.length) parts.push(plain.slice(offset));
+    return parts;
   }, [text]);
   const transcript = useRef<HTMLPreElement>(null);
   const followsOutput = useRef(true);

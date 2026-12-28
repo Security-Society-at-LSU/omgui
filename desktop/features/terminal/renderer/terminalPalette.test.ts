@@ -3,25 +3,23 @@ import test from 'node:test';
 import {createElement, Fragment} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {paintAnsiRange} from '../../../ui/ansiText';
-import {parseAnsiOutput, ansiEmphasis, ansiRuns} from '../../../ui/ansi';
+import {parseAnsiOutput, ansiEmphasis} from '../../../ui/ansi';
+import {TerminalOutput} from './TerminalPanel';
+
+function terminalMarkup(text: string) {
+  return renderToStaticMarkup(createElement(TerminalOutput, {text, label: 'Terminal output'}));
+}
 
 test('theme ANSI foreground and background survive independent resets', () => {
-  const runs = ansiRuns('plain \x1b[91;44mcolored\x1b[39m background\x1b[49m plain');
-  assert.notEqual(typeof runs, 'string');
-  if (typeof runs === 'string') return;
-  assert.deepEqual(runs.map(({text, fg, bg}) => [text, fg?.match(/^var\(--omgui-term-\d+/)?.[0], bg?.match(/^var\(--omgui-term-\d+/)?.[0]]), [
-    ['plain ', undefined, undefined], ['colored', 'var(--omgui-term-9', 'var(--omgui-term-4'],
-    [' background', undefined, 'var(--omgui-term-4'], [' plain', undefined, undefined],
-  ]);
+  const html = terminalMarkup('plain \x1b[91;44mcolored\x1b[39m background\x1b[49m plain');
+  assert.match(html, />plain <span [^>]*style="color:var\(--omgui-term-9,[^)]*\);background-color:var\(--omgui-term-4,[^)]*\)">colored<\/span>/);
+  assert.match(html, /<\/span><span [^>]*style="background-color:var\(--omgui-term-4,[^)]*\)"> background<\/span> plain<\/pre>$/);
 });
 
 test('extended colors do not accidentally reset coexisting terminal paint', () => {
-  const runs = ansiRuns('\x1b[34;48;2;0;1;2mcolor\x1b[38;5;10m index\x1b[0m end');
-  assert.notEqual(typeof runs, 'string');
-  if (typeof runs === 'string') return;
-  assert.match(runs[0].fg ?? '', /^var\(--omgui-term-4,/);
-  assert.match(runs[1].fg ?? '', /^var\(--omgui-term-10,/);
-  assert.deepEqual(runs.map(run => run.bg), ['rgb(0 1 2)', 'rgb(0 1 2)', undefined]);
+  const html = terminalMarkup('\x1b[34;48;2;0;1;2mcolor\x1b[38;5;10m index\x1b[0m end');
+  assert.match(html, /style="color:var\(--omgui-term-4,[^)]*\);background-color:rgb\(0 1 2\)">color<\/span>/);
+  assert.match(html, /style="color:var\(--omgui-term-10,[^)]*\);background-color:rgb\(0 1 2\)"> index<\/span> end<\/pre>$/);
 });
 
 test('mixed failed output retains the supplied emphasis without coloring the failure text', () => {
@@ -47,7 +45,12 @@ test('cursor, hyperlink, control-string and incomplete escapes never become outp
   assert.equal(output.text, 'onetwo three');
   assert.equal(output.spans?.length, 1);
   assert.equal(output.spans?.[0].end, output.text.length);
-  assert.equal(ansiRuns('still plain\x1b]52;c;ignored'), 'still plain');
+  assert.match(terminalMarkup('still plain\x1b]52;c;ignored'), />still plain<\/pre>$/);
+});
+
+test('emphasis alone stays plain text between colored spans', () => {
+  const html = terminalMarkup('\x1b[31mred\x1b[0;1m bold\x1b[32m green');
+  assert.match(html, />red<\/span> bold<span [^>]*> green<\/span><\/pre>$/);
 });
 
 test('clipped output paints only the visible slice, including styles active before its first line', () => {
