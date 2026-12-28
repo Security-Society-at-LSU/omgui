@@ -38,7 +38,7 @@ export interface Workspace {
   fixtures(file: string): Set<string>;
 }
 
-const rustLiteral = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|(\binclude(?:_str|_bytes)?\s*!\s*\(\s*)?\b(?:br|cr|r)(#*)"([\s\S]*?)"\2|(\binclude(?:_str|_bytes)?\s*!\s*\(\s*)?"((?:[^"\\]|\\[\s\S])*)"/g;
+const rustLiteral = /'(?:\\.|[^'\\\n])'|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|(\binclude(?:_str|_bytes)?\s*!\s*\(\s*)?\b(?:br|cr|r)(#*)"([\s\S]*?)"\2|(\binclude(?:_str|_bytes)?\s*!\s*\(\s*)?"((?:[^"\\]|\\[\s\S])*)"/g;
 
 function repoPath(root: string, path: string) {
   const file = relative(root, path).split(sep).join('/');
