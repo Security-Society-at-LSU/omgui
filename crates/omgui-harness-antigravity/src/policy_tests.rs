@@ -357,15 +357,34 @@ fn powershell_forms_ask() {
 }
 
 #[test]
-fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
+fn quoted_git_grep_patterns_approve_but_everything_else_asks() {
     check_commands(true, &[
+        "git grep -n -F \"fn ended(\" crates/omgui-p2p/src",
+        "git grep -n -F \"RemoteHost {\" desktop/addon",
+        "git grep -n -F 'fn ended(' crates",
+        "git grep -e \"a (b) {c}\"",
+        "git grep 'a b'",
         "git grep -n -E '@[0-9a-f]{40}'",
         "git grep -n -F 'needle*'",
         "git grep -e '@[0-9a-f]{40}'",
         "git grep -n -E '@[0-9a-f]{40}' -- src",
-        "git grep 'it''s'",
     ]);
+    check_commands(cfg!(windows), &["git grep 'it''s'"]);
     check_commands(false, &[
+        "git grep -n -F \"$(whoami)\"",
+        "git grep \"a$b\"",
+        "git grep \"(a`b\"",
+        "git grep \"(a%b\"",
+        "git grep \"(a!b\"",
+        "git grep \"(a^b\"",
+        "git grep \"(a\\b\"",
+        "git grep \"(a -Opager\"",
+        "git grep \"-(\"",
+        "git grep fn(",
+        "git grep foo \"(a)\"",
+        "git grep --max-depth \"(a)\"",
+        "git log \"(a)\"",
+        "cargo test \"f(a)\"",
         "git grep -n -E \"@[0-9a-f]{40}\"",
         "git grep -n -E @[0-9a-f]{40}",
         "git grep -n -E '@[0-9a-f]{40}' -- '*.rs'",
@@ -388,8 +407,77 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep 'a%PATH%b'",
         "git grep 'a!b'",
         "git grep 'x -Opager'",
-        "git grep 'a b'",
     ]);
+}
+
+#[test]
+fn quotes_that_shells_read_differently_ask() {
+    check_commands(false, &[
+        "git grep 'x\u{201A};calc;\u{201A}'",
+        "git grep 'x\u{201B};calc;\u{201B}'",
+        "git grep \"x\u{201E} -Opager \u{201E}y\"",
+        "git grep \"x\"-Opager",
+        "git grep \"x\"\" -Opager\"",
+        "git grep 'a'\"b\"",
+        "cargo test 'a\"\" --config x'",
+        "cargo test \"a b\\\" \"c --config x\"",
+        "cargo test \"a\\\" \"b --config x\\\" c",
+    ]);
+    for c in ['\u{A0}', '\u{85}', '\u{B}', '\u{2003}', '\0'] {
+        assert!(!approved(&command(&FULL, &format!("git grep -n{c}\"(x)\""))), "{c:?}");
+        assert!(!approved(&command(&FULL, &format!("cargo test a{c}b"))), "{c:?}");
+    }
+    check_commands(false, &[
+        "git grep home=~",
+        "git grep home=a:~",
+        "git grep =git",
+        "git grep ,\"x -Opager y\"",
+        "git grep a,\"x -Opager y\"",
+        "git grep a, \"x -Opager y\"",
+        "git grep a ,\"x -Opager y\"",
+    ]);
+    check_commands(true, &["cargo test --features a,b \"c d\"", "git log --format=\"h, s\""]);
+    check_commands(cfg!(windows), &["git diff src\\lib.rs", "cargo test \\--config x", "git grep '''-Opager'"]);
+}
+
+#[test]
+fn approved_patterns_reach_git_unchanged_in_real_shells() {
+    let (shells, args): (&[&str], &[&str]) = if cfg!(windows) {
+        (&["powershell", "pwsh"][..], &["-NoProfile", "-NonInteractive", "-Command"])
+    } else {
+        (&["sh", "bash", "zsh"], &["-c"])
+    };
+    let lines = [
+        "\"fn ended(\" crates",
+        "\"RemoteHost {\" desktop",
+        "'fn ended(' crates",
+        "\"a (b) {c}\"",
+        "'@[0-9a-f]{40}; $x' src",
+        "\"x -Opager\"",
+        "\"x\"\" -Opager\"",
+        "'x\" -Opager'",
+        "'x\u{201A} -Opager \u{201A}y'",
+        "\"a b\\\" \"c -Opager\"",
+        "\"a\\\" \"b -Opager\\\" c",
+        "\"x\"-Opager",
+        "'''-Opager'",
+        "\\-Opager",
+        ",\"x -Opager y\"",
+        "a, \"x -Opager y\"",
+        "--format=\"a, b\" a,b \"c d\"",
+    ];
+    let lines = lines.into_iter().filter(|line| approved(&command(&FULL, &format!("git grep {line}")))).collect::<Vec<_>>();
+    assert!(lines.len() >= 7, "{lines:?}");
+    let shells = shells.iter().filter_map(omgui_exec::program::which).collect::<Vec<_>>();
+    assert!(!shells.is_empty());
+    for shell in shells {
+        for line in &lines {
+            let output = std::process::Command::new(&shell).args(args).arg(format!("git rev-parse --sq-quote {line}")).output().unwrap();
+            assert!(output.status.success(), "{} {line} {}", shell.display(), String::from_utf8_lossy(&output.stderr));
+            let expected = tokens(line).unwrap().iter().map(|token| format!(" '{}'", token.text.replace('\'', "'\\''"))).collect::<String>();
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), expected, "{} {line}", shell.display());
+        }
+    }
 }
 
 #[test]

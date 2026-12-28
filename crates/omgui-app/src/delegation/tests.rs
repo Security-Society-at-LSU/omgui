@@ -42,6 +42,7 @@ fn delegated_tool_rules_name_the_characters_that_force_approval() {
     append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, None);
     assert!(prompt.contains("`git grep -n -F <word>`"));
     assert!(prompt.contains("avoid regular expressions"));
+    assert!(prompt.contains("`git grep -n -F \"fn name(\"`. Everywhere else, keep these characters out"));
     for c in omgui_harness_antigravity::BREAKOUT_CHARS.iter().chain(omgui_harness_antigravity::SUSPICIOUS_CHARS) {
         assert!(prompt.contains(&format!("`{}`", c.escape_default())), "{c:?}");
     }
