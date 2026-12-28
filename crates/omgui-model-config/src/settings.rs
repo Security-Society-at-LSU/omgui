@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Display;
 
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::{Errc, Error, Result, fail};
 
 use super::config::{DISABLED, ENABLED, OmpConfig, PROVIDER_ORDER, global};
 use super::models_yml::{APIS, ApiKeySetting, ModelsYml, api_key};
@@ -30,8 +29,7 @@ pub struct HarnessModel {
     pub efforts: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Section { All, Models, Providers, Overrides, CustomProviders, Harnesses }
+pub const STALE: &str = "Changed on disk. Reload the saved configuration before editing again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModelToggle { pub selector: String, pub enabled: bool }
@@ -39,13 +37,11 @@ pub struct ModelToggle { pub selector: String, pub enabled: bool }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ProviderToggle { pub id: String, pub name: String, pub enabled: bool }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModelOverride { pub selector: String, pub fields: Vec<OverrideField> }
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelOverride { pub selector: String, pub fields: BTreeMap<String, FieldValue> }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct OverrideField { pub key: String, pub value: FieldValue }
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum FieldValue { Text(String), Int(i64), Float(f64), Bool(bool) }
 
@@ -77,18 +73,15 @@ pub struct CustomProvider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationError { pub location: String, pub message: String }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Edited { pub config: bool, pub models: bool }
-
-fn error(location: &str, message: impl Display) -> ValidationError {
-    ValidationError { location: location.into(), message: message.to_string() }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderInput {
+    pub id: String, pub base_url: String, pub api: String, pub models: Vec<String>,
+    pub auth: String, pub api_key_env: String,
 }
 
-fn tried(errors: &mut Vec<ValidationError>, location: &str, edit: Result<bool>) -> bool {
-    edit.unwrap_or_else(|e| {
-        errors.push(error(location, e));
-        false
-    })
+fn at(location: &str) -> impl Fn(Error) -> Vec<ValidationError> + '_ {
+    move |error| vec![ValidationError { location: location.into(), message: error.message }]
 }
 
 fn pattern_matches(pattern: &str, selector: &str, id: &str) -> bool {
@@ -96,40 +89,39 @@ fn pattern_matches(pattern: &str, selector: &str, id: &str) -> bool {
     pattern == selector || pattern == id || (pattern.contains(['*', '?']) && (glob(selector) || (!pattern.contains('/') && glob(id))))
 }
 
-pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], provider_names: &HashMap<String, String>, section: Section) -> ModelSettings {
-    let include = |part| section == Section::All || section == part;
+pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], provider_names: &HashMap<String, String>) -> ModelSettings {
+    let disabled = config.globals(DISABLED);
     ModelSettings {
-        models: if include(Section::Models) { model_toggles(config, available) } else { Vec::new() },
-        providers: if include(Section::Providers) { provider_toggles(config, available, provider_names) } else { Vec::new() },
-        overrides: if include(Section::Overrides) { overrides(models) } else { Vec::new() },
-        custom_providers: if include(Section::CustomProviders) { custom_providers(models) } else { Vec::new() },
+        models: selectors(&config.globals(ENABLED), available).map(|(selector, enabled)| ModelToggle { selector, enabled }).collect(),
+        providers: provider_ids(config, available, &disabled).map(|id| ProviderToggle {
+            id: id.to_owned(), name: provider_names.get(id).cloned().unwrap_or_default(), enabled: !disabled.contains(&id),
+        }).collect(),
+        overrides: models.providers().flat_map(|(id, provider)| entries(&provider["modelOverrides"]).map(move |(model, fields)| {
+            ModelOverride { selector: format!("{id}/{model}"), fields: override_fields(fields) }
+        })).collect(),
+        custom_providers: models.providers().filter_map(|(id, p)| custom_provider(id, p)).collect(),
         ..Default::default()
     }
 }
 
-fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle> {
-    let patterns = config.globals(ENABLED);
-    let mut toggles: Vec<_> = available.iter().map(|m| {
+fn selectors<'a>(patterns: &'a [&'a str], available: &'a [RpcModel]) -> impl Iterator<Item = (String, bool)> + 'a {
+    let catalog = available.iter().map(move |m| {
         let selector = m.selector();
         let enabled = patterns.is_empty() || patterns.iter().any(|p| pattern_matches(p, &selector, &m.id));
-        ModelToggle { selector, enabled }
-    }).collect();
-    for pattern in &patterns {
-        if pattern.contains('/') && !pattern.contains(['*', '?']) && !toggles.iter().any(|t| t.selector == *pattern) {
-            toggles.push(ModelToggle { selector: (*pattern).to_owned(), enabled: true });
-        }
-    }
-    toggles
+        (selector, enabled)
+    });
+    let extra = patterns.iter().enumerate().filter_map(move |(i, &pattern)| {
+        (pattern.contains('/') && !pattern.contains(['*', '?']) && !patterns[..i].contains(&pattern)
+            && !available.iter().any(|m| split_model(pattern) == Some((m.provider.as_str(), m.id.as_str())))).then_some(pattern)
+    });
+    catalog.chain(extra.map(|s| (s.to_owned(), true)))
 }
 
-fn provider_toggles(config: &OmpConfig, available: &[RpcModel], provider_names: &HashMap<String, String>) -> Vec<ProviderToggle> {
-    let disabled = config.globals(DISABLED);
+fn provider_ids<'a>(config: &'a OmpConfig, available: &'a [RpcModel], disabled: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
     let order = config.globals(PROVIDER_ORDER);
     let mut seen: HashSet<_> = order.iter().copied().collect();
-    let extra = available.iter().map(|m| m.provider.as_str()).chain(disabled.iter().copied()).filter(|id| seen.insert(*id));
-    order.into_iter().chain(extra).map(|id| ProviderToggle {
-        id: id.to_owned(), name: provider_names.get(id).cloned().unwrap_or_default(), enabled: !disabled.contains(&id),
-    }).collect()
+    let extra = available.iter().map(|m| m.provider.as_str()).chain(disabled.iter().copied()).filter(move |id| seen.insert(*id));
+    order.into_iter().chain(extra)
 }
 
 fn read_field(kind: FieldKind, value: &Yaml) -> Option<FieldValue> {
@@ -141,80 +133,69 @@ fn read_field(kind: FieldKind, value: &Yaml) -> Option<FieldValue> {
     }
 }
 
-fn overrides(models: &ModelsYml) -> Vec<ModelOverride> {
-    models.providers().flat_map(|(id, provider)| {
-        entries(&provider["modelOverrides"]).map(move |(model, fields)| {
-            let fields = OVERRIDE_FIELDS.iter().filter_map(|&(key, kind)| Some(OverrideField { key: key.into(), value: read_field(kind, &fields[key])? }));
-            ModelOverride { selector: format!("{id}/{model}"), fields: fields.collect() }
-        })
-    }).collect()
+fn override_fields(fields: &Yaml) -> BTreeMap<String, FieldValue> {
+    OVERRIDE_FIELDS.iter().filter_map(|&(key, kind)| Some((key.into(), read_field(kind, &fields[key])?))).collect()
 }
 
-fn custom_providers(models: &ModelsYml) -> Vec<CustomProvider> {
-    models.providers().filter_map(|(id, p)| {
-        let base_url = p["baseUrl"].as_str();
-        let api = p["api"].as_str();
-        let auth = p["auth"].as_str().and_then(AuthMode::parse);
-        let api_key = api_key(p);
-        let models: Vec<_> = p["models"].as_vec().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
-        if base_url.is_none() && api.is_none() && auth.is_none() && api_key.is_none() && models.is_empty() && p["discovery"]["type"].as_str().is_none() {
-            return None;
+fn custom_provider(id: &str, p: &Yaml) -> Option<CustomProvider> {
+    let base_url = p["baseUrl"].as_str();
+    let api = p["api"].as_str();
+    let auth = p["auth"].as_str().and_then(AuthMode::parse);
+    let api_key = api_key(p);
+    let models: Vec<_> = p["models"].as_vec().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+    if base_url.is_none() && api.is_none() && auth.is_none() && api_key.is_none() && models.is_empty() && p["discovery"]["type"].as_str().is_none() {
+        return None;
+    }
+    Some(CustomProvider {
+        id: id.to_owned(), base_url: base_url.unwrap_or_default().into(), api: api.unwrap_or_default().into(),
+        auth: auth.unwrap_or_default(), api_key, models,
+    })
+}
+
+pub fn set_model(config: &mut OmpConfig, available: &[RpcModel], id: &str, enabled: bool) -> Result<(), Vec<ValidationError>> {
+    let invalid = at("Enabled models");
+    let patterns = config.globals(ENABLED);
+    let matched = |pattern: &str, selector: &str| split_model(selector).is_some_and(|(_, model)| pattern_matches(pattern, selector, model));
+    let kept: Vec<_> = patterns.iter().copied().filter(|p| (!p.contains('/') || p.contains(['*', '?']))
+        && (enabled || !matched(p, id))).collect();
+    let mut listed = Vec::new();
+    let (mut found, mut any, mut all) = (false, false, true);
+    for (selector, mut on) in selectors(&patterns, available) {
+        if !found && selector == id {
+            if on == enabled { return Ok(()); }
+            on = enabled;
+            found = true;
         }
-        Some(CustomProvider {
-            id: id.to_owned(), base_url: base_url.unwrap_or_default().into(), api: api.unwrap_or_default().into(),
-            auth: auth.unwrap_or_default(), api_key, models,
-        })
-    }).collect()
-}
-
-pub fn apply_settings(config: &mut OmpConfig, models: &mut ModelsYml, before: &ModelSettings, after: &ModelSettings) -> Result<Edited, Vec<ValidationError>> {
-    let mut errors = Vec::new();
-    let e = &mut errors;
-    let config_edited = (before.models != after.models && tried(e, "Enabled models", apply_enabled_models(config, &after.models)))
-        | (before.providers != after.providers && tried(e, "Providers", apply_providers(config, &before.providers, &after.providers)));
-    let models_edited = apply_custom_providers(models, &before.custom_providers, &after.custom_providers, e)
-        | (before.overrides != after.overrides && apply_overrides(models, &before.overrides, &after.overrides, e));
-    if errors.is_empty() { Ok(Edited { config: config_edited, models: models_edited }) } else { Err(errors) }
-}
-
-fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Result<bool> {
-    Errc::InvalidArgument.reject_if(!toggles.iter().any(|t| t.enabled),
-        "at least one model must stay enabled")?;
+        any |= on;
+        all &= on;
+        if on && !kept.iter().any(|p| matched(p, &selector)) { listed.push(selector); }
+    }
+    Errc::Conflict.reject_if(!found, STALE).map_err(&invalid)?;
+    Errc::InvalidArgument.reject_if(!any, "at least one model must stay enabled").map_err(&invalid)?;
     let mut list = Vec::new();
-    if toggles.iter().any(|t| !t.enabled) {
-        let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(_, id)| pattern_matches(pattern, &t.selector, id));
-        let mut kept = config.globals(ENABLED);
-        kept.retain(|p| !toggles.iter().any(|t| t.selector == *p || (!t.enabled && matched(p, t))));
-        let listed = toggles.iter().filter(|t| t.enabled && !kept.iter().any(|p| matched(p, t))).map(|t| t.selector.as_str());
-        for pattern in kept.iter().copied().chain(listed) {
-            list.push(global(ENABLED, pattern)?);
+    if !all {
+        for pattern in kept.into_iter().chain(listed.iter().map(String::as_str)) {
+            list.push(global(ENABLED, pattern).map_err(&invalid)?);
         }
     }
-    config.retain_scoped(ENABLED, |_| false, &mut list)?;
-    config.set_list(ENABLED, list)?;
-    Ok(true)
+    config.retain_scoped(ENABLED, |_| false, &mut list).map_err(&invalid)?;
+    config.set_list(ENABLED, list).map_err(invalid)
 }
 
-fn apply_providers(config: &mut OmpConfig, before: &[ProviderToggle], after: &[ProviderToggle]) -> Result<bool> {
-    fn disabled(list: &[ProviderToggle]) -> Vec<&str> {
-        let mut ids: Vec<_> = list.iter().filter(|p| !p.enabled).map(|p| p.id.as_str()).collect();
-        ids.sort_unstable();
-        ids
+pub fn set_provider(config: &mut OmpConfig, available: &[RpcModel], id: &str, enabled: bool) -> Result<(), Vec<ValidationError>> {
+    let invalid = at("Providers");
+    let disabled = config.globals(DISABLED);
+    let order = config.globals(PROVIDER_ORDER);
+    let mut remaining: HashSet<_> = disabled.iter().copied().collect();
+    Errc::Conflict.reject_if(!remaining.contains(id) && !order.contains(&id) && !available.iter().any(|m| m.provider == id), STALE).map_err(&invalid)?;
+    if enabled != remaining.contains(id) { return Ok(()); }
+    if enabled { remaining.remove(id); } else { remaining.insert(id); }
+    let mut list = Vec::new();
+    config.retain_scoped(DISABLED, |_| false, &mut list).map_err(&invalid)?;
+    for provider in order.into_iter().chain(available.iter().map(|m| m.provider.as_str())).chain(disabled) {
+        if remaining.remove(provider) { list.push(global(DISABLED, provider).map_err(&invalid)?); }
     }
-    let reordered = before.iter().map(|p| &p.id).ne(after.iter().map(|p| &p.id));
-    if reordered {
-        config.set_provider_order(after.iter().map(|p| &p.id))?;
-    }
-    let toggled = disabled(before) != disabled(after);
-    if toggled {
-        let mut list = Vec::new();
-        config.retain_scoped(DISABLED, |id| !after.iter().any(|p| p.id == id), &mut list)?;
-        for provider in after.iter().filter(|p| !p.enabled) {
-            list.push(global(DISABLED, &provider.id)?);
-        }
-        config.set_list(DISABLED, list)?;
-    }
-    Ok(reordered || toggled)
+    config.set_list(DISABLED, list).map_err(invalid)
 }
 
 fn field_yaml(key: &str, value: &FieldValue) -> Result<Yaml> {
@@ -232,46 +213,51 @@ fn field_yaml(key: &str, value: &FieldValue) -> Result<Yaml> {
     }
 }
 
-fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[ModelOverride], errors: &mut Vec<ValidationError>) -> bool {
-    fn fields(list: &[ModelOverride]) -> BTreeMap<&str, &[OverrideField]> {
-        list.iter().map(|o| (o.selector.as_str(), o.fields.as_slice())).collect()
-    }
-    let (old, new) = (fields(before), fields(after));
-    let updated = old.iter().map(|(&s, &fields)| (s, Some(fields), new.get(s).copied()));
-    let added = new.iter().filter(|(s, _)| !old.contains_key(*s)).map(|(&s, &fields)| (s, None, Some(fields)));
+pub fn set_override(models: &mut ModelsYml, change: ModelOverride) -> Result<bool, Vec<ValidationError>> {
+    let ModelOverride { selector, fields } = change;
+    let error = |message| ValidationError { location: format!("Model overrides › {selector}"), message };
+    let Some((provider, model)) = split_model(&selector).filter(|(provider, _)| is_provider_id(provider)) else {
+        return Err(vec![error("write the model as provider/model".into())]);
+    };
+    let old = models.doc.get(&["providers", provider, "modelOverrides", model]).map(override_fields).unwrap_or_default();
+    let removed = old.keys().filter(|key| !fields.contains_key(*key)).map(|key| (key, Ok(None)));
+    let updated = fields.iter().filter(|(key, value)| old.get(*key) != Some(*value))
+        .map(|(key, value)| (key, field_yaml(key, value).map(Some)));
+    let mut errors = Vec::new();
     let mut changed = false;
-    for (selector, old_fields, new_fields) in updated.chain(added).filter(|(_, a, b)| a != b) {
-        let at = format!("Model overrides › {selector}");
-        let Some((provider, model)) = split_model(selector).filter(|(provider, _)| is_provider_id(provider)) else {
-            errors.push(error(&at, "write the model as provider/model"));
-            continue;
-        };
-        let old = old_fields.unwrap_or_default();
-        let new = new_fields.unwrap_or_default();
-        let removed = OVERRIDE_FIELDS.iter().filter_map(|&(key, _)| {
-            (old.iter().any(|f| f.key == key) && !new.iter().any(|f| f.key == key)).then_some((key, Ok(None)))
-        });
-        let updated = new.iter().filter(|f| !old.contains(f)).map(|f| (f.key.as_str(), field_yaml(&f.key, &f.value).map(Some)));
-        for (key, value) in removed.chain(updated) {
-            let path = ["providers", provider, "modelOverrides", model, key];
-            changed |= tried(errors, &at, value.and_then(|v| models.doc.update(&path, v)));
+    for (key, value) in removed.chain(updated) {
+        let path = ["providers", provider, "modelOverrides", model, key.as_str()];
+        match value.and_then(|v| models.doc.update(&path, v)) {
+            Ok(edited) => changed |= edited,
+            Err(e) => errors.push(error(e.message)),
         }
     }
-    changed
+    if errors.is_empty() { Ok(changed) } else { Err(errors) }
 }
 
-fn apply_custom_providers(models: &mut ModelsYml, before: &[CustomProvider], after: &[CustomProvider], errors: &mut Vec<ValidationError>) -> bool {
-    let mut changed = false;
-    for old in before.iter().filter(|old| !after.iter().any(|new| new.id == old.id)) {
-        changed |= tried(errors, &format!("Custom providers › {}", old.id), models.doc.update(&["providers", old.id.as_str()], None));
-    }
-    for new in after {
-        let old = before.iter().find(|old| old.id == new.id);
-        if old != Some(new) {
-            changed |= tried(errors, &format!("Custom providers › {}", new.id), write_custom_provider(models, old, new).map(|()| true));
-        }
-    }
-    changed
+pub fn remove_custom_provider(models: &mut ModelsYml, id: &str) -> Result<bool, Vec<ValidationError>> {
+    let path = ["providers", id];
+    if models.doc.get(&path).and_then(|p| custom_provider(id, p)).is_none() { return Ok(false); }
+    models.doc.update(&path, None).map_err(at(&format!("Custom providers › {id}")))
+}
+
+pub fn set_custom_provider(models: &mut ModelsYml, value: ProviderInput) -> Result<bool, Vec<ValidationError>> {
+    let ProviderInput { id, base_url, api, models: ids, auth, api_key_env } = value;
+    let location = format!("Custom providers › {id}");
+    let error = |message: &str| vec![ValidationError { location: location.clone(), message: message.into() }];
+    let old = models.doc.get(&["providers", &id]).and_then(|p| custom_provider(&id, p));
+    if auth != "apiKey" && !api_key_env.is_empty() { return Err(error("API key variable requires API key authentication")); }
+    let (auth, api_key) = if auth == "keep" {
+        let current = old.as_ref().ok_or_else(|| error(STALE))?;
+        (current.auth, current.api_key.clone())
+    } else {
+        let auth = AuthMode::parse(&auth).ok_or_else(|| error("Choose None, API key or OAuth for authentication"))?;
+        (auth, (auth == AuthMode::ApiKey).then_some(ApiKeySetting::EnvVar(api_key_env)))
+    };
+    let new = CustomProvider { id, base_url, api, models: ids, auth, api_key };
+    if old.as_ref() == Some(&new) { return Ok(false); }
+    write_custom_provider(models, old.as_ref(), &new).map_err(at(&location))?;
+    Ok(true)
 }
 
 fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, new: &CustomProvider) -> Result<()> {

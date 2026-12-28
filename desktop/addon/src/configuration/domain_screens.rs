@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::fs;
 use std::path::Path;
@@ -6,12 +5,12 @@ use std::path::Path;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_mcp::bridge::{self, OmpBridgeConfig};
-use omgui_models::service::{SettingsDocuments, SettingsLoad};
+use omgui_models::service::{ModelChange, SettingsDocuments, SettingsLoad};
 use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_model_config::{
     agents::{self, AgentDefinition, AgentFile, AgentSource, Overwrite},
-    models_yml::{APIS, ApiKeySetting, AuthMode},
-    settings::{CustomProvider, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
+    models_yml::{APIS, ApiKeySetting},
+    settings::{OVERRIDE_FIELDS, STALE},
     workflows::{self, Rules, Workflow},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -34,7 +33,7 @@ fn decode<T: DeserializeOwned>(input: &str) -> Result<T> {
 fn encode(value: impl Serialize) -> Result<String> {
     serde_json::to_string(&value).operation("Encode configuration")
 }
-fn stale() -> Error { Error::from_reason("Changed on disk. Reload the saved configuration before editing again.") }
+fn stale() -> Error { Error::from_reason(STALE) }
 fn require_entry(path: &Path, directory: bool) -> Result<()> {
     let Some(meta) = omgui_fs::optional(path.symlink_metadata()).operation("Inspect configuration path")? else { return Ok(()) };
     let (valid, kind) = if directory { (meta.is_dir(), "directory") } else { (meta.is_file(), "file") };
@@ -58,8 +57,6 @@ fn settings_json(load: SettingsLoad) -> Result<String> {
     let revision = file_revision(load.documents.files());
     let stamp = digest(format!("{:?}", load.documents.stamp));
     let settings = load.settings;
-    let overrides = settings.overrides.iter().map(|item| json!({"selector": item.selector,
-        "fields": item.fields.iter().map(|field| (field.key.as_str(), &field.value)).collect::<BTreeMap<_, _>>() })).collect::<Vec<_>>();
     let custom = settings.custom_providers.iter().map(|item| {
         let key = match &item.api_key {
             Some(ApiKeySetting::EnvVar(name)) => Some(name.as_str()),
@@ -71,75 +68,8 @@ fn settings_json(load: SettingsLoad) -> Result<String> {
     }).collect::<Vec<_>>();
     let fields = OVERRIDE_FIELDS.iter().map(|(key, kind)| json!({"key": key, "kind": kind})).collect::<Vec<_>>();
     encode(json!({"revision": revision, "stamp": stamp, "catalogError": load.catalog_error,
-        "models": settings.models, "providers": settings.providers, "overrides": overrides,
+        "models": settings.models, "providers": settings.providers, "overrides": settings.overrides,
         "customProviders": custom, "harnesses": settings.harnesses, "apis": APIS, "overrideFields": fields}))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProviderInput {
-    id: String, base_url: String, api: String, models: Vec<String>,
-    auth: String, api_key_env: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverrideInput { selector: String, fields: BTreeMap<String, Value> }
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum ModelChange {
-    Model { id: String, enabled: bool },
-    Provider { id: String, enabled: bool },
-    Override { value: OverrideInput },
-    RemoveOverride { id: String },
-    CustomProvider { value: ProviderInput },
-    RemoveCustomProvider { id: String },
-    #[serde(rename_all = "camelCase")]
-    Harness { id: String, before_model: String, before_effort: String, model: String, effort: String },
-}
-
-fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Result<()> {
-    match change {
-        ModelChange::Model { id, enabled } => settings.models.iter_mut().find(|model| model.selector == id).ok_or_else(stale)?.enabled = enabled,
-        ModelChange::Provider { id, enabled } => settings.providers.iter_mut().find(|provider| provider.id == id).ok_or_else(stale)?.enabled = enabled,
-        ModelChange::Override { value } => {
-            omgui_napi::fail_if(value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)),
-                "Unknown model override field")?;
-            let mut fields = Vec::with_capacity(value.fields.len());
-            for (key, value) in value.fields {
-                let value = match value {
-                    Value::String(value) => FieldValue::Text(value), Value::Bool(value) => FieldValue::Bool(value),
-                    Value::Number(value) => value.as_i64().map(FieldValue::Int).or_else(|| value.as_f64().map(FieldValue::Float))
-                        .ok_or_else(|| Error::from_reason("Invalid model override number"))?,
-                    _ => return Err(Error::from_reason("Invalid model override value")),
-                };
-                fields.push(OverrideField { key, value });
-            }
-            settings.overrides.retain(|item| item.selector != value.selector);
-            settings.overrides.push(ModelOverride { selector: value.selector, fields });
-        }
-        ModelChange::RemoveOverride { id } => settings.overrides.retain(|item| item.selector != id),
-        ModelChange::CustomProvider { value } => {
-            let current = settings.custom_providers.iter_mut().find(|item| item.id == value.id);
-            omgui_napi::fail_if(value.auth != "apiKey" && !value.api_key_env.is_empty(),
-                "API key variable requires API key authentication")?;
-            if value.auth == "keep" {
-                let current = current.ok_or_else(stale)?;
-                (current.base_url, current.api, current.models) = (value.base_url, value.api, value.models);
-            } else {
-                let auth = AuthMode::parse(&value.auth).ok_or_else(|| Error::from_reason("Choose None, API key or OAuth for authentication"))?;
-                let api_key = (auth == AuthMode::ApiKey).then_some(ApiKeySetting::EnvVar(value.api_key_env));
-                let item = CustomProvider { id: value.id, base_url: value.base_url, api: value.api, models: value.models, auth, api_key };
-                if let Some(current) = current { *current = item; } else { settings.custom_providers.push(item); }
-            }
-        }
-        ModelChange::RemoveCustomProvider { id } => settings.custom_providers.retain(|item| item.id != id),
-        ModelChange::Harness { id, before_model, before_effort, model, effort } => {
-            let item = settings.harnesses.iter_mut().find(|item| item.harness == id).ok_or_else(stale)?;
-            if item.model != before_model || item.effort != before_effort { return Err(stale()); }
-            (item.model, item.effort) = (model.trim().to_owned(), effort.trim().to_owned());
-        }
-    }
-    Ok(())
 }
 
 #[napi]
@@ -182,20 +112,11 @@ async fn load_or_edit_models(data_dir: String, edit: Option<(String, String)>) -
         require_entry(&files.models(), false)?;
     }
     let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
-    let Some((revision, change)) = edit else { return settings_json(backend.load_settings(documents, Section::All).await); };
+    let Some((revision, change)) = edit else { return settings_json(backend.load_settings(documents).await); };
     if revision != file_revision(documents.files()) { return Err(stale()); }
-    let section = match change {
-        ModelChange::Model { .. } => Section::Models,
-        ModelChange::Provider { .. } => Section::Providers,
-        ModelChange::Override { .. } | ModelChange::RemoveOverride { .. } => Section::Overrides,
-        ModelChange::CustomProvider { .. } | ModelChange::RemoveCustomProvider { .. } => Section::CustomProviders,
-        ModelChange::Harness { .. } => Section::Harnesses,
-    };
-    let load = backend.load_settings(documents, section).await;
-    let mut settings = load.settings.clone();
-    apply_model_change(&mut settings, change)?;
-    let saved = backend.save_settings(load, settings).await.map_err(|errors| Error::from_reason(errors.into_iter()
-        .map(|err| format!("{}: {}", err.location, err.message)).collect::<Vec<_>>().join("\n")))?;
+    let saved = backend.save_settings(documents, change).await.map_err(|errors| Error::from_reason(errors.into_iter()
+        .map(|err| if err.message == STALE { err.message } else { format!("{}: {}", err.location, err.message) })
+        .collect::<Vec<_>>().join("\n")))?;
     settings_json(saved)
 }
 
@@ -517,6 +438,25 @@ mod tests {
             let models = fixture_file(Path::new(dir).join("models.yml"), "providers: [");
             expect_message(models_refresh(dir.into()).await, "models.yml");
             assert_eq!(fs::read_to_string(models).unwrap(), "providers: [");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn model_edits_check_the_revision_and_keep_opaque_credentials_out_of_readback() {
+        with_model_files(async |dir| {
+            let path = fixture_file(Path::new(dir).join("models.yml"), "providers:\n  gw:\n    apiKey: \"!op read op://dev/gw\"\n    models:\n      - id: m1\n");
+            let initial = response(models_settings(dir.into()).await);
+            let revision = initial["revision"].as_str().unwrap();
+            let edit = json!({"kind": "customProvider", "value": {
+                "id":"gw", "baseUrl":"", "api":"", "models":["m1"], "auth":"keep", "apiKeyEnv":""
+            }});
+            let saved = response(models_edit(dir.into(), revision.into(), edit.to_string()).await);
+            assert_eq!(saved["customProviders"][0]["apiKeyEnv"], Value::Null);
+            assert!(!saved.to_string().contains("op://dev/gw"));
+            let external = "providers:\n  gw:\n    apiKey: OTHER_KEY\n";
+            fs::write(&path, external).unwrap();
+            expect_message(models_edit(dir.into(), revision.into(), edit.to_string()).await, "Changed on disk");
+            assert_eq!(fs::read_to_string(path).unwrap(), external);
         }).await;
     }
 
