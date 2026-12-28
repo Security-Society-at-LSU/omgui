@@ -1,6 +1,6 @@
 use super::Client;
 use omgui_base_api::delegation::AccessLevel;
-use omgui_exec::paths::data_dir;
+use omgui_account_api::McpServerSpec;
 use omgui_exec::program::resolve;
 use omgui_harness_runtime::SessionConfig;
 use omgui_harness_runtime::platform::{base_environment, private_dir, verify_private_dir};
@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 const LISTENING: &str = "opencode server listening on ";
 const SUBDIRS: [&str; 6] = ["config", "data", "state", "cache", "tmp", "home"];
 const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
@@ -26,7 +27,7 @@ pub const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 pub(super) struct OwnedServer {
     pub(super) mcp: Vec<String>,
     child: Option<RpcChild>,
-    root: PathBuf,
+    root: Option<PathBuf>,
     persistent: bool,
 }
 
@@ -62,18 +63,25 @@ impl Drop for OwnedServer {
                 });
             }
         }
+        let Some(root) = &self.root else { return };
         if self.persistent {
             for sub in TRANSIENT {
-                remove_path(&self.root.join(sub));
+                remove_path(&root.join(sub));
             }
         } else {
-            remove_path(&self.root);
+            remove_path(root);
         }
     }
 }
 
 fn sanitize(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+fn server_tools(server: &McpServerSpec) -> String { format!("{}_*", sanitize(&server.name)) }
+
+pub(super) fn ask_rules(servers: &[McpServerSpec]) -> Vec<Json> {
+    servers.iter().map(|server| json!({ "permission": server_tools(server), "pattern": "*", "action": "ask" })).collect()
 }
 
 fn permission_config(config: &SessionConfig) -> Json {
@@ -106,7 +114,7 @@ fn permission_config(config: &SessionConfig) -> Json {
         }
     };
     for server in &config.mcp_servers {
-        policy.insert(format!("{}_*", sanitize(&server.name)), json!(mcp));
+        policy.insert(server_tools(server), json!(mcp));
     }
     json!({ "permission": policy })
 }
@@ -115,10 +123,7 @@ fn root_path(config: &SessionConfig) -> Result<PathBuf> {
     let base = match config.private_dir.as_deref() {
         Some(dir) if dir.is_absolute() => dir.to_path_buf(),
         Some(_) => return fail(Errc::InvalidArgument, "Owned OpenCode sessions require an absolute private directory"),
-        None if config.delegated_access.is_some() => return fail(Errc::InvalidArgument, "Delegated launch requires a private directory"),
-        None => data_dir("omgui")
-            .ok_or_else(|| err(Errc::InvalidArgument, "OpenCode needs a data directory for session state"))?
-            .join("opencode-sessions").join(sanitize(&config.session_id)),
+        None => return fail(Errc::InvalidArgument, "Delegated launch requires a private directory"),
     };
     Ok(base.join("opencode"))
 }
@@ -146,8 +151,16 @@ fn configure(cmd: &mut tokio::process::Command, config: &SessionConfig, root: &P
         .env("OPENCODE_PURE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-        .env("OPENCODE_CONFIG_CONTENT", permission_config(config).to_string());
+        .env(CONFIG_CONTENT, permission_config(config).to_string());
     Ok(())
+}
+
+fn configure_caller(cmd: &mut tokio::process::Command, config: &SessionConfig) {
+    let permission: Map<_, _> = config.mcp_servers.iter().map(|server| (server_tools(server), json!("ask"))).collect();
+    cmd.envs(&config.env).env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+    if !permission.is_empty() && !config.env.contains_key(CONFIG_CONTENT) && std::env::var_os(CONFIG_CONTENT).is_none() {
+        cmd.env(CONFIG_CONTENT, json!({ "permission": permission }).to_string());
+    }
 }
 
 pub fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
@@ -174,16 +187,21 @@ pub fn refuse_startup_files(cwd: &Path) -> Result<()> {
 }
 
 pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<(Client, OwnedServer)> {
-    refuse_startup_files(&config.cwd)?;
+    let root = if config.delegated_access.is_some() {
+        refuse_startup_files(&config.cwd)?;
+        Some(root_path(config)?)
+    } else { None };
     let password = random_hex(32);
     let mut cmd = tokio::process::Command::new(resolve(executable));
     cmd.no_window();
     cmd.current_dir(&config.cwd);
-    let root = root_path(config)?;
     let mut server = OwnedServer {
-        persistent: root.exists(), root, child: None, mcp: Vec::new(),
+        persistent: root.as_ref().is_some_and(|root| root.exists()), root, child: None, mcp: Vec::new(),
     };
-    configure(&mut cmd, config, &server.root)?;
+    match &server.root {
+        Some(root) => configure(&mut cmd, config, root)?,
+        None => configure_caller(&mut cmd, config),
+    }
     cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])

@@ -33,7 +33,7 @@ use tokio::sync::watch;
 const SCRIPTED_MODES: &[&str] = &["plan", "default", "acceptEdits", "dontAsk", "auto", "bypassPermissions", "always-ask", "yolo", "write"];
 const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "antigravity", "acp", "opencode"];
 const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
-const MARKER: &str = "read-marker-4217";
+pub const MARKER: &str = "read-marker-4217";
 const OPENCODE_MODEL: &str = "opencode/big-pickle";
 const ANTIGRAVITY_CHOSEN_MODEL: &str = "gemini-helium-low";
 const CANCEL_RUN_HOLD: Duration = Duration::from_secs(2);
@@ -160,11 +160,7 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
             OPEN_CODE => OPENCODE_TARGET,
             _ => &AccessLevel::ALL[..],
         },
-        caller: match case.harness {
-            ACP => false,
-            OPEN_CODE => case.direction == Direction::Caller,
-            _ => true,
-        },
+        caller: case.harness != ACP,
         auto_approval: antigravity,
         usage: antigravity,
         evidence: "#1294 live candidate",
@@ -1187,7 +1183,8 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         Ok((child, Some(updates)))
     } else {
         let tmp = layout.root.path().join("tmp").to_string_lossy().into_owned();
-        let env = ["TMP", "TEMP", "TMPDIR"].into_iter().map(|key| (key.to_owned(), tmp.clone())).collect();
+        let mut env: BTreeMap<_, _> = ["TMP", "TEMP", "TMPDIR"].into_iter().map(|key| (key.to_owned(), tmp.clone())).collect();
+        if case.harness == OPEN_CODE { env.extend(super::opencode::user_env(layout, "lead")); }
         let config = SessionConfig { env, ..lead::config(&layout.project, case.harness.approval_mode(case.grant), live_model(case.harness)) };
         app.start(case.harness.id, config).await.map_err(|error| start_outcome(&error))?;
         let args = json!({"task": case.task, "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});

@@ -42,6 +42,7 @@ async fn serve() -> (String, tokio::task::JoinHandle<()>, mpsc::Sender<String>, 
         .route("/global/health", get(|| async { Json(json!({"healthy": true, "version": "1.4.2"})) }))
         .route("/config/providers", get(move || async move { Json(providers) }))
         .route("/event", get(events))
+        .route("/session/ses_1", get(|| async { Json(json!({"id": "ses_1"})) }))
         .route("/{*path}", post(record))
         .with_state(Fake { events: Arc::new(Mutex::new(Some(events_rx))), requests: requests_tx });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -93,7 +94,7 @@ async fn a_session_prompts_answers_and_aborts_against_a_fake_server() {
     assert_eq!(requests.recv().await.unwrap().0, "session");
     assert_eq!(requests.recv().await.unwrap(), ("mcp".into(), json!({
         "name": "loa",
-        "config": {"type": "remote", "url": "http://127.0.0.1:9/loa", "headers": {"Authorization": "Bearer loa-token"}},
+        "config": {"type": "remote", "url": "http://127.0.0.1:9/loa", "headers": {"Authorization": "Bearer loa-token"}, "timeout": 1_560_000},
     })));
     let models: Vec<String> = session.models().await.unwrap().into_iter().map(|m| format!("{} {}", m.id, m.name)).collect();
     assert_eq!(models, ["anthropic/claude-haiku Claude Haiku", "openai/gpt-mini gpt-mini"]);
@@ -198,6 +199,11 @@ import base64, hashlib, http.server, json, os, sys, threading, queue, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "requests.jsonl")
 SESSIONS = os.path.join(os.environ.get("XDG_DATA_HOME", HERE), "sessions.json")
+RULES = SESSIONS + ".rules"
+def permissions():
+    try:
+        with open(RULES) as f: return json.load(f)
+    except Exception: return {}
 def mode(name):
     return os.path.exists(os.path.join(HERE, name))
 if "--version" in sys.argv:
@@ -219,7 +225,7 @@ def fingerprint(text):
     return hashlib.sha256(text.encode()).hexdigest() if text else None
 password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
 expected = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
-safe_env = {k: v for k, v in os.environ.items() if "PASSWORD" not in k and "TOKEN" not in k and "SECRET" not in k and "AUTH" not in k}
+safe_env = {k: v for k, v in os.environ.items() if k.startswith(("OPENCODE_", "XDG_", "TMP", "TEMP")) and "PASSWORD" not in k and "AUTH" not in k}
 safe_env["OPENCODE_SERVER_PASSWORD_SHA256"] = fingerprint(password)
 safe_env["OPENCODE_SERVER_PASSWORD_LEN"] = str(len(password))
 log({"event": "start", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": safe_env, "pid": os.getpid()})
@@ -292,7 +298,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not known:
                 return self.reply(404, {"error": {"message": "session not found"}})
             if method == "GET" and rest == sid:
-                return self.reply(200, {"id": sid, "time": {"created": 100}})
+                return self.reply(200, {"id": sid, "time": {"created": 100}, "permission": permissions().get(sid)})
+            if method == "PATCH" and rest == sid:
+                rules = permissions()
+                rules[sid] = (rules.get(sid) or []) + body["permission"]
+                with open(RULES, "w") as f: json.dump(rules, f)
+                return self.reply(200, {"id": sid, "permission": rules[sid]})
             if method == "POST" and rest == sid + "/fork":
                 remember("ses_fork")
                 return self.reply(200, {"id": "ses_fork", "time": {"created": 100}})
@@ -302,10 +313,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         q.put({"type": "permission.asked", "properties": {"id": "perm_1", "sessionID": sid, "permission": "bash", "patterns": ["*"], "always": ["*"]}})
                 return self.reply(200, {})
             return self.reply(200, {"id": sid})
+        if method == "POST" and path == "/mcp" and mode("mcp_failed"):
+            return self.reply(200, {body["name"]: {"status": "failed", "error": "refused"}})
         if method == "DELETE" and path.startswith("/mcp/") and mode("hang_revoke"):
             time.sleep(30)
         return self.reply(200, {})
-    do_GET = do_POST = do_DELETE = handle_any
+    do_GET = do_POST = do_DELETE = do_PATCH = handle_any
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 port = server.server_address[1]
 sys.stdout.write("opencode server listening on http://127.0.0.1:%d\n" % port)
@@ -387,6 +400,11 @@ server.serve_forever()
             session_id: session.into(), cwd: dir.into(), delegated_access: access.into(),
             private_dir: Some(dir.join(format!("private-{session}"))), ..SessionConfig::default()
         }
+    }
+
+    fn caller_config(dir: &Path) -> SessionConfig {
+        let env = [("XDG_DATA_HOME".to_owned(), dir.to_string_lossy().into_owned())].into();
+        SessionConfig { env, private_dir: None, ..loa_config(dir, "caller", None) }
     }
 
     fn loa_config(dir: &Path, session: &str, access: Option<AccessLevel>) -> SessionConfig {
@@ -762,14 +780,90 @@ server.serve_forever()
     }
 
     #[tokio::test]
-    async fn owned_caller_persists_state_for_resume_and_rejects_fork() {
+    async fn a_caller_runs_the_users_own_opencode_and_always_asks_before_app_tools() {
         let (_guard, dir, adapter) = owned_adapter().await;
-        let config = loa_config(dir.path(), "caller-resume", None);
-        let (dom, sink) = resume_owned(&adapter, &config).await;
-        assert!(dom.root().is_some_and(|root| root.attr("x-omgui-host-opencode-owned").is_some()), "owned root is marked for fork refusal");
+        std::fs::write(dir.path().join("opencode.json"), "{}").unwrap();
+        let mut config = caller_config(dir.path());
+        let ask = json!([{"permission": "loa_*", "pattern": "*", "action": "ask"}]);
+        let sink = Arc::new(MemorySink::new());
+        adapter.start(config.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
+        let log = entries(dir.path());
+        let ([start], _) = launches::<1>(&log);
+        let env = &start["env"];
+        assert_eq!(env["XDG_DATA_HOME"], json!(dir.path()), "the user's own folder");
+        assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "true");
+        for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OPENCODE_TEST_HOME", "OPENCODE_PURE", "OPENCODE_DISABLE_PROJECT_CONFIG"] {
+            assert_eq!(env.get(key).and_then(Value::as_str).map(str::to_owned), std::env::var(key).ok(), "{key} is the user's own");
+        }
+        let content: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
+        assert_eq!(content, json!({"permission": {"loa_*": "ask"}}));
+        let requests = health_before_mcp(&log, true);
+        let at = |method: &str, path: &str| requests.iter().position(|e| e["method"] == method && e["path"] == path).unwrap();
+        assert!(at("PATCH", "/session/ses_1") < at("POST", "/mcp"), "asking is set before the tools exist");
+        assert_eq!(requests[at("PATCH", "/session/ses_1")]["body"], json!({"permission": ask}));
+        assert!(requests[at("POST", "/mcp")]["body"]["config"]["timeout"].as_u64().unwrap() > 25 * 60_000, "a delegation may wait 25 minutes");
+
+        let dom = sink.dom();
+        adapter.resume(config.clone(), &dom, sink.clone()).await.unwrap().shutdown().await.unwrap();
+        assert!(adapter.prepare_fork(&dom).unwrap().is_empty());
+        adapter.fork(config.clone(), &dom, Arc::new(MemorySink::from_dom(dom.clone()))).await.unwrap().shutdown().await.unwrap();
+        let log = entries(dir.path());
+        let patched: Vec<_> = log.iter().filter(|e| e["method"] == "PATCH").map(|e| e["path"].as_str().unwrap()).collect();
+        assert_eq!(patched, ["/session/ses_1", "/session/ses_fork"], "a resumed chat keeps its rule and a fork gets its own");
+
+        config.mcp_servers.clear();
+        adapter.resume(config, &dom, sink).await.unwrap().shutdown().await.unwrap();
+        let log = entries(dir.path());
+        assert_eq!(log.iter().filter(|e| e["event"] == "start").count(), 4, "turning the tools off keeps the chat on its own server");
+        assert_eq!(log.iter().filter(|e| e["method"] == "POST" && e["path"] == "/mcp").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_cannot_reach_the_apps_tools_fails_and_stops_its_server() {
+        let (_guard, dir, adapter) = owned_adapter().await;
+        std::fs::write(dir.path().join("mcp_failed"), "").unwrap();
+        let mut config = caller_config(dir.path());
+        config.env.insert("OPENCODE_CONFIG_CONTENT".into(), r#"{"model":"mine"}"#.into());
+        let error = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(error.message, "OpenCode could not connect to the app's tools");
+        let log = entries(dir.path());
+        let ([start], [port]) = launches::<1>(&log);
+        assert_eq!(start["env"]["OPENCODE_CONFIG_CONTENT"], r#"{"model":"mine"}"#, "the user's own setting is kept");
+        assert!(wait_for(|| std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_err()), "the server process is stopped");
+    }
+
+    #[tokio::test]
+    async fn a_chat_from_another_server_resumes_there_without_app_tools() {
+        let (_guard, dir, adapter) = owned_adapter().await;
+        let (base, server, events_tx, mut requests) = serve().await;
+        let adapter = adapter.with_base(base);
+        let sink = Arc::new(MemorySink::new());
+        let config = SessionConfig { mcp_servers: Vec::new(), ..caller_config(dir.path()) };
+        adapter.start(config.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
+        let dom = sink.dom();
+        assert!(dom.root().unwrap().attr("x-omgui-host-opencode-owned").is_none());
+        while requests.try_recv().is_ok() {}
+        let resumed = adapter.resume(SessionConfig { mcp_servers: mcp_loa(Default::default()), ..config }, &dom, sink.clone()).await.unwrap();
+        resumed.send(Prompt { text: "continue".into(), ..Prompt::default() }).await.unwrap();
+        assert_eq!(requests.recv().await.unwrap().0, "session/ses_1/prompt_async", "no tools are registered on the shared server");
+        assert!(sink.dom().root().unwrap().attr("x-omgui-host-opencode-owned").is_none());
+        let (_, [port]) = launches::<1>(&entries(dir.path()));
+        assert!(wait_for(|| std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_err()), "the unused server is stopped");
+        resumed.shutdown().await.unwrap();
+        drop(events_tx);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_delegated_session_cannot_be_forked() {
+        let (_guard, dir, adapter) = owned_adapter().await;
+        let config = loa_config(dir.path(), "child", Some(AccessLevel::ReadOnly));
+        let sink = Arc::new(MemorySink::new());
+        adapter.start(config.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
+        let dom = sink.dom();
         for err in [adapter.prepare_fork(&dom).err().unwrap(), adapter.fork(config, &dom, sink).await.err().unwrap()] {
             assert_eq!(err.code, Errc::Unsupported);
-            assert!(err.message.contains("forking an owned OpenCode session is not supported"), "{}", err.message);
+            assert!(err.message.contains("forking a delegated OpenCode session is not supported"), "{}", err.message);
         }
     }
 

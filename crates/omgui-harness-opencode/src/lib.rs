@@ -40,6 +40,8 @@ pub fn isolation_available(version: &str) -> bool {
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:4096";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MCP_TIMEOUT_MS: u64 = 1_560_000;
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
 pub const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
 const EXTERNAL_UNSUPPORTED: &str = "requires an OMGUI-owned OpenCode server";
@@ -147,27 +149,42 @@ impl OpenCodeAdapter {
             Some(grant) => {
                 qualification::admit(&self.delegation_support(), config, grant)?;
             }
-            None => if !self.owned_caller_qualified() {
+            None => if !config.mcp_servers.is_empty() && !self.owned_caller_qualified() {
                 return fail(Errc::Unsupported, RESTRICTION);
             },
         }
         owned::launch(config, &exe).await
     }
 
-    async fn attach(&self, config: SessionConfig, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
-        refuse_sandbox_launch(HARNESS, &config)?;
-        let (client, mut owned) = if config.delegated_access.is_some() || (self.executable.is_some() && !config.mcp_servers.is_empty()) {
-            let (client, server) = self.owned(&config).await?;
+    async fn connect(&self, config: &mut SessionConfig, prior: Option<&Dom>) -> Result<(Client, Option<owned::OwnedServer>)> {
+        let root = prior.and_then(Dom::root);
+        let ran_owned = root.is_some_and(|root| root.attr(mapper::X_OWNED).is_some());
+        if config.delegated_access.is_some() || (self.executable.is_some() && (!config.mcp_servers.is_empty() || ran_owned)) {
+            let (client, server) = self.owned(config).await?;
             client.endpoint(Method::GET, "/global/health", None).await?;
-            (client, Some(server))
-        } else {
-            (Client::new(&self.base, &config.cwd.to_string_lossy()), None)
-        };
+            let native = root.filter(|_| config.delegated_access.is_none()).and_then(|root| root.str_attr(attr::NATIVE_ID));
+            let missing = match native {
+                Some(id) => client.request(Method::GET, &format!("/session/{id}")).send().await
+                    .map_err(|error| protocol("GET /session", error))?.status() == StatusCode::NOT_FOUND,
+                None => false,
+            };
+            if !missing { return Ok((client, Some(server))); }
+            tracing::warn!("this OpenCode chat is on another server; resuming it there without the app's tools");
+            server.shutdown(&client).await;
+            config.mcp_servers.clear();
+        }
+        Ok((Client::new(&self.base, &config.cwd.to_string_lossy()), None))
+    }
+
+    async fn attach(&self, mut config: SessionConfig, prior: Option<&Dom>, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
+        refuse_sandbox_launch(HARNESS, &config)?;
+        let (client, mut owned) = self.connect(&mut config, prior).await?;
         let events = client.endpoint(Method::GET, "/event", None).await?;
         let writer = DomWriter::new(&*sink);
         let mapper = mapper(&client, &writer, &config).await?;
         if let Some(server) = &mut owned {
             writer.set(mapper.root(), mapper::X_OWNED, "true")?;
+            if config.delegated_access.is_none() { ask_for_app_tools(&client, mapper.native_id(), &config.mcp_servers).await?; }
             register_mcp(&client, &config.mcp_servers).await?;
             server.mcp = config.mcp_servers.into_iter().map(|s| s.name).collect();
         }
@@ -179,15 +196,27 @@ impl OpenCodeAdapter {
     }
 }
 
+async fn ask_for_app_tools(client: &Client, native: &str, servers: &[McpServerSpec]) -> Result<()> {
+    let rules = owned::ask_rules(servers);
+    let path = format!("/session/{native}");
+    let session: Json = client.json(Method::GET, &path, None).await?;
+    if session["permission"].as_array().is_some_and(|current| current.ends_with(&rules)) { return Ok(()); }
+    client.endpoint(Method::PATCH, &path, Some(json!({ "permission": rules }))).await.map(drop)
+}
+
 async fn register_mcp(client: &Client, servers: &[McpServerSpec]) -> Result<()> {
     for server in servers {
-        let config = match &server.transport {
+        let mut config = match &server.transport {
             McpTransport::Http { url, headers } => json!({ "type": "remote", "url": url, "headers": headers }),
             McpTransport::Stdio { command, args, env } => {
                 json!({ "type": "local", "command": std::iter::once(command).chain(args).collect::<Vec<_>>(), "environment": env })
             }
         };
-        client.endpoint(Method::POST, "/mcp", Some(json!({ "name": server.name, "config": config }))).await?;
+        config["timeout"] = MCP_TIMEOUT_MS.into();
+        let register = client.json::<Json>(Method::POST, "/mcp", Some(json!({ "name": server.name, "config": config })));
+        let status = tokio::time::timeout(REGISTER_TIMEOUT, register).await
+            .map_err(|_| omgui_util_api::error::err(Errc::Io, "OpenCode did not connect to the app's tools in time"))??;
+        Errc::Io.reject_if(status[&server.name]["status"] == "failed", "OpenCode could not connect to the app's tools")?;
     }
     Ok(())
 }
@@ -290,7 +319,7 @@ impl Adapter for OpenCodeAdapter {
             return Err(unsupported(HARNESS, "host tools or disabled tools"));
         }
         let external = self.executable.is_none();
-        self.attach(config, sink, async move |client: &Client, w: &DomWriter, start: &SessionConfig| {
+        self.attach(config, None, sink, async move |client: &Client, w: &DomWriter, start: &SessionConfig| {
             let native = client.json(Method::POST, "/session", Some(json!({}))).await?;
             if external {
                 register_mcp(client, &start.mcp_servers).await?;
@@ -302,7 +331,7 @@ impl Adapter for OpenCodeAdapter {
 
     async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let mut mapper = resumed(dom)?;
-        self.attach(config, sink, async move |client: &Client, w: &DomWriter, config: &SessionConfig| {
+        self.attach(config, Some(dom), sink, async move |client: &Client, w: &DomWriter, config: &SessionConfig| {
             client.endpoint(Method::GET, &format!("/session/{}", mapper.native_id()), None).await?;
             mapper.cancel_turn(w)?;
             if let Some(model) = config.model.as_deref() { mapper.set_model(w, model)?; }
@@ -312,8 +341,8 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn prepare_fork(&self, dom: &Dom) -> Result<Vec<Draft>> {
-        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some()) {
-            return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
+        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some() && root.attr(attr::DELEGATED_ACCESS).is_some()) {
+            return fail(Errc::Unsupported, "forking a delegated OpenCode session is not supported");
         }
         Ok(Vec::new())
     }
@@ -321,7 +350,7 @@ impl Adapter for OpenCodeAdapter {
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         self.prepare_fork(dom)?;
         let mut mapper = resumed(dom)?;
-        self.attach(config, sink, async move |client: &Client, w: &DomWriter, _: &SessionConfig| {
+        self.attach(config, Some(dom), sink, async move |client: &Client, w: &DomWriter, _: &SessionConfig| {
             let native: Json = client.json(Method::POST, &format!("/session/{}/fork", mapper.native_id()), Some(json!({}))).await?;
             let Some(id) = native.get("id").and_then(Json::as_str) else { return fail(Errc::Protocol, "the fork response has no id") };
             mapper.set_native_id(w, id)?;

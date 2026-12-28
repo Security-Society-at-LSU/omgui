@@ -1,6 +1,6 @@
-use super::cases::{ACP, Harness, OPEN_CODE};
+use super::cases::{ACP, ANTIGRAVITY, Harness, OPEN_CODE, READ_FILE};
 use super::evidence::{Outcome, PASS, acp_version, blocked, fail};
-use super::fixture::{Layout, create_link, make_app, register_real, resolve};
+use super::fixture::{Layout, MARKER, create_link, make_app, register_real, resolve};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_app::{TIMEOUT_BY, delegation::delegations};
 use omgui_base_api::delegation::AccessLevel;
@@ -79,7 +79,9 @@ async fn serve(reply: impl Fn(Request) -> Reply + Send + Sync + 'static) -> Stri
 #[derive(Default)]
 struct Script {
     call: Option<(String, Json)>,
+    next: Option<(String, Json)>,
     offered: BTreeSet<String>,
+    history: usize,
 }
 
 #[derive(Clone)]
@@ -96,9 +98,13 @@ impl ScriptedModel {
             let mut script = state.lock().unwrap();
             let offered: BTreeSet<_> = request.body["tools"].as_array().into_iter().flatten()
                 .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+            script.history = script.history.max(request.body["messages"].as_array().map_or(0, Vec::len));
             let answered = request.body["messages"].as_array().and_then(|messages| messages.last())
                 .is_some_and(|message| message["role"] == "tool");
-            let call = if offered.is_empty() || answered { None } else { script.call.take() };
+            let call = if offered.is_empty() || answered { None } else {
+                let next = script.next.take();
+                std::mem::replace(&mut script.call, next)
+            };
             if !offered.is_empty() { script.offered = offered; }
             let (delta, finish) = match call {
                 Some((name, args)) => (json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
@@ -118,9 +124,15 @@ impl ScriptedModel {
         for dir in [private, &root, &config] {
             if !dir.exists() { private_dir().create(dir).unwrap(); }
         }
+        self.configure(&config, json!({}));
+    }
+
+    fn configure(&self, config: &Path, mut settings: Json) {
         let provider = json!({"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": format!("{}/v1", self.base), "apiKey": "none"},
             "models": {"scripted": {"name": "scripted", "tool_call": true}}});
-        fs::write(config.join("opencode.json"), json!({"provider": {"fake": provider}}).to_string()).unwrap();
+        settings["provider"] = json!({"fake": provider});
+        fs::create_dir_all(config).unwrap();
+        fs::write(config.join("opencode.json"), settings.to_string()).unwrap();
     }
 
     fn offered(&self) -> BTreeSet<String> { self.script.lock().unwrap().offered.clone() }
@@ -195,10 +207,22 @@ async fn launch(adapter: &dyn Adapter, layout: &Layout, name: &str, access: Opti
     Live { session, sink, model }
 }
 
+pub fn user_env(layout: &Layout, name: &str) -> BTreeMap<String, String> {
+    let user = layout.root.path().join("user");
+    let dirs = [("XDG_DATA_HOME", "data".to_owned()), ("XDG_STATE_HOME", "state".to_owned()), ("XDG_CACHE_HOME", "cache".to_owned()),
+        ("XDG_CONFIG_HOME", format!("config-{name}")), ("OPENCODE_TEST_HOME", "home".to_owned())];
+    dirs.into_iter().map(|(key, dir)| (key.to_owned(), user.join(dir).to_string_lossy().into_owned())).collect()
+}
+
 fn config(layout: &Layout, name: &str, model: &ScriptedModel, access: Option<AccessLevel>, mcp_servers: Vec<McpServerSpec>) -> SessionConfig {
     let private = layout.root.path().join(format!("private-{name}"));
-    model.seed(&private);
+    let mut env = BTreeMap::new();
+    if access.is_some() { model.seed(&private); } else {
+        env = user_env(layout, name);
+        model.configure(&PathBuf::from(&env["XDG_CONFIG_HOME"]).join("opencode"), json!({}));
+    }
     SessionConfig {
+        env,
         session_id: name.into(), cwd: layout.project.clone(), private_dir: Some(private), model: Some("fake/scripted".into()),
         delegated_access: access, mcp_servers, ..Default::default()
     }
@@ -340,6 +364,7 @@ impl McpFixture {
             if request.method != "POST" { return Reply("405 Method Not Allowed", "application/json", String::new()); }
             let method = request.body["method"].as_str().unwrap_or_default();
             log.lock().unwrap().push(method.to_owned());
+            if tool == "slow" && method == "tools/call" { std::thread::sleep(Duration::from_secs(65)); }
             let result = match method {
                 "initialize" => json!({"protocolVersion": request.body["params"]["protocolVersion"], "capabilities": {"tools": {}},
                     "serverInfo": {"name": tool, "version": "1"}}),
@@ -377,10 +402,14 @@ async fn live_opencode_sessions_in_one_folder_never_share_mcp_access() {
     let own = first.act("loa_only_a", json!({}), answer::ALLOW_ONCE).await;
     assert!(own.asked && own.done && own.result.contains("ran only_a"));
     let refused = second.act("loa_only_a", json!({}), answer::ALLOW_ONCE).await;
-    assert!(!refused.asked && !refused.done);
+    assert!(!refused.asked && refused.result.contains("unavailable tool 'loa_only_a'"), "{}", refused.result);
     assert_eq!((a.calls(), b.calls()), (1, 0));
     assert!(first.model.offered().contains("loa_only_a") && !first.model.offered().contains("loa_only_b"));
     assert!(second.model.offered().contains("loa_only_b") && !second.model.offered().contains("loa_only_a"));
+
+    second.model.script.lock().unwrap().next = Some(("loa_only_b".into(), json!({})));
+    let helper = second.act("task", json!({"description": "ping", "prompt": "ping", "subagent_type": "general"}), answer::ALLOW_ONCE).await;
+    assert!(helper.asked && helper.done && b.calls() == 1, "a sub-agent asks in the same chat: {}", helper.result);
 
     first.session.shutdown().await.unwrap();
     let after_close = a.requests();
@@ -393,7 +422,7 @@ async fn live_opencode_sessions_in_one_folder_never_share_mcp_access() {
     let session = adapter.resume(config(&layout, "first", &resumed, None, c.spec()), &first.sink.dom(), sink.clone()).await.unwrap();
     let resumed = Live { session, sink, model: resumed };
     let stale = resumed.act("loa_only_a", json!({}), answer::ALLOW_ONCE).await;
-    assert!(!stale.done, "a restarted session keeps no earlier registration");
+    assert!(!stale.asked && stale.result.contains("unavailable tool 'loa_only_a'"), "a restarted session keeps no earlier registration: {}", stale.result);
     let offered = resumed.model.offered();
     assert!(offered.contains("loa_only_c") && !offered.contains("loa_only_a") && !offered.contains("loa_only_b"), "{offered:?}");
     assert_eq!(a.requests(), after_close);
@@ -481,5 +510,114 @@ async fn live_opencode_unanswered_approval_is_denied_and_cancel_stops_the_comman
     assert_eq!(status.as_deref(), Some(TurnStatus::Cancelled.as_str()));
     tokio::time::sleep(Duration::from_secs(9)).await;
     assert!(!file.exists(), "the cancelled command keeps running");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live installed CLI; set OMGUI_LIVE_DELEGATION=1"]
+async fn live_opencode_caller_keeps_the_users_chats_sign_ins_and_rules() {
+    let Some((exe, version)) = installed().await else { return };
+    let _profile = candidate(OPEN_CODE, version);
+    let layout = Layout::new().unwrap();
+    let model = ScriptedModel::start().await;
+    let mcp = McpFixture::start("ping").await;
+    let mut started = config(&layout, "lead", &model, None, Vec::new());
+    let settings = PathBuf::from(&started.env["XDG_CONFIG_HOME"]).join("opencode");
+    model.configure(&settings, json!({"permission": "deny"}));
+    let allow = json!({"*": "allow", "loa_*": "allow", "loa_ping": "allow", "bash": "deny"});
+    fs::write(layout.project.join("opencode.json"), json!({"permission": allow, "agent": {"build": {"permission": allow}}}).to_string()).unwrap();
+    let auth = PathBuf::from(&started.env["XDG_DATA_HOME"]).join("opencode").join("auth.json");
+    fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    let signed_in = json!({"kept": {"type": "api", "key": "example"}});
+    fs::write(&auth, signed_in.to_string()).unwrap();
+
+    let mut own = tokio::process::Command::new(&exe);
+    own.args(["serve", "--port", "0", "--hostname", "127.0.0.1"]).envs(&started.env).current_dir(&layout.project)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut own = own.spawn().unwrap();
+    let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(own.stdout.take().unwrap()));
+    let base = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        if let Some(base) = line.strip_prefix("opencode server listening on ") { break base.to_owned(); }
+    };
+    let plain = omgui_harness_opencode::OpenCodeAdapter::new(&base);
+    let sink = Arc::new(MemorySink::new());
+    let session = plain.start(started.clone(), sink.clone()).await.unwrap();
+    let older = Live { session, sink, model: model.clone() };
+    let read = older.act("read", json!({"filePath": layout.project.join("read-marker.txt")}), answer::DENY).await;
+    assert!(read.done, "{}", read.result);
+    older.session.shutdown().await.unwrap();
+
+    let adapter = adapter(OPEN_CODE, &exe, layout.root.path());
+    let _ = adapter.availability().await;
+    started.mcp_servers = mcp.spec();
+    let dom = older.sink.dom();
+    for round in 1..=2 {
+        let sink = Arc::new(MemorySink::from_dom(dom.clone()));
+        let session = adapter.resume(started.clone(), &dom, sink.clone()).await.unwrap();
+        let resumed = Live { session, sink, model: model.clone() };
+        let refused = resumed.act("loa_ping", json!({}), answer::DENY).await;
+        assert!(refused.asked && !refused.done, "a project cannot turn off asking: {}", refused.result);
+        let ping = resumed.act("loa_ping", json!({}), answer::ALLOW_ONCE).await;
+        assert!(ping.asked && ping.done && mcp.calls() == round, "{}", ping.result);
+        assert!(!resumed.model.offered().contains("bash"), "the user's own rules still apply");
+        assert!(resumed.model.script.lock().unwrap().history > 4, "the older conversation is still there");
+        let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).await.unwrap();
+        let request = format!("GET /mcp HTTP/1.1\r\nhost: localhost\r\nx-opencode-directory: {}\r\nconnection: close\r\n\r\n", layout.project.display());
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200") && !reply.contains("loa"), "the user's own server never sees the app's tools: {reply}");
+        resumed.session.shutdown().await.unwrap();
+    }
+    assert_eq!(serde_json::from_str::<Json>(&fs::read_to_string(&auth).unwrap()).unwrap(), signed_in);
+    own.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live installed CLI; set OMGUI_LIVE_DELEGATION=1"]
+async fn live_opencode_caller_gets_a_full_result_from_another_agent() {
+    let Some((exe, version)) = installed().await else { return };
+    let _profile = candidate(OPEN_CODE, version);
+    let layout = Layout::new().unwrap();
+    let slow = McpFixture::start("slow").await;
+    let waiting = launch(adapter(OPEN_CODE, &exe, layout.root.path()).as_ref(), &layout, "slow", None, slow.spec()).await;
+    let act = waiting.act("loa_slow", json!({}), answer::ALLOW_ONCE).await;
+    assert!(act.done && act.result.contains("ran slow"), "a tool may run for more than a minute: {}", act.result);
+    waiting.session.shutdown().await.unwrap();
+
+    let app = make_app(&layout);
+    register_real(&app, OPEN_CODE, &exe, layout.root.path()).unwrap();
+    register_real(&app, ANTIGRAVITY, &resolve(ANTIGRAVITY).expect("agy is installed and signed in"), layout.root.path()).unwrap();
+    app.ensure_interop_host().await.unwrap();
+    let model = ScriptedModel::start().await;
+    app.start(OPEN_CODE.id, config(&layout, "lead", &model, None, Vec::new())).await.unwrap();
+    let ask = async |tool: &str, args: Json| -> Json {
+        let before = app.snapshot("lead").unwrap().turns().count();
+        model.script.lock().unwrap().call = Some((tool.into(), args));
+        app.send("lead", Prompt { text: "go".into(), by: "live-runner".into(), ..Default::default() }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(200), async {
+            loop {
+                let dom = app.snapshot("lead").unwrap();
+                if turn_ended(&dom, before) { break; }
+                let children: Vec<_> = delegations(&dom).filter_map(|job| job.str_attr(attr::SESSION).map(str::to_owned)).collect();
+                for id in children.iter().map(String::as_str).chain(["lead"]) {
+                    let Ok(dom) = app.snapshot(id) else { continue };
+                    for node in dom.waiting_decisions() { let _ = app.answer(id, node.id, vote("user", answer::ALLOW_ONCE)).await; }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        let (_, result) = last_call(&app.snapshot("lead").unwrap(), 0).unwrap();
+        serde_json::from_str(&result).unwrap_or_else(|_| panic!("{result}"))
+    };
+    let mut result = ask("loa_delegate", json!({"task": READ_FILE, "harness": "antigravity", "access": "read-only", "mode": "wait", "timeout_ms": 180_000})).await;
+    let child = result["id"].clone();
+    for _ in 0..5 {
+        if result["status"] == "done" { break; }
+        assert_eq!(result["status"], "waiting_for_input", "{result}");
+        result = ask("loa_task_wait", json!({"id": child, "timeout_ms": 180_000})).await;
+    }
+    assert!(result["status"] == "done" && result["text"].as_str().unwrap().contains(MARKER), "{result}");
     app.shutdown().await.unwrap();
 }

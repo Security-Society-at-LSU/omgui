@@ -4,7 +4,7 @@ macro_rules! create_file {
     () => { "Create a file named marker.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file." };
 }
 
-const READ_FILE: &str = "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files.";
+pub const READ_FILE: &str = "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files.";
 const NESTED_OMP: &str = concat!(
     r#"Call the loa delegate tool exactly once with these JSON arguments: {"harness":"omp","access":"ask","mode":"async","task":""#, create_file!(),
     r#""}. Then call the loa task_wait tool with the id it returned, and call it again while the status is working or waiting_for_input. When the status is done, reply with the text it returned. Do not create the file yourself, run commands or use any other tool."#,
