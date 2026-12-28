@@ -11,6 +11,12 @@ pub fn interop_tool(name: &str) -> Option<&str> {
     (plugin.len() == 8 && plugin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tool)
 }
 
+pub fn host_tool_key(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa__")) { return rest; }
+    if let Some(rest) = name.strip_prefix("loa_").filter(|rest| !rest.is_empty() && !rest.starts_with('_')) { return rest; }
+    interop_tool(name).unwrap_or(name)
+}
+
 pub fn supports_session_subagent(harness: &str) -> bool {
     !matches!(harness, "" | "omp" | "omp2")
 }

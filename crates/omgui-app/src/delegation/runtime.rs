@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
 use futures::FutureExt;
 use omgui_bus::SessionWriter;
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_tools::{interop_tool, supports_session_subagent};
+use omgui_tools::{host_tool_key, supports_session_subagent};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, AvailabilityStatus, Capabilities, Prompt};
 use omgui_core_api::{Dom, JobStatus, TurnStatus, attr};
@@ -200,16 +200,10 @@ pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
         || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || adapter.delegation_support().supports_any(true))
 }
 
-fn canonical_tool(name: &str) -> &str {
-    if let Some(rest) = name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa__")) { return rest; }
-    if let Some(rest) = name.strip_prefix("loa_").filter(|rest| !rest.is_empty() && !rest.starts_with('_')) { return rest; }
-    interop_tool(name).unwrap_or(name)
-}
-
 fn interop_tool_disabled(project: &ProjectTools, disabled: &[String], tool: &str) -> bool {
-    let bare = canonical_tool(tool);
+    let bare = host_tool_key(tool);
     let loa = project.disabled_mcp_tools.get("loa").into_iter().flatten();
-    disabled.iter().chain(loa).any(|name| canonical_tool(name) == bare)
+    disabled.iter().chain(loa).any(|name| host_tool_key(name) == bare)
 }
 
 fn current_tool_enabled(app: &Application, project: Option<&str>, name: &str) -> omgui_util_api::error::Result<bool> {
@@ -678,6 +672,45 @@ mod tests {
     use omgui_core_api::DecisionKind;
     use crate::delegation::tests::{job, scripted};
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn scoped_host_tool_observes_project_alias_revocation_and_restoration() {
+        let (_dir, app) = Application::test_local("local");
+        let calls = Arc::new(AtomicU64::new(0));
+        let observed = calls.clone();
+        let mut tool = ToolSpec {
+            name: "delegate".into(), description: String::new(), input_schema: serde_json::json!({}),
+            read_only: false, destructive: false,
+            run: Arc::new(move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(omgui_tools_api::ToolOutput::text("allowed")) })
+            }),
+        };
+        scope_interop_tool(&mut tool, &app, "session", Some("restricted".into()));
+        let invoke = |id: &str| (tool.run)(CallCtx { session_id: id.to_owned(), ..Default::default() }, serde_json::Value::Null);
+        invoke("session").await.unwrap();
+        app.config().edit(|cfg| {
+            let project = cfg.projects.entry("restricted".into()).or_default();
+            project.disabled_mcp_tools.entry("loa".into()).or_default().insert("loa/delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("session").await.unwrap_err().code, Errc::PermissionDenied);
+        assert!(current_tool_enabled(&app, Some("other"), "delegate").unwrap());
+        app.config().edit(|cfg| {
+            let project = cfg.projects.get_mut("restricted").unwrap();
+            project.disabled_mcp_tools.clear();
+            project.disabled_tools.insert("mcp__omgui_1234abcd_loa_delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("session").await.unwrap_err().code, Errc::PermissionDenied);
+        app.config().edit(|cfg| {
+            let project = cfg.projects.get_mut("restricted").unwrap();
+            project.disabled_tools.clear();
+            project.disabled_mcp_tools.entry("unrelated".into()).or_default().insert("delegate".into());
+        }).unwrap();
+        assert_eq!(invoke("other").await.unwrap_err().code, Errc::PermissionDenied);
+        invoke("session").await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        app.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn reserved_transport_leaves_failed_delivery_to_the_reserving_caller() {
