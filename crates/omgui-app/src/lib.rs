@@ -43,20 +43,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use omgui_harness_runtime::Adapter;
-use omgui_session::library::Library;
+use omgui_session::library::{Library, with_session_dom as read_journal};
 use omgui_settings::app::ConfigStore;
 use omgui_util_api::LockExt;
 use tokio::sync::broadcast;
 
 fn delegated(dom: &omgui_core_api::Dom) -> bool {
     dom.root().is_some_and(|root| root.attr(omgui_core_api::attr::DELEGATED_ACCESS).is_some())
-}
-
-fn read_journal<T>(library: &Library, id: &str, read: impl FnOnce(&omgui_core_api::Dom) -> T) -> omgui_util_api::error::Result<T> {
-    match library.live(id) {
-        Some(live) => Ok(live.writer.with_dom(read)),
-        None => Ok(read(library.load(id)?.as_ref())),
-    }
 }
 
 #[derive(Clone)]

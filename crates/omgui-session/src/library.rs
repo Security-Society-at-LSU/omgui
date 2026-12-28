@@ -21,6 +21,18 @@ const SNAPSHOT_CACHE_SIZE: usize = 8;
 const MAX_ACTIVITY_DELTA: u64 = 512;
 type CachedSnapshot = (String, JournalFingerprint, Arc<Dom>);
 
+enum JournalSource {
+    Live(Arc<SessionWriter>),
+    Saved(Arc<Dom>),
+}
+
+pub fn with_session_dom<T>(library: &Library, id: &str, read: impl FnOnce(&Dom) -> T) -> Result<T> {
+    Ok(match library.source(id)? {
+        JournalSource::Live(writer) => writer.with_dom(read),
+        JournalSource::Saved(dom) => read(&dom),
+    })
+}
+
 #[derive(Clone)]
 pub struct Live {
     pub writer: Arc<SessionWriter>,
@@ -295,14 +307,17 @@ impl Library {
         Ok(entry.is_some())
     }
 
-    fn live_dom(&self, id: &str) -> Option<Arc<Dom>> {
-        let writer = self.live.locked().get(id).map(|entry| Arc::clone(&entry.live.writer))?;
-        Some(Arc::new(writer.with_dom(Dom::clone)))
+    fn source(&self, id: &str) -> Result<JournalSource> {
+        let live = || self.live.locked().get(id).map(|entry| JournalSource::Live(Arc::clone(&entry.live.writer)));
+        if let Some(source) = live() { return Ok(source); }
+        self.load_saved(id).map(JournalSource::Saved).or_else(|error| live().ok_or(error))
     }
 
     pub fn load(&self, id: &str) -> Result<Arc<Dom>> {
-        if let Some(dom) = self.live_dom(id) { return Ok(dom); }
-        self.load_saved(id).or_else(|error| self.live_dom(id).ok_or(error))
+        Ok(match self.source(id)? {
+            JournalSource::Live(writer) => Arc::new(writer.with_dom(Dom::clone)),
+            JournalSource::Saved(dom) => dom,
+        })
     }
 
     fn load_saved(&self, id: &str) -> Result<Arc<Dom>> {

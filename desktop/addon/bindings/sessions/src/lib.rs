@@ -16,15 +16,9 @@ use serde_json::Value;
 use session_changes::SessionResources;
 pub use session_changes::attach;
 
-use omgui_core_api::{Dom, Node, attr};
+use omgui_core_api::{Node, attr};
 use omgui_session::library::Library;
-
-pub fn with_session_dom<T>(library: &Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
-    match library.live_for_read(id) {
-        Some(live) => Ok(live.writer.with_dom(read)),
-        None => library.load(id).map(|dom| read(&dom)),
-    }
-}
+pub use omgui_session::library::with_session_dom;
 
 fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&Node) -> bool) -> Option<bool> {
     with_session_dom(library, session, |dom| {
@@ -212,7 +206,7 @@ mod startup_tests {
 mod fixtures {
     use super::*;
     use omgui_core::DomEdit;
-    use omgui_core_api::{ElementKind, NodeId, Role, TurnStatus, Value, writer::DomWriter};
+    use omgui_core_api::{Dom, ElementKind, NodeId, Role, TurnStatus, Value, writer::DomWriter};
 
     pub fn session(writer: &DomWriter<'_>, id: &str, harness: &str, origin: &str) -> NodeId {
         writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [

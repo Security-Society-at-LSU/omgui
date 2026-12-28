@@ -79,8 +79,8 @@ async fn persist_user_tile(data_dir: String, instance: String, revision: String,
 fn snapshot(lease: &Lease, session: &str) -> Result<Option<Value>> {
     lease.with_history(|app| {
         let Some(app) = app else { return Ok(None); };
-        let dom = match app.snapshot(session) {
-            Ok(dom) => dom,
+        let messages = match omgui_node_sessions::with_session_dom(app.library(), session, messages) {
+            Ok(messages) => messages,
             Err(error) if error.code == Errc::NotFound => return Ok(None),
             Err(error) => return Err(operation_error("Read selected session", error)),
         };
@@ -91,17 +91,19 @@ fn snapshot(lease: &Lease, session: &str) -> Result<Option<Value>> {
             SessionState::Waiting => (true, "waiting"),
             SessionState::Closed => (false, "closed"),
         };
-        Ok(Some(json!({"session": session, "busy": busy, "status": status, "messages": messages(&dom)})))
+        Ok(Some(json!({"session": session, "busy": busy, "status": status, "messages": messages})))
     })
 }
 
 #[derive(Serialize)]
-struct Message<'a> {
-    role: &'a str,
-    text: &'a str,
+struct Message {
+    role: &'static str,
+    text: String,
 }
 
-fn messages(dom: &Dom) -> Vec<Message<'_>> {
+fn messages(dom: &Dom) -> Vec<Message> {
+    #[cfg(test)]
+    tests::READ_DOM.set(std::ptr::from_ref(dom).addr());
     let mut messages: Vec<_> = dom.root().into_iter().flat_map(|root| root.children.iter().rev())
         .filter_map(|id| dom.get(*id))
         .flat_map(|node| {
@@ -116,7 +118,7 @@ fn messages(dom: &Dom) -> Vec<Message<'_>> {
             }
             let role @ (Role::User | Role::Assistant) = node.str_attr(attr::ROLE).and_then(Role::parse)? else { return None; };
             let text = clip(&node.text, MAX_MESSAGE_BYTES);
-            (!text.trim().is_empty()).then(|| Message { role: role.as_str(), text })
+            (!text.trim().is_empty()).then(|| Message { role: role.as_str(), text: text.to_owned() })
         })
         .take(MAX_MESSAGES)
         .collect();
@@ -133,6 +135,44 @@ mod tests {
 
     const INSTANCE: &str = "user:memo:00000000-0000-4000-8000-000000000001";
     const SOURCE: &str = "function view() { return ui.text('Memo') }";
+
+    thread_local! {
+        pub(super) static READ_DOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test]
+    async fn live_tile_reads_project_messages_without_copying_the_dom() {
+        with_local(async |dir, app| {
+            let lease = Lease::acquire(dir.into()).await.unwrap();
+            let writer = app.library().create("projected").unwrap().writer;
+            let w = DomWriter::new(&*writer).at(1);
+            let root = w.commit(session_root("projected", "omp", app.node(), 1, [])).unwrap();
+            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
+            for i in 0..MAX_MESSAGES + 3 {
+                w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], format!("message {i}")).unwrap();
+            }
+            let original = writer.with_dom(|dom| std::ptr::from_ref(dom).addr());
+            let mut copies = 0;
+            for _ in 0..8 {
+                READ_DOM.set(0);
+                let state = snapshot(&lease, "projected").unwrap().unwrap();
+                let observed = READ_DOM.get();
+                assert_ne!(observed, 0);
+                copies += usize::from(observed != original);
+                assert_eq!(state["messages"].as_array().unwrap().len(), MAX_MESSAGES);
+                assert_eq!(state["messages"][0]["text"], "message 3");
+            }
+            assert_eq!(copies, 0, "live DOM copies over eight reads");
+            let closing = app.library().defer_close(&writer).unwrap();
+            assert!(app.library().live("projected").is_none());
+            READ_DOM.set(0);
+            let last = snapshot(&lease, "projected").unwrap().unwrap();
+            assert_eq!(READ_DOM.get(), original);
+            assert!(closing.finish(false).unwrap());
+            assert_eq!(snapshot(&lease, "projected").unwrap().unwrap(), last);
+            assert!(snapshot(&lease, "missing").unwrap().is_none());
+        }).await;
+    }
 
     fn definition(source: &str) -> String {
         json!({"id": "memo", "title": "Memo", "source": source, "sessionRead": true}).to_string()

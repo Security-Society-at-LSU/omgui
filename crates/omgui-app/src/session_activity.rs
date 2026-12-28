@@ -16,7 +16,7 @@ use omgui_util_api::error::{Errc, Result, err, fail};
 use tokio::sync::mpsc::UnboundedReceiver;
 use omgui_task::OwnedTask;
 
-use crate::Application;
+use crate::{Application, read_journal};
 
 use omgui_harness_api::workspace::{BtwSnapshot, RewindResult};
 
@@ -117,15 +117,8 @@ fn job_target(dom: &Dom, id: NodeId, action: JobAction) -> Result<JobTarget> {
 }
 
 impl Application {
-    fn read_activity<T>(&self, id: &str, read: impl FnOnce(&Dom) -> T) -> Result<T> {
-        match self.library().live_for_read(id) {
-            Some(live) => Ok(live.writer.with_dom(read)),
-            None => Ok(read(self.snapshot(id)?.as_ref())),
-        }
-    }
-
     fn check_activity_recovery(&self, id: &str) -> Result<()> {
-        match self.read_activity(id, rewind::recovery_block)?? {
+        match read_journal(self.library(), id, rewind::recovery_block)?? {
             Some(reason) => fail(Errc::Busy, reason),
             None => Ok(()),
         }
@@ -137,7 +130,7 @@ impl Application {
         Ok(project_session_activity(id, &dom, parent_live, now_ms(), |child_id| {
             let open_local = self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
             let child_state = match self.binding(child_id) {
-                Some(h) if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
+                Some(h) if h.has_pending_input() || read_journal(self.library(), child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
                 Some(_) => ChildSessionState::Idle,
                 _ if self.starting_delegation(child_id) => ChildSessionState::Starting,
                 _ => ChildSessionState::Asleep,
@@ -147,7 +140,7 @@ impl Application {
     }
 
     pub async fn stop_session_job(&self, session_id: &str, node_id: u64) -> Result<()> {
-        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Stop))??;
+        let target = read_journal(self.library(), session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Stop))??;
         match target {
             JobTarget::Inactive => Ok(()),
             JobTarget::Session => self.interrupt(session_id).await,
@@ -162,7 +155,7 @@ impl Application {
     }
 
     pub fn detach_session_agent(&self, session_id: &str, node_id: u64) -> Result<String> {
-        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Detach))??;
+        let target = read_journal(self.library(), session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Detach))??;
         let JobTarget::Delegate(child_id) = target else {
             return fail(Errc::Conflict, "This subagent cannot be detached");
         };
@@ -261,7 +254,7 @@ impl Application {
     }
 
     pub fn btw_snapshot(&self, id: &str) -> Result<BtwSnapshot> {
-        let harness = self.read_activity(id, |dom| {
+        let harness = read_journal(self.library(), id, |dom| {
             dom.root().filter(|r| r.attr(attr::DELEGATED_ACCESS).is_none())
                 .and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned)
         })?;
@@ -443,6 +436,25 @@ mod tests {
 
     fn session_root(id: &str, title: &str) -> Draft {
         crate::tests::session_root(id, "omp", "test-node", 1, [(attr::TITLE, title.into())])
+    }
+
+    #[test]
+    fn journal_projections_borrow_closing_and_saved_state_while_owned_snapshots_stay_frozen() {
+        let (_dir, app) = Application::test_local("test-node");
+        let library = app.library();
+        let writer = library.create("history").unwrap().writer;
+        let root = writer.commit(session_root("history", "Original")).unwrap().node;
+        let before = app.snapshot("history").unwrap();
+        writer.commit(Draft::set(root, attr::TITLE, "Updated")).unwrap();
+        let original = writer.with_dom(std::ptr::from_ref);
+        let closing = library.defer_close(&writer).unwrap();
+        assert!(library.live("history").is_none());
+        assert_eq!(read_journal(library, "history", std::ptr::from_ref).unwrap(), original);
+        assert_eq!(before.root().unwrap().str_attr(attr::TITLE), Some("Original"));
+        assert!(closing.finish(false).unwrap());
+        let saved = app.snapshot("history").unwrap();
+        assert_eq!(saved.root().unwrap().str_attr(attr::TITLE), Some("Updated"));
+        assert_eq!(read_journal(library, "history", std::ptr::from_ref).unwrap(), Arc::as_ptr(&saved));
     }
 
     #[test]

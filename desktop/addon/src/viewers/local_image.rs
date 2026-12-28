@@ -24,8 +24,10 @@ async fn with_local_image<T: Send + 'static>(data_dir: String, id: String, targe
 {
     validate_session_id(&id)?;
     crate::with_application(data_dir, move |app| {
-        let dom = app.snapshot(&id).operation("Find local image session")?;
-        Ok(run(local_root(&dom, &id, app.node()), Path::new(&target)))
+        let owner = app.node();
+        let root = omgui_node_sessions::with_session_dom(app.library(), &id, |dom| local_root(dom, &id, owner).map(Path::to_owned))
+            .operation("Find local image session")?;
+        Ok(run(root.as_deref(), Path::new(&target)))
     }).await
 }
 
@@ -259,6 +261,8 @@ mod tests {
                 let session = app.library().create(id).unwrap();
                 let cwd = (attr::CWD, project.to_str().unwrap().into());
                 session.writer.commit_at(session_root(id, "codex", node, 1, [cwd]), 1).unwrap();
+                let expected = if id == "mine" { "ready" } else { "disallowed" };
+                assert_eq!(probe_session_image(dir.into(), id.into(), "orbit.png".into()).await.unwrap(), expected);
                 app.library().close(id).unwrap();
             }
 
