@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
+import {browserActions} from '../../../app/host/api';
+import {surfacesRequests as requests} from '../shared/wiring';
 import {externalLink, registerSurfaces, type SurfacesNative} from './surfaces';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -163,4 +165,27 @@ test('session files open by their checked path and the answer must be a surface 
   await assert.rejects(call('surfacesOpenSessionFile', 'local-session', '/tmp/../etc/passwd'), /Invalid file path/);
   await assert.rejects(call('surfacesOpenSessionFile', null, 'a.pdf'), /Invalid session ID/);
   assert.equal(surfacesOpenSessionFile.mock.callCount(), 1);
+});
+
+test('browser input to Docker surfaces is refused while other surfaces still receive it', async () => {
+  const unexpected = () => assert.fail('Unexpected workspace effect');
+  const actions = browserActions(() => ({} as BrowserWindow), unexpected, unexpected);
+  const run = mock.fn(async () => {});
+  registerSurfaces(actions.share, {surfacesInput: run} as unknown as SurfacesNative, '/data', {} as never);
+  const input = {kind: 'mouseMove', x: 1, y: 2};
+  await assert.rejects(actions.invoke({}, requests.surfacesInput.channel, ['s1', 'surface://docker/exec/abc', input]), /desktop computer/);
+  assert.equal(run.mock.callCount(), 0);
+  await actions.invoke({}, requests.surfacesInput.channel, ['s1', 'surface://browser/1', input]);
+  assert.equal(run.mock.callCount(), 1);
+});
+
+test('a browser cannot close a container shell but can close other surfaces', async () => {
+  const unexpected = () => assert.fail('Unexpected workspace effect');
+  const actions = browserActions(() => ({} as BrowserWindow), unexpected, unexpected);
+  const run = mock.fn(async () => {});
+  registerSurfaces(actions.share, {surfacesClose: run} as unknown as SurfacesNative, '/data', {} as never);
+  await assert.rejects(actions.invoke({}, requests.surfacesClose.channel, ['s1', 'surface://docker/exec/abc']), /desktop computer/);
+  assert.equal(run.mock.callCount(), 0);
+  await actions.invoke({}, requests.surfacesClose.channel, ['s1', 'surface://docker/logs/abc']);
+  assert.equal(run.mock.callCount(), 1);
 });

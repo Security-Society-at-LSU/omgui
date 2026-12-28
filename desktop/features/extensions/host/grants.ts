@@ -138,7 +138,7 @@ export async function registerExtensionSettings(handle: DesktopHandle, native: E
   }, changed);
   await store.load();
   provideGrants(store);
-  handle(requests.extensionList, async () => store.list());
+  handle(requests.extensionList, async () => store.list(), {web: true});
   handle(requests.extensionChange, (window, id, revision, change) => store.change(window, id, revision, change));
   handle(requests.extensionFrameAction, async (_, tile, action, payload) => {
     const owner = frameActionOwner(tile, action);

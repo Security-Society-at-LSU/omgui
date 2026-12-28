@@ -2,7 +2,7 @@ import type {VoiceNative} from './api';
 import type {BrowserWindow, WebContents} from 'electron';
 import {parseVoiceStatus, type VoiceStatus} from '../shared/api';
 import {voiceRequests} from '../shared/wiring';
-import type {ClientHandle, DesktopHandle} from '../../../app/host/api';
+import type {DesktopHandle} from '../../../app/host/api';
 
 interface Owner {
   window: BrowserWindow;
@@ -14,8 +14,23 @@ interface Owner {
   detach(): void;
 }
 
+interface BrowserVoice {
+  session: string;
+  token: string;
+  ready: Promise<void>;
+}
+
 export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDir: string) {
   let owner: Owner | undefined;
+  const voices = new WeakMap<object, BrowserVoice>();
+
+  async function withVoice(client: object, session: string, token: string, run: (capture: BrowserVoice) => Promise<unknown>) {
+    const capture = voices.get(client);
+    if (!capture || capture.session !== session || capture.token !== token) throw new Error('Live voice has ended.');
+    await capture.ready;
+    if (voices.get(client) !== capture) throw new Error('Live voice has ended.');
+    return run(capture);
+  }
 
   function find(window: BrowserWindow, session: string, token: string) {
     return owner?.window === window && owner.session === session && owner.token === token ? owner : undefined;
@@ -33,7 +48,7 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
     ).finally(() => release(capture));
   }
 
-  handle(voiceRequests.voiceAvailable, (_window, session) => native.voiceAvailable(dataDir, session));
+  handle(voiceRequests.voiceAvailable, (_window, session) => native.voiceAvailable(dataDir, session), {web: true});
 
   handle(voiceRequests.voiceStart, async (window, session, token, offer?: string) => {
     if (!window.isFocused()) throw new Error('Focus the main desktop window before starting live voice');
@@ -65,7 +80,18 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
       release(capture);
       throw error;
     }
-  });
+  }, {web: async (client, session, token, offer?: string) => {
+    if (!offer) throw new Error('Live voice in a browser requires a WebRTC connection.');
+    if (voices.has(client)) throw new Error('Live voice is already in use.');
+    const capture = {session, token, ready: native.voiceStart(dataDir, session, token, offer)};
+    voices.set(client, capture);
+    try {
+      await capture.ready;
+    } catch (error) {
+      if (voices.get(client) === capture) voices.delete(client);
+      throw error;
+    }
+  }});
 
   handle(voiceRequests.voiceStatus, async (window, session, token) => {
     const capture = find(window, session, token);
@@ -81,7 +107,12 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
       if (ended) return {...ended, error: ended.error ?? (error instanceof Error ? error.message : String(error))};
       throw error;
     }
-  });
+  }, {web: (client, session, token) => withVoice(client, session, token, async capture => {
+    const status = parseVoiceStatus(await native.voiceStatus(dataDir, session, token));
+    if (voices.get(client) !== capture) throw new Error('Live voice has ended.');
+    if (!status || status.phase === 'ended') voices.delete(client);
+    return status;
+  })});
 
   handle(voiceRequests.voiceMute, async (window, session, token, muted) => {
     const capture = find(window, session, token);
@@ -89,53 +120,28 @@ export function registerVoice(handle: DesktopHandle, native: VoiceNative, dataDi
     await capture.admitted;
     if (capture.stopping) throw new Error('Live voice is ending');
     await native.voiceMute(dataDir, session, token, muted);
-  });
+  }, {web: (client, session, token, muted) => withVoice(client, session, token,
+    () => native.voiceMute(dataDir, session, token, muted))});
 
   handle(voiceRequests.voiceStop, async (window, session, token) => {
     const capture = find(window, session, token);
     return capture ? stop(capture) : null;
-  });
-
-  return (contents: WebContents) => {
-    if (!owner || owner.stopping || owner.microphone !== 'ready' || owner.window.webContents !== contents ||
-        !owner.window.isFocused()) return false;
-    owner.microphone = 'used';
-    return true;
-  };
-}
-
-export function registerBrowserVoice(register: ClientHandle, native: VoiceNative, dataDir: string) {
-  const voices = new WeakMap<object, {session: string; token: string; ready: Promise<void>}>();
-  register(voiceRequests.voiceStart, async (client, session, token, offer?: string) => {
-    if (!offer) throw new Error('Live voice in a browser requires a WebRTC connection.');
-    if (voices.has(client)) throw new Error('Live voice is already in use.');
-    const ready = native.voiceStart(dataDir, session, token, offer);
-    voices.set(client, {session, token, ready});
-    try { await ready; } catch (error) { voices.delete(client); throw error; }
-  });
-  function voice(client: object, session: string, token: string) {
-    const capture = voices.get(client);
-    if (!capture || capture.session !== session || capture.token !== token) throw new Error('Live voice has ended.');
-    return capture.ready;
-  }
-  register(voiceRequests.voiceStatus, async (client, session, token) => {
-    await voice(client, session, token);
-    const status = parseVoiceStatus(await native.voiceStatus(dataDir, session, token));
-    if (!status || status.phase === 'ended') voices.delete(client);
-    return status;
-  });
-  register(voiceRequests.voiceMute, async (client, session, token, muted) => {
-    await voice(client, session, token);
-    return native.voiceMute(dataDir, session, token, muted);
-  });
-  register(voiceRequests.voiceStop, async (client, session, token) => {
-    await voice(client, session, token);
+  }, {web: (client, session, token) => withVoice(client, session, token, async () => {
     voices.delete(client);
     return parseVoiceStatus(await native.voiceStop(dataDir, session, token));
-  });
-  return (client: object) => {
-    const capture = voices.get(client);
-    voices.delete(client);
-    if (capture) void capture.ready.then(() => native.voiceStop(dataDir, capture.session, capture.token)).catch(() => {});
+  })});
+
+  return {
+    takeMicrophone(contents: WebContents) {
+      if (!owner || owner.stopping || owner.microphone !== 'ready' || owner.window.webContents !== contents ||
+          !owner.window.isFocused()) return false;
+      owner.microphone = 'used';
+      return true;
+    },
+    release(client: object) {
+      const capture = voices.get(client);
+      voices.delete(client);
+      if (capture) void capture.ready.then(() => native.voiceStop(dataDir, capture.session, capture.token)).catch(() => {});
+    },
   };
 }

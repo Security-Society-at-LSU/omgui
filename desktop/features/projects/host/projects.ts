@@ -39,13 +39,13 @@ export function registerProjects(
   }
 
   handle(projectsRequests.listProjects, async () =>
-    parseProjectSummaries(await native.listProjects(dataDir)));
+    parseProjectSummaries(await native.listProjects(dataDir)), {web: true});
   handle(projectsRequests.projectWorkspace, async (_window, project) => {
     const {folder, available} = await native.projectSessionFolder(dataDir, project);
     return {folder: folder ?? null, available};
-  });
+  }, {web: true});
   handle(projectsRequests.projectOverview, async (_window, project) =>
-    parseProjectOverview(await native.projectOverview(dataDir, project)));
+    parseProjectOverview(await native.projectOverview(dataDir, project)), {web: true});
   handle(projectsRequests.chooseProjectFolder, async (window) => {
     const folder = await chooseFolder(window);
     if (folder === null) return null;
@@ -66,13 +66,13 @@ export function registerProjects(
       throw new Error('The selected project folder expired. Choose the folder again.');
     }
     return parseProjectName(await native.createProject(dataDir, input.name, entry.folder, input.instructions));
-  });
+  }, {effect: 'workspace'});
   handle(projectsRequests.setProjectFolder, async (window, project) => {
     const cwd = await chooseFolder(window);
     return cwd === null ? null : native.setProjectFolder(dataDir, project, cwd);
-  });
+  }, {effect: 'workspace'});
   handle(projectsRequests.saveProjectSettings, async (_window, project, edit) =>
-    parseProjectOverview(await native.saveProjectSettings(dataDir, project, JSON.stringify(edit))));
+    parseProjectOverview(await native.saveProjectSettings(dataDir, project, JSON.stringify(edit))), {web: true});
   handle(projectsRequests.setProjectSessionIncluded, async (_window, sessionId, included) =>
-    Boolean(await native.setProjectSessionIncluded(dataDir, sessionId, included)));
+    Boolean(await native.setProjectSessionIncluded(dataDir, sessionId, included)), {web: true});
 }

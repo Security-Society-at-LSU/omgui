@@ -54,6 +54,7 @@
     "features/images/host/local-image.test.ts",
     "features/images/renderer/ImageInspector.test.tsx",
     "features/images/shared/png.test.ts",
+    "features/jam/host/jam.test.ts",
     "features/jam/renderer/jamGraphLayout.test.ts",
     "features/jam/renderer/jamSession.test.ts",
     "features/jam/shared/extension.test.ts",

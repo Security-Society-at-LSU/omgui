@@ -36,7 +36,7 @@ export function registerUpdates(handle: DesktopHandle, native: UpdatesNative, da
   function requireInstallable(id: ManagedUpdateProduct) {
     if (id === 'app' && !host.isPackaged) throw new Error(sourceOnly);
   }
-  handle(updatesRequests.updatesOverview, async () => overview(await native.updatesOverview(dataDir)));
+  handle(updatesRequests.updatesOverview, async () => overview(await native.updatesOverview(dataDir)), {web: true});
   handle(updatesRequests.updatesCheck, async () => overview(await native.updatesCheck(dataDir)));
   handle(updatesRequests.updatesSetChannel, async (_window, channel) =>
     overview(await native.updatesSetChannel(dataDir, channel)));

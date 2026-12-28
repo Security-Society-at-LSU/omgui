@@ -101,7 +101,7 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
 
   client(requests.peersSnapshot, owner => snapshot(owner, native.peersSnapshot(dataDir)));
   client(requests.peersCheckPresence, owner => snapshot(owner, native.peersCheckPresence(dataDir)));
-  handle(requests.peersRestartNode, owner => snapshot(owner, native.peersRestartNode(dataDir)));
+  handle(requests.peersRestartNode, owner => snapshot(owner, native.peersRestartNode(dataDir)), {effect: 'network'});
   handle(requests.peersAddPeer, (owner, key, address) => snapshot(owner, native.peersAddPeer(dataDir, key, address)));
   handle(requests.peersAddNearby, (owner, key) => snapshot(owner, native.peersAddNearby(dataDir, key)));
   handle(requests.peersRenamePeer, (owner, key, name) => snapshot(owner, native.peersRenamePeer(dataDir, key, name)));
@@ -130,11 +130,11 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
   handle(requests.peersRenewGrant, (owner, id) => snapshot(owner, native.peersRenewGrant(dataDir, id)));
   handle(requests.peersRevokeGrant, (owner, id) => snapshot(owner, native.peersRevokeGrant(dataDir, id)));
   handle(requests.peersScanTailnet, async () => parsePeersScan(await native.peersScanTailnet(dataDir)));
-  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(owner, native.peersSetTailscaleMode(dataDir, mode)));
+  handle(requests.peersSetTailscaleMode, (owner, mode) => snapshot(owner, native.peersSetTailscaleMode(dataDir, mode)), {effect: 'network'});
   handle(requests.peersSaveTailscaleSettings, (owner, hostname, sshRouting) =>
-    snapshot(owner, native.peersSaveTailscaleSettings(dataDir, hostname, sshRouting)));
-  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(owner, native.peersSubmitTailscaleAuthKey(dataDir, authKey)));
-  handle(requests.peersTailscaleLogout, owner => snapshot(owner, native.peersTailscaleLogout(dataDir)));
+    snapshot(owner, native.peersSaveTailscaleSettings(dataDir, hostname, sshRouting)), {effect: 'network'});
+  handle(requests.peersSubmitTailscaleAuthKey, (owner, authKey) => snapshot(owner, native.peersSubmitTailscaleAuthKey(dataDir, authKey)), {effect: 'network'});
+  handle(requests.peersTailscaleLogout, owner => snapshot(owner, native.peersTailscaleLogout(dataDir)), {effect: 'network'});
   handle(requests.peersOpenTailscaleLogin, async () => {
     const url = tailscaleLoginUrl(await native.peersTailscaleAuthUrl(dataDir));
     try { await deps.openExternal(url); }
@@ -156,7 +156,7 @@ export function registerPeers(handle: DesktopHandle, client: ClientHandle, nativ
   client(requests.peersAnswerRemoteDecision, (owner, screen, decision, values, reason) =>
     native.peersAnswerRemoteDecision(dataDir, owned(owner, screen), decision, values, reason));
   handle(requests.peersForkRemoteSession, async (_window, peer, session) =>
-    parsePeersFork(await native.peersForkRemoteSession(dataDir, peer, session)));
+    parsePeersFork(await native.peersForkRemoteSession(dataDir, peer, session)), {web: true});
   return (owner: object) => {
     if (active?.owner !== owner) return;
     const {id} = active;

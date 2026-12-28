@@ -138,15 +138,15 @@ export function registerProfiles(
   }
 
   handle(profilesRequests.profilesSnapshot, async () =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSnapshot(dataDir))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesSnapshot(dataDir))), {web: true, effect: 'snapshotProfile'});
   handle(profilesRequests.profilesSwitch, async (_window, slug) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSwitch(dataDir, slug))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesSwitch(dataDir, slug))), {effect: 'switchProfile'});
   handle(profilesRequests.profilesCreate, async (_window, input) =>
     parseProfileCreateResult(JSON.parse(await native.profilesCreate(dataDir, JSON.stringify(input)))));
   handle(profilesRequests.profilesRename, async (_window, slug, name) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesRename(dataDir, slug, name))));
   handle(profilesRequests.profilesDelete, async (_window, slug) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))));
+    parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))), {effect: 'deleteProfile'});
   handle(profilesRequests.profilesSaveLayout, async (_window, slug, layout) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, slug, JSON.stringify(layout)))));
   handle(profilesRequests.profilesSaveButton, async (_window, input) =>

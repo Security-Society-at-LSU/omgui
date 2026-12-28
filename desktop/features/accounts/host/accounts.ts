@@ -119,7 +119,7 @@ export function registerAccounts(
   }
 
   handle(accountsRequests.accountsList, async () =>
-    parseAccountProviders(await native.accountsList(dataDir)));
+    parseAccountProviders(await native.accountsList(dataDir)), {web: true});
 
   handle(accountsRequests.accountsLogin, async (window, key) => {
     evictFinishedSessions();

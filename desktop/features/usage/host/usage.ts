@@ -77,9 +77,9 @@ export function registerUsage(handle: DesktopHandle, native: UsageNative, dataDi
     } finally {
       state.pending = undefined;
     }
-  });
+  }, {web: true});
 
-  handle(usageRequests.sessionUsage, async (_window, id) => parseSessionUsage(await native.sessionUsage(dataDir, id)));
+  handle(usageRequests.sessionUsage, async (_window, id) => parseSessionUsage(await native.sessionUsage(dataDir, id)), {web: true});
 
   handle(usageRequests.usageRedeemReset, async (_window, ticket) => {
     const grant = resetTickets.get(ticket);

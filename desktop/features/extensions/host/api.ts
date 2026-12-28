@@ -1,9 +1,7 @@
 import type {DesktopHandle} from '../../../app/host/api';
 import type {BrowserWindow} from 'electron';
-import type {ExtensionManifest, ExtensionState} from '../shared/api';
-import type {Request} from '../../../app/shared/request';
+import {extensionRegistry, type ExtensionManifest, type ExtensionState, type RpcResponse} from '../shared/api';
 import type * as Electron from 'electron';
-import type {RpcResponse} from '../shared/api';
 
 export interface WorkerNative {
   userTileRpc(dataDir: string, instance: string, revision: string, frame: string): Promise<string>;
@@ -20,7 +18,16 @@ export type WorkerBroker = (native: WorkerNative, dataDir: string, dialog: Elect
 export interface HostExtension<Native = never> {
   id: string;
   register(handle: DesktopHandle, native: Native, dataDir: string): void;
-  webRequests: readonly Request<unknown[]>[];
+}
+
+export function registerExtension<Native>(extension: HostExtension<Native>, handle: DesktopHandle, native: Native, dataDir: string) {
+  extension.register((request, invoke, policy) => {
+    if (typeof policy?.web === 'function') throw new Error('Extension actions must use their guarded handler');
+    handle(request, (owner, ...args) => {
+      if (!extensionRegistry.isEnabled(extension.id)) throw new Error('Extension disabled: ' + extension.id);
+      return invoke(owner, ...args);
+    }, policy);
+  }, native, dataDir);
 }
 
 interface Grants {

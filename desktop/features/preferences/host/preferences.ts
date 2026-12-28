@@ -46,9 +46,9 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
     return grant(window, label);
   });
   handle(requests.preferencesDocuments, async (window, project, tab) =>
-    nativeJson<DocumentRow[]>(await native.preferencesDocuments(dataDir, projectPath(window, project), tab)));
+    nativeJson<DocumentRow[]>(await native.preferencesDocuments(dataDir, projectPath(window, project), tab)), {web: true});
   handle(requests.preferencesReadDocument, async (window, project, key) =>
-    nativeJson<PreferencesDocument>(await native.preferencesReadDocument(dataDir, projectPath(window, project), JSON.stringify(key))));
+    nativeJson<PreferencesDocument>(await native.preferencesReadDocument(dataDir, projectPath(window, project), JSON.stringify(key))), {web: true});
   handle(requests.preferencesEditRule, async (window, project, edit) => {
     if (edit.text === null) {
       projectPath(window, project);
@@ -63,12 +63,12 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
       if (answer?.response !== 1) return null;
     }
     return nativeJson<PreferencesDocument>(await native.preferencesEditRule(dataDir, projectPath(window, project), JSON.stringify(edit)));
-  });
+  }, {web: {desktopOnly: (_, edit) => edit.text === null}});
   handle(requests.preferencesModelRoles, async (_window, revision) =>
-    nativeJson<RoleInventory | null>(await native.preferencesModelRoles(dataDir, revision)));
-  handle(requests.preferencesEditModelRole, (_window, change) => native.preferencesEditModelRole(dataDir, JSON.stringify(change)));
-  handle(requests.preferencesTools, async () => nativeJson<ConfiguredTools>(await native.preferencesTools(dataDir)));
-  handle(requests.preferencesSettings, async () => nativeJson<PreferencesSettings>(await native.preferencesSettings(dataDir)));
+    nativeJson<RoleInventory | null>(await native.preferencesModelRoles(dataDir, revision)), {web: true});
+  handle(requests.preferencesEditModelRole, (_window, change) => native.preferencesEditModelRole(dataDir, JSON.stringify(change)), {web: true});
+  handle(requests.preferencesTools, async () => nativeJson<ConfiguredTools>(await native.preferencesTools(dataDir)), {web: true});
+  handle(requests.preferencesSettings, async () => nativeJson<PreferencesSettings>(await native.preferencesSettings(dataDir)), {web: true});
   handle(requests.preferencesEditSetting, async (window, change) => {
     if (change.kind === 'interopUnverified' && change.value) {
       const answer = await prompt(window, () => dialog.showMessageBox(window, {
@@ -107,6 +107,9 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
       if (answer?.response !== 1) return null;
     }
     return nativeJson<PreferencesSettings>(await native.preferencesEditSetting(dataDir, JSON.stringify(change)));
+  }, {
+    web: {desktopOnly: change => change.kind === 'appRules' && change.harness === 'antigravity' && change.value},
+    effect: change => change.kind === 'defaultHarness' ? 'harnesses' : undefined,
   });
   return projectPath;
 }

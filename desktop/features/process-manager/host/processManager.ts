@@ -148,8 +148,7 @@ export function registerProcessManager(
   }
 
   handle(processManagerRequests.processManagerSnapshot, async () =>
-    parseWorkloadSnapshot(await native.processManagerSnapshot(dataDir)),
-  );
+    parseWorkloadSnapshot(await native.processManagerSnapshot(dataDir)), {web: true});
 
   handle(processManagerRequests.processManagerInterrupt, (_window, groupId) =>
     native.processManagerInterrupt(dataDir, groupId),

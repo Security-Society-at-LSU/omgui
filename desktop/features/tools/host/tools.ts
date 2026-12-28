@@ -177,7 +177,7 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
   }
 
   handle(requests.toolsSnapshot, async (_window, project, harness) =>
-    json<ToolsSnapshot>(await native.toolsSnapshot(dataDir, project, harness ?? undefined)));
+    json<ToolsSnapshot>(await native.toolsSnapshot(dataDir, project, harness ?? undefined)), {web: true});
   handle(requests.toolsSetEnabled, (_window, project, tools, enabled) =>
     native.toolsSetEnabled(dataDir, project, JSON.stringify(tools), enabled));
   handle(requests.toolsServerAction, async (window, name, action) => {
@@ -202,7 +202,7 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     const notice = await native.toolsSaveLimits(dataDir, alias, JSON.stringify(limits));
     return {status: 'saved', notice: notice ?? null};
   });
-  handle(requests.toolsAudit, async (_window, alias) => json<AuditRow[]>(await native.toolsAudit(dataDir, alias)));
+  handle(requests.toolsAudit, async (_window, alias) => json<AuditRow[]>(await native.toolsAudit(dataDir, alias)), {web: true});
   handle(requests.toolsHostPrompts, async () => json<HostPrompt[]>(await native.toolsHostPrompts(dataDir)));
   handle(requests.toolsAnswerHostPrompt, async (window, id, value) => {
     const prompts = json<HostPrompt[]>(await native.toolsHostPrompts(dataDir));
@@ -212,9 +212,9 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     await native.toolsAnswerHostPrompt(dataDir, String(id), value);
   });
   handle(requests.toolsPlugins, async (_window, harness, project, available) =>
-    json<PluginListing>(await native.toolsPlugins(dataDir, harness, project, available)));
+    json<PluginListing>(await native.toolsPlugins(dataDir, harness, project, available)), {web: true});
   handle(requests.toolsPluginDetails, async (_window, harness, project, plugin, scope) =>
-    json<PluginDetails>(await native.toolsPluginDetails(dataDir, harness, project, plugin, scope ?? undefined)));
+    json<PluginDetails>(await native.toolsPluginDetails(dataDir, harness, project, plugin, scope ?? undefined)), {web: true});
   handle(requests.toolsPluginPreview, async (window, project, action) => {
     const plansForWindow = surfacePlans(window);
     dropNative(prunePlans(plansForWindow, Date.now()));
@@ -244,13 +244,13 @@ export function registerTools(handle: DesktopHandle, native: ToolsNative, dataDi
     return json<PluginOutcome>(await native.toolsPluginRun(dataDir, id));
   });
   handle(requests.toolsOpenAgyMarketplace, () => openExternal(AGY_MARKETPLACE));
-  handle(requests.sandboxSnapshot, async (_window, recheck) => json<SandboxSnapshot>(await native.sandboxSnapshot(dataDir, recheck)));
+  handle(requests.sandboxSnapshot, async (_window, recheck) => json<SandboxSnapshot>(await native.sandboxSnapshot(dataDir, recheck)), {web: true});
   handle(requests.sandboxSave, async (window, settings, revision) => {
     if (!await confirm(window, sandboxConfirmation(settings))) return false;
     await native.sandboxSave(dataDir, JSON.stringify(settings), revision);
     return true;
   });
-  handle(requests.sandboxRunDetail, async (_window, run) => json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run)));
+  handle(requests.sandboxRunDetail, async (_window, run) => json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run)), {web: true});
   handle(requests.sandboxRunApply, async (window, run) => {
     const detail = json<SandboxRunDetail>(await native.sandboxRunDetail(dataDir, run, SANDBOX_REVIEW_FILES));
     if (!detail.pending) throw new Error('This run has no patch left to apply');

@@ -82,7 +82,7 @@ export function registerTheme(handle: DesktopHandle, native: ThemeNative, dataDi
       for (const [window, state] of windows) paint(window, state);
     }
     return snapshot;
-  });
-  handle(themeRequests.themeEdit, (_window, edit) => native.themeEdit(dataDir, JSON.stringify(edit)));
+  }, {web: async (_client, ...args) => JSON.parse(await native.themeRead(dataDir, ...args))});
+  handle(themeRequests.themeEdit, (_window, edit) => native.themeEdit(dataDir, JSON.stringify(edit)), {web: true, effect: 'workspace'});
   return attach;
 }

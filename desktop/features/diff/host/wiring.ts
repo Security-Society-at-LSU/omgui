@@ -6,5 +6,5 @@ export type {DiffProjectFs};
 
 export function registerDiff(handle: DesktopHandle, native: DiffProjectFs,
   root: (session: string, project: string) => Promise<string>) {
-  handle(diffRequests.projectDiff, async (_, session, project) => readProjectDiff(await root(session, project), native));
+  handle(diffRequests.projectDiff, async (_, session, project) => readProjectDiff(await root(session, project), native), {web: true});
 }
