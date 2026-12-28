@@ -160,6 +160,67 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
 }
 
 #[tokio::test]
+async fn native_compaction_decides_once_and_keeps_the_source_admission_guards() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use omgui_core_api::Dom;
+    use omgui_harness_api::Feature;
+    use omgui_harness_runtime::{Adapter, HarnessSession};
+    use omgui_util_api::error::Result;
+
+    struct ChangingAdapter {
+        inner: ScriptedAdapter,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for ChangingAdapter {
+        fn harness(&self) -> &'static str { self.inner.harness() }
+
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = Capabilities::default();
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                caps.features.push(Feature::Compaction);
+            }
+            caps
+        }
+
+        async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+            self.inner.start(config, sink).await
+        }
+
+        async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+            self.inner.resume(config, dom, sink).await
+        }
+    }
+
+    let (_dir, app) = test_app();
+    let adapter = Arc::new(ChangingAdapter { inner: ScriptedAdapter::new("scripted").holding(), reads: AtomicUsize::new(1) });
+    app.register_adapter(adapter.clone(), &[]);
+    let source = app.start("scripted", app.test_config("source")).await.unwrap();
+    let writer = app.library().live("source").unwrap().writer;
+    let attempt = || {
+        adapter.reads.store(0, Ordering::Relaxed);
+        let summarize: omgui_base_api::Summarize = Arc::new(|_, _| panic!("native compaction must not call the summarizer"));
+        app.compact_prepared("source", app.test_config("unused"), Some("keep details"), summarize)
+    };
+    let seq = writer.seq();
+    assert!(attempt().await.unwrap().is_none());
+    assert_eq!(adapter.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(writer.seq(), seq);
+    assert!(Arc::ptr_eq(&source, &app.binding("source").unwrap()));
+    assert!(app.binding("unused").is_none());
+
+    app.send("source", Prompt { text: "still working".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(attempt().await.err().unwrap().code, Errc::Busy);
+    let (root, turn) = writer.with_dom(|dom| (dom.root().unwrap().id, dom.turns().next_back().unwrap().id));
+    writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
+    assert_eq!(attempt().await.err().unwrap().code, Errc::Busy, "the harness is still running");
+    writer.commit(Draft::set(root, attr::DELEGATED_ACCESS, "read-only")).unwrap();
+    assert_eq!(attempt().await.err().unwrap().code, Errc::PermissionDenied);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn translated_compaction_binds_only_the_admitted_successor() {
     let (_dir, app, _) = application(false).await;
     let error = app.compact("parent", app.test_config("parent"), None).await.err().unwrap();

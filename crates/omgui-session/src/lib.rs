@@ -130,13 +130,9 @@ fn compaction_prompt(history: &str, instructions: Option<&str>) -> String {
     prompt
 }
 
-pub async fn compact(adapter: &dyn Adapter, library: &Library, summarize: &Summarize, request: Compaction<'_>) -> Result<Option<Box<dyn HarnessSession>>> {
+pub async fn compact_translated(adapter: &dyn Adapter, library: &Library, summarize: &Summarize, request: Compaction<'_>) -> Result<Box<dyn HarnessSession>> {
     let Compaction { running, source, source_sink, next, smol_model, instructions } = request;
     Errc::Busy.reject_if(running.state() != SessionState::Idle, "session is not idle")?;
-    if adapter.capabilities().has(Feature::Compaction) {
-        running.compact(instructions.map(str::to_owned)).await?;
-        return Ok(None);
-    }
     let summary = summarize(String::new(), compaction_prompt(&translated_history(source)?, instructions)).await?;
     let summary = summary.trim();
     Errc::Protocol.reject_if(summary.is_empty(), "the model returned an empty summary")?;
@@ -146,7 +142,7 @@ pub async fn compact(adapter: &dyn Adapter, library: &Library, summarize: &Summa
     source_sink.commit(Draft::insert(session.id, ElementKind::Compaction, attrs, summary))?;
     let harness = start_linked(adapter, library, next, summary, session_id(source)?, source.seq()).await?;
     running.shutdown().await?;
-    Ok(Some(harness))
+    Ok(harness)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

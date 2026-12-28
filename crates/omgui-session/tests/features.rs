@@ -297,7 +297,8 @@ async fn compaction_and_the_advisor_use_the_small_model() {
         Box::pin(async move { Ok(answer.to_owned()) })
     });
     let request = omgui_session::Compaction { running: running.as_ref(), source: &source, source_sink: live.writer.as_ref(), next: config("s1-c"), smol_model: "smol", instructions: Some("keep it short") };
-    omgui_session::compact(&adapter, &lib, &model, request).await.unwrap().unwrap();
+    let successor = omgui_session::compact_translated(&adapter, &lib, &model, request).await.unwrap();
+    assert_eq!(successor.harness(), running.harness());
     let summary = asked.try_recv().unwrap();
     assert!(summary.contains("user: first") && summary.contains("keep it short"));
     let context = adapter.contexts.lock().unwrap()[1].take().unwrap();
