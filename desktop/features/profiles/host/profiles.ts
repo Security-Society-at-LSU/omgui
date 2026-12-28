@@ -2,7 +2,7 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
   SaveDialogOptions, SaveDialogReturnValue, WebFrameMain,
 } from 'electron';
-import {importedPolicyViolation, type PreparedButton} from '../shared/api';
+import type {PreparedButton} from '../shared/api';
 import {
   isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
   parseProfilesSnapshot,
@@ -167,15 +167,6 @@ export function registerProfiles(
     const prepared = parsePreparedButton(
       JSON.parse(await native.profilesPrepareButton(dataDir, slug, id, JSON.stringify(context))),
     );
-    if (prepared.origin === 'imported') {
-      for (const action of prepared.actions) {
-        const violation = importedPolicyViolation(action);
-        if (violation) {
-          release(prepared.id);
-          throw new Error(violation);
-        }
-      }
-    }
     if (prepared.shellCwd === null && prepared.actions.some(isShellStep)) {
       release(prepared.id);
       throw new Error('The button run did not provide a safe shell folder.');
