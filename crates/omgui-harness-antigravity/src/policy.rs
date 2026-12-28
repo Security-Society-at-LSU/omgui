@@ -49,7 +49,7 @@ pub const SUSPICIOUS_CHARS: &[char] = &['*', '?', '['];
 #[derive(Clone, Debug)]
 struct Token {
     text: String,
-    single_quoted: bool,
+    quote: Option<char>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +156,7 @@ impl Policy {
         let executable = program(&first.text)?;
         let exempt = grep_pattern(&tokens, &executable).ok()?;
         for (index, token) in tokens.iter().enumerate() {
-            if token.single_quoted && token.text.starts_with('-') {
+            if token.quote == Some('\'') && token.text.starts_with('-') {
                 return None;
             }
             if Some(index) != exempt && suspicious(&token.text) {
@@ -209,7 +209,7 @@ fn grep_pattern(tokens: &[Token], program: &str) -> Result<Option<usize>, ()> {
         let Some(pattern) = tokens.get(at) else { return Ok(None) };
         return if grep_literal(pattern) {
             Ok(Some(at))
-        } else if pattern.single_quoted {
+        } else if pattern.quote == Some('\'') {
             Err(())
         } else {
             Ok(None)
@@ -219,23 +219,32 @@ fn grep_pattern(tokens: &[Token], program: &str) -> Result<Option<usize>, ()> {
 }
 
 fn grep_literal(token: &Token) -> bool {
-    token.single_quoted
+    let forbidden = |c: char| matches!(c, '"' | '\\' | '`' | '&' | '|' | '<' | '>' | '^' | '%' | '!')
+        || c < '\u{20}'
+        || (token.quote == Some('"') && !quotable(c) && (breakout(c) || SUSPICIOUS_CHARS.contains(&c)));
+    token.quote.is_some()
         && !token.text.is_empty()
         && !token.text.starts_with('-')
-        && !token.text.chars().any(char::is_whitespace)
-        && !token.text.chars().any(|c| matches!(c, '"' | '\\' | '`' | '&' | '|' | '<' | '>' | '^' | '%' | '!') || c < '\u{20}')
+        && !token.text.contains(" -")
+        && !token.text.chars().any(forbidden)
+}
+
+fn quotable(c: char) -> bool {
+    matches!(c, '(' | ')' | '{' | '}')
 }
 
 fn suspicious(token: &str) -> bool {
     (token.starts_with('-') && token.contains(':'))
         || token.eq_ignore_ascii_case("-enc")
         || token.eq_ignore_ascii_case("-encodedcommand")
-        || token.starts_with('~')
+        || token.starts_with(['~', '='])
+        || token.contains("=~")
+        || token.contains(":~")
         || token.chars().any(|c| breakout(c) || SUSPICIOUS_CHARS.contains(&c) || lookalike(c))
 }
 
 fn lookalike(c: char) -> bool {
-    matches!(c, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{2013}' | '\u{2014}' | '\u{2015}')
+    matches!(c, '\u{2018}'..='\u{201B}' | '\u{201C}'..='\u{201E}' | '\u{2013}' | '\u{2014}' | '\u{2015}')
 }
 
 fn command_rules(commands: Option<&[String]>) -> impl Iterator<Item = (&str, Rule)> {
@@ -247,7 +256,7 @@ fn command_rules(commands: Option<&[String]>) -> impl Iterator<Item = (&str, Rul
 pub fn append_delegated_tool_rules(prompt: &mut String, access: AccessLevel, commands: Option<&[String]>) {
     prompt.push_str("\n\nAntigravity tool rules:\n\
         - Stay inside the workspace. Use the file viewer to read, `git ls-files` to list, and `git grep -n` to search. Avoid PowerShell cmdlets, `find`, `dir`, and `findstr` for these tasks.\n\
-        - Search for plain words with `git grep -n -F <word>` and avoid regular expressions. Keep these characters out of commands: ");
+        - Search for plain words with `git grep -n -F <word>` and avoid regular expressions. If the text has spaces, parentheses or braces, put all of it in one pair of double quotes, like `git grep -n -F \"fn name(\"`. Everywhere else, keep these characters out of commands: ");
     let forbidden: Vec<String> = BREAKOUT_CHARS.iter().chain(SUSPICIOUS_CHARS).map(|c| format!("`{}`", c.escape_default())).collect();
     prompt.push_str(&forbidden.join(" "));
     prompt.push_str(".\n- Run one command at a time, without pipes, chaining, or redirection.");
@@ -270,28 +279,32 @@ fn tokens(line: &str) -> Option<Vec<Token>> {
     let mut quote = None;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        if matches!(c, '\n' | '\r') || lookalike(c) {
+        if lookalike(c) || (!matches!(c, ' ' | '\t') && (c.is_whitespace() || c.is_control())) {
             return None;
         }
         if quote.is_none() && c.is_whitespace() {
             tokens.extend(current.take());
             continue;
         }
-        let word = current.get_or_insert_with(|| Token { text: String::new(), single_quoted: true });
+        let word = current.get_or_insert_with(|| Token { text: String::new(), quote: matches!(c, '\'' | '"').then_some(c) });
         match quote {
-            Some('\'') if c == '\'' && chars.next_if_eq(&'\'').is_some() => word.text.push(c),
-            Some(open) if c == open => quote = None,
+            Some('\'') if cfg!(windows) && c == '\'' && chars.next_if_eq(&'\'').is_some() => word.text.push(c),
+            Some(open) if c == open => {
+                if word.text.ends_with('\\') || chars.peek().is_some_and(|next| !next.is_whitespace()) {
+                    return None;
+                }
+                quote = None;
+            }
+            Some('\'') if c == '"' => return None,
             Some('\'') => word.text.push(c),
-            None if c == '\'' => quote = Some(c),
-            None if c == '"' => {
+            None if matches!(c, '\'' | '"') => {
+                if word.text.contains(',') { return None; }
                 quote = Some(c);
-                word.single_quoted = false;
             }
-            _ if breakout(c) => return None,
-            _ => {
-                word.text.push(c);
-                word.single_quoted = false;
-            }
+            None if c == ',' && (word.text.is_empty() || chars.peek().is_none_or(|next| next.is_whitespace())) => return None,
+            _ if c == '\\' && !cfg!(windows) => return None,
+            _ if breakout(c) && !(quote.is_some() && quotable(c)) => return None,
+            _ => word.text.push(c),
         }
     }
     tokens.extend(current);
