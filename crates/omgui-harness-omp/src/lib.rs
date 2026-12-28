@@ -1,6 +1,7 @@
 mod platform;
 pub mod account;
 mod audio;
+mod bash_colors;
 pub mod form;
 pub mod history;
 pub mod mapper;
