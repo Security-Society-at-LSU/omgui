@@ -194,7 +194,7 @@ test('discovers Cargo unit and integration targets and traces changes to referen
   write({
     [`${sample}/Cargo.toml`]: pkg,
     [`${sample}/tests/new.rs`]: '',
-    [`${sample}/tests/live.rs`]: 'const FIXTURE: &str = "fixtures/covered.json";',
+    [`${sample}/tests/live.rs`]: `const QUOTE: char = '"'; const FIXTURE: &str = "fixtures/covered.json";`,
   });
 
   const diff = drift(root, discover(root), common);
