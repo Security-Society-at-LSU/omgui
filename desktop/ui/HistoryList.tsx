@@ -1,10 +1,8 @@
 import {useFormAction} from './useFormAction';
-import {useEffect, useMemo, useState, type ReactNode} from 'react';
+import {useEffect, useState, type ReactNode} from 'react';
 import {errorMessage} from '../app/shared/errorMessage';
 import {ActionDialog} from './TileDialog';
 import {Badge, Button, HStack, Heading, List, Text, TextInput, VStack} from '@astryxdesign/core';
-
-type Pins = ReadonlySet<string> | null;
 
 export function useHistoryClock() {
   const [now, setNow] = useState(() => Date.now());
@@ -13,13 +11,6 @@ export function useHistoryClock() {
     return () => window.clearInterval(timer);
   }, []);
   return now;
-}
-
-export function useHistoryList<T>(rows: readonly T[], pins: Pins, filter: (rows: readonly T[], query: string, pins: Pins) => T[]) {
-  const [query, setQuery] = useState('');
-  const now = useHistoryClock();
-  const filtered = useMemo(() => filter(rows, query, pins), [filter, rows, query, pins]);
-  return {query, setQuery, now, filtered};
 }
 
 export function ListHeader({title, count, children, onRefresh, loading}: {
