@@ -5,8 +5,8 @@ import {
   parseProfileExportResult, parseProfileImportResult, parseProfilesSnapshot, MAX_CONTROL_ID,
   type ProfileButton, type ProfileLayout, type ProfilesSnapshot, type ProfileWindowTab,
   type ProfileCreateResult, type ProfileExportResult, type ProfileImportResult,
+  profilesRequests,
 } from './api';
-import {profilesRequests} from './wiring';
 
 const layout: ProfileLayout = {
   main: {

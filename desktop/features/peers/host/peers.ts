@@ -1,8 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import type {BrowserWindow} from 'electron';
-import {CHOSEN_FOLDER, parseFolderFileText, parsePeersFork, parsePeersScan, parsePeersSnapshot} from '../shared/api';
+import {
+  CHOSEN_FOLDER, parseFolderFileText, parsePeersFork, parsePeersScan, parsePeersSnapshot,
+  peersRequests as requests,
+} from '../shared/api';
 import {parseTranscript} from '../../transcript/shared/api';
-import {peersRequests as requests} from '../shared/wiring';
 import type {ClientHandle, DesktopHandle} from '../../../app/host/api';
 
 export interface PeersNative {

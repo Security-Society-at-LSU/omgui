@@ -1,7 +1,7 @@
 import {extensionRegistry} from '../../extensions/shared/api';
 import manifest from './extension.json';
 import type {JamLibraryRequest, JamApi} from './api';
-import {requestsFor} from '../../../app/shared/request';
+import type {Definitions} from '../../../app/shared/request';
 import {parseSessionId} from '../../../app/shared/sessionId';
 
 function configName(value: unknown): string {
@@ -26,12 +26,10 @@ function parseLibrary(value: unknown): JamLibraryRequest {
   throw new TypeError('Unknown Jam library request');
 }
 
-const request = requestsFor<JamApi>();
-
-export const jamLibraryRequest = request('jamLibrary', 2,
+export const jamLibraryRequest: Definitions<JamApi>['jamLibrary'] = [2,
   ([session, action]) => [parseSessionId(session), parseLibrary(action)],
   ([, action], hasGesture) => {
     if (action.kind !== 'list' && action.kind !== 'open') {
       extensionRegistry.requireGesture(manifest.id, 'jamLibrary', hasGesture);
     }
-  });
+  }];

@@ -20,8 +20,7 @@
     "features/theme/renderer/themeRecipes.ts",
     "features/theme/renderer/themeStore.ts",
     "features/theme/renderer/thoughtStream.ts",
-    "features/theme/renderer/wiring.ts",
-    "features/theme/shared/wiring.ts"
+    "features/theme/renderer/wiring.ts"
   ],
   "references": [
     {

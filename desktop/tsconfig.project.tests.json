@@ -243,6 +243,9 @@
       "path": "./tsconfig.project.feature.remote-shell.json"
     },
     {
+      "path": "./tsconfig.project.feature.remote-shell.contracts.json"
+    },
+    {
       "path": "./tsconfig.project.feature.session-activity.json"
     },
     {
@@ -310,6 +313,9 @@
     },
     {
       "path": "./tsconfig.project.feature.user-tiles.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.user-tiles.contracts.json"
     },
     {
       "path": "./tsconfig.project.feature.voice.json"

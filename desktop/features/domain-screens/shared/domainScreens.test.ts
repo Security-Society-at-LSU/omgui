@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {domainScreensRequests} from './wiring';
+import {domainScreensRequests, type DomainScreensApi, type WorkflowRules} from './api';
 
 const revision = 'd'.repeat(64);
 const endpoint = {id: 'lab', api: 'openai-completions', baseUrl: 'http://localhost:1234/v1', models: ['team/model']};
@@ -41,5 +41,16 @@ test('custom provider IPC refuses raw keys, commands and ambiguous credential ch
       assert.doesNotMatch(error.message, /fixture-secret/);
       return true;
     });
+  }
+});
+
+test('workflow calls keep the rules discriminant and reject undeclared fields', () => {
+  const examples: WorkflowRules[] = [{kind: 'none'}, {kind: 'external', text: 'RULES.md'}, {kind: 'handWritten', text: 'Use the reviewer.'}];
+  for (const rules of examples) {
+    const workflow = {role: 'review', models: ['team/model'], rules};
+    const args = [revision, {kind: 'save', previousRole: null, workflow}] satisfies Parameters<DomainScreensApi['workflowEdit']>;
+    assert.deepEqual(domainScreensRequests.workflowEdit.parse(args), args);
+    const invalid = {...workflow, rules: {...rules, undeclared: true}};
+    assert.throws(() => domainScreensRequests.workflowEdit.parse([revision, {...args[1], workflow: invalid}]), TypeError);
   }
 });

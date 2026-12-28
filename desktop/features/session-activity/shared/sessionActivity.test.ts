@@ -4,8 +4,8 @@ import {
   SESSION_ACTIVITY_MAX_QUESTION_LENGTH, parseAgentTranscriptPayload, parseAgentTranscriptPreview, parseBtwRecord,
   parseBtwSnapshot, parseHarnessesOverview, parseNodeId, parseRewindResult, parseSessionActivitySnapshot,
   parseSessionTreeSnapshot, type AgentSummary, type AgentDetailsView,
+  sessionActivityRequests,
 } from './api';
-import {sessionActivityRequests} from './wiring';
 
 const sessionId = '0123456789abcdef0123456789abcdef';
 

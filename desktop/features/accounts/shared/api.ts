@@ -1,4 +1,8 @@
-import {type Decoded, exactRecord, hexToken, plainRecord, flag, stringOrNull, text, oneOf, int, project} from '../../../app/shared/validation';
+import {
+  type Decoded, exactRecord, hexToken, plainRecord, flag, stringOrNull, text, oneOf, int, project,
+  nonBlankInput,
+} from '../../../app/shared/validation';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 const ACCOUNTS_MAX_URL_LENGTH = 8_192;
 
@@ -35,24 +39,14 @@ export interface AccountLoginState {
   error: string | null;
 }
 
-export interface AccountsApi {
-  accountsList(): Promise<AccountProviderEntry[]>;
-  accountsLogin(key: AccountProviderKey): Promise<AccountLoginState>;
-  accountsLoginUpdates(sessionId: string, knownSeq: number | null, waitMs: number): Promise<AccountLoginState | null>;
-  accountsLoginInput(sessionId: string, text: string): Promise<void>;
-  accountsLoginCancel(sessionId: string): Promise<void>;
-  accountsLoginOpenUrl(sessionId: string): Promise<void>;
-  accountsLoginCopyUrl(sessionId: string): Promise<void>;
-  accountsCredentials(key: AccountProviderKey): Promise<AccountCredential[]>;
-  accountsSignOut(key: AccountProviderKey, ticket: string): Promise<AccountSignOutResult>;
-}
+export type AccountsApi = ApiFor<typeof accountsRequests>;
 
 function isAccountKeyPart(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 128 &&
     !value.startsWith('.') && !/[^A-Za-z0-9._-]/.test(value);
 }
 
-export function parseAccountProviderKey(value: unknown): AccountProviderKey {
+function parseAccountProviderKey(value: unknown): AccountProviderKey {
   const key = exactRecord(value, ['harness', 'provider'], 'Invalid account provider key');
   if (!isAccountKeyPart(key.harness) || !isAccountKeyPart(key.provider)) {
     throw new TypeError('Invalid account provider key');
@@ -60,7 +54,7 @@ export function parseAccountProviderKey(value: unknown): AccountProviderKey {
   return {harness: key.harness, provider: key.provider};
 }
 
-export function parseAccountToken(value: unknown, label = 'account session ID'): string {
+function parseAccountToken(value: unknown, label = 'account session ID'): string {
   return hexToken(value, label);
 }
 
@@ -142,3 +136,40 @@ export const credentialFields = {
   detail: textField,
   active: flag,
 };
+
+export const ACCOUNTS_MAX_WAIT_MS = 30_000;
+
+const ACCOUNTS_MAX_INPUT_LENGTH = 16_384;
+
+function loginSession([id]: readonly unknown[]): [string] {
+  return [parseAccountToken(id, 'login session ID')];
+}
+
+export const accountsRequests = defineRequests({
+  accountsList: request<AccountProviderEntry[]>(0, () => []),
+  accountsLogin: request<AccountLoginState, [key: AccountProviderKey]>(1, ([key]) => [parseAccountProviderKey(key)]),
+  accountsLoginUpdates: request<AccountLoginState | null, [sessionId: string, knownSeq: number | null, waitMs: number]>(3,
+    ([sessionId, knownSeq, waitMs]) => [
+    parseAccountToken(sessionId, 'login session ID'),
+    knownSeq === null ? null : int(knownSeq, 0, 0xffff_ffff, 'account login sequence'),
+    int(waitMs, 0, ACCOUNTS_MAX_WAIT_MS, 'account login wait timeout'),
+  ]),
+  accountsLoginInput: request<void, [sessionId: string, text: string]>(2, ([sessionId, text]) => [
+    parseAccountToken(sessionId, 'login session ID'),
+    nonBlankInput(text, ACCOUNTS_MAX_INPUT_LENGTH, 'account login input'),
+  ]),
+  accountsLoginCancel: request<void, [sessionId: string]>(1, loginSession),
+  accountsLoginOpenUrl: request<void, [sessionId: string]>(1, loginSession),
+  accountsLoginCopyUrl: request<void, [sessionId: string]>(1, loginSession),
+  accountsCredentials: request<AccountCredential[], [key: AccountProviderKey]>(1, ([key]) => [parseAccountProviderKey(key)]),
+  accountsSignOut: request<AccountSignOutResult, [key: AccountProviderKey, ticket: string]>(2, ([key, ticket]) => [
+    parseAccountProviderKey(key),
+    parseAccountToken(ticket, 'sign-out ticket'),
+  ]),
+}, {
+  activation: {
+    accountsLoginOpenUrl: 'Opening a sign-in link in your browser requires a user gesture.',
+    accountsLoginCopyUrl: 'Copying a sign-in link requires a user gesture.',
+    accountsSignOut: 'Signing out requires a user gesture.',
+  },
+});

@@ -1,3 +1,6 @@
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
+import {parseSessionId} from '../../../app/shared/sessionId';
+
 export type UsageMode = 'history' | 'live';
 
 export interface UsageLimit {
@@ -43,8 +46,20 @@ export interface SessionUsage {
   tokens: SessionUsageMetric;
 }
 
-export interface UsageApi {
-  usageReport(mode: UsageMode, refresh: boolean): Promise<UsageReport>;
-  usageRedeemReset(target: string): Promise<void>;
-  sessionUsage(id: string): Promise<SessionUsage>;
-}
+export type UsageApi = ApiFor<typeof usageRequests>;
+
+export const usageRequests = defineRequests({
+  usageReport: request<UsageReport, [mode: UsageMode, refresh: boolean]>(2, ([mode, refresh]) => {
+    if ((mode !== 'history' && mode !== 'live') || typeof refresh !== 'boolean') {
+      throw new TypeError('Invalid usage request');
+    }
+    return [mode, refresh];
+  }),
+  usageRedeemReset: request<void, [target: string]>(1, ([target]) => {
+    if (typeof target !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(target)) {
+      throw new TypeError('Invalid usage reset ticket');
+    }
+    return [target];
+  }),
+  sessionUsage: request<SessionUsage, [id: string]>(1, ([id]) => [parseSessionId(id)]),
+});

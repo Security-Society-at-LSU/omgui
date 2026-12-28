@@ -1,15 +1,7 @@
 import {
-  type ManagedUpdateProduct, type UpdateChannel, type UpdateGateReport, type UpdateProduct, updateProductNames,
-  type UpdatesOverview,
+  type UpdateGateReport, type UpdateProduct,
+  updateProductNames, type UpdatesOverview, isManagedUpdateProduct, isUpdateChannel,
 } from './api';
-
-export function isManagedUpdateProduct(value: unknown): value is ManagedUpdateProduct {
-  return value === 'app' || value === 'omp' || value === 'claude' || value === 'codex' || value === 'agy';
-}
-
-export function isUpdateChannel(value: unknown): value is UpdateChannel {
-  return value === 'stable' || value === 'nightly';
-}
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

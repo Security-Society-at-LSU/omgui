@@ -1,5 +1,5 @@
 import type {DesktopHandle} from '../../../app/host/api';
-import {filesRequests as requests} from '../shared/wiring';
+import {filesRequests as requests} from '../shared/api';
 import {listProjectFiles, readProjectFile, searchProjectFiles, type ProjectFilesNative} from './projectFiles';
 
 export type {ProjectFilesNative};

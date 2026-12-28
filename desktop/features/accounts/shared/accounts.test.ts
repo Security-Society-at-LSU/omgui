@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {
-  ACCOUNTS_MAX_WAIT_MS, parseAccountCredentials, parseAccountProviders, parseAccountSignOutResult,
-  parseNativeLoginState,
-} from './accounts';
-import {accountsRequests} from './wiring';
-import {isSafeHttpUrl} from './api';
+import {parseAccountCredentials, parseAccountProviders, parseAccountSignOutResult, parseNativeLoginState} from './accounts';
+import {ACCOUNTS_MAX_WAIT_MS, accountsRequests, isSafeHttpUrl} from './api';
 
 const sessionId = '0123456789abcdef0123456789abcdef';
 const ticket = 'fedcba9876543210fedcba9876543210';

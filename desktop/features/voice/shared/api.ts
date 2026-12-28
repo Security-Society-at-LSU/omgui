@@ -1,4 +1,6 @@
-import {nullableString} from '../../../app/shared/validation';
+import {nullableString, hexToken} from '../../../app/shared/validation';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
+import {parseSessionId} from '../../../app/shared/sessionId';
 
 const phases = ['connecting', 'listening', 'working', 'speaking', 'muted', 'error', 'stopping', 'ended'] as const;
 export type VoicePhase = typeof phases[number];
@@ -23,13 +25,7 @@ export interface VoiceStatus {
   error: string | null;
 }
 
-export interface VoiceApi {
-  voiceAvailable(session: string): Promise<boolean>;
-  voiceStart(session: string, token: string, sdpOffer?: string): Promise<void>;
-  voiceStatus(session: string, token: string): Promise<VoiceStatus | null>;
-  voiceMute(session: string, token: string, muted: boolean): Promise<void>;
-  voiceStop(session: string, token: string): Promise<VoiceStatus | null>;
-}
+export type VoiceApi = ApiFor<typeof voiceRequests>;
 
 function isStatus(value: unknown): value is VoiceStatus {
   if (!value || typeof value !== 'object') return false;
@@ -58,3 +54,31 @@ export function parseVoiceStatus(raw: string | null | undefined): VoiceStatus | 
   if (!isStatus(value)) throw new TypeError('Invalid live voice status');
   return value;
 }
+
+function scope([session, token]: readonly unknown[]): [session: string, token: string] {
+  const id = hexToken(token, 'live voice token');
+  return [parseSessionId(session), id];
+}
+
+export const voiceRequests = defineRequests({
+  voiceAvailable: request<boolean, [session: string]>(1, ([session]) => [parseSessionId(session)]),
+  voiceStart: request<void, [session: string, token: string, sdpOffer?: string]>(null, (args) => {
+    if (args.length === 2) return scope(args);
+    const offer = args[2];
+    if (args.length !== 3 || typeof offer !== 'string' || offer.length > 65536 || !offer.startsWith('v=0\r\n')) {
+      throw new TypeError('Invalid live voice offer');
+    }
+    return [...scope(args), offer];
+  }),
+  voiceStatus: request<VoiceStatus | null, [session: string, token: string]>(2, scope),
+  voiceMute: request<void, [session: string, token: string, muted: boolean]>(3, args => {
+    const muted = args[2];
+    if (typeof muted !== 'boolean') throw new TypeError('Invalid live voice mute state');
+    return [...scope(args), muted];
+  }),
+  voiceStop: request<VoiceStatus | null, [session: string, token: string]>(2, scope),
+}, {
+  activation: {
+    voiceStart: 'Starting live voice requires a user gesture.',
+  },
+});

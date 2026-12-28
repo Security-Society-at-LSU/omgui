@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Request} from '../../../app/shared/request';
-import {remoteShellRequests} from '../shared/wiring';
+import {remoteShellRequests} from '../shared/api';
 import {registerRemoteShell, type RemoteShellNative} from './remoteShell';
 
 function harness(open: () => Promise<string>) {

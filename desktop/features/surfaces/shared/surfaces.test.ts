@@ -3,8 +3,8 @@ import {test} from 'node:test';
 import {
   parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfaceInput, parseSurfacePreview,
   parseSurfacePreviewTarget, parseSurfaceUrl, parseSurfacesSnapshot, type SurfaceOffer, type SurfaceButton,
+  surfacesRequests,
 } from './api';
-import {surfacesRequests} from './wiring';
 
 const entry = {
   uri: 'surface://docs/1', name: 'report.pdf', server: 'docs', mode: 'document', width: 612, height: 792,

@@ -1,4 +1,5 @@
 import {fitsUtf8, record, exactRecord as hasExactKeys, utf8Length, utf8Text} from '../../../app/shared/validation';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 export type ProfilePlace = 'topbar' | 'composer' | 'tile';
 export type ProfileOrigin = 'local' | 'imported';
@@ -84,24 +85,7 @@ export interface PreparedButton {
   shellCwd: string | null;
 }
 
-export interface ProfilesApi {
-  profilesSnapshot(): Promise<ProfilesSnapshot>;
-  profilesSwitch(slug: string): Promise<ProfilesSnapshot>;
-  profilesCreate(input: CreateProfileInput): Promise<ProfileCreateResult>;
-  profilesRename(slug: string, name: string): Promise<ProfilesSnapshot>;
-  profilesDelete(slug: string): Promise<ProfilesSnapshot>;
-  profilesSaveLayout(slug: string, layout: ProfileLayout): Promise<ProfilesSnapshot>;
-  profilesExport(slug: string): Promise<ProfileExportResult | null>;
-  profilesImport(): Promise<ProfileImportResult | null>;
-  profilesOpenFolder(): Promise<void>;
-  profilesSaveButton(input: SaveButtonInput): Promise<ProfilesSnapshot>;
-  profilesDeleteButton(id: string): Promise<ProfilesSnapshot>;
-  profilesSaveBar(input: BarEditInput): Promise<ProfilesSnapshot>;
-  profilesPrepareButton(slug: string, id: string, context: ProfileButtonContext): Promise<PreparedButton>;
-  profilesConfirmButton(planId: string): Promise<PreparedButton>;
-  profilesRunButtonShell(planId: string, index: number): Promise<string | null>;
-  profilesFinishButton(planId: string): Promise<void>;
-}
+export type ProfilesApi = ApiFor<typeof profilesRequests>;
 
 const RESERVED_SLUGS = new Set([
   'con', 'prn', 'aux', 'nul',
@@ -162,24 +146,24 @@ const MAX_NAME_BYTES = 256;
 const MAX_TOOLTIP_BYTES = 512;
 const MAX_LAYOUT_DEPTH = 64;
 const MAX_LAYOUT_TILES = 64;
-export const MAX_ACTIONS = 64;
+const MAX_ACTIONS = 64;
 const MAX_ACTION_BYTES = 64 * 1024;
 const MAX_PLAN_PATH_BYTES = 4096;
 const MAX_CONTEXT_TEXT_BYTES = 512;
 const MAX_CONTEXT_SESSION_BYTES = 256;
 const PLAN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
-export function parseProfileSlug(value: unknown): string {
+function parseProfileSlug(value: unknown): string {
   if (!isValidProfileSlug(value)) throw new TypeError('Invalid profile slug');
   return value;
 }
 
-export function parsePlanId(value: unknown): string {
+function parsePlanId(value: unknown): string {
   if (typeof value !== 'string' || !PLAN_ID_RE.test(value)) throw new TypeError('Invalid button run ID');
   return value;
 }
 
-export function parseControlId(value: unknown, kind: string): string {
+function parseControlId(value: unknown, kind: string): string {
   if (!isValidControlId(value)) throw new TypeError(`Invalid ${kind} ID`);
   return value;
 }
@@ -191,7 +175,7 @@ function parseSingleLineText(value: unknown, maxBytes: number, label: string): s
   return value;
 }
 
-export function parseProfileName(value: unknown): string {
+function parseProfileName(value: unknown): string {
   const text = parseSingleLineText(value, MAX_NAME_BYTES, 'profile name').trim();
   if (!text) throw new TypeError('Profile name must not be empty');
   return text;
@@ -212,7 +196,7 @@ function parseOptionalSingleLine(value: unknown, maxBytes: number, label: string
   return trimmed || null;
 }
 
-export function parsePlace(value: unknown): ProfilePlace {
+function parsePlace(value: unknown): ProfilePlace {
   if (value === 'topbar' || value === 'composer' || value === 'tile') return value;
   throw new TypeError('Invalid bar placement');
 }
@@ -304,7 +288,7 @@ export function parseProfileLayout(value: unknown) {
   return {main: parsedMain, hidden: parsedHidden, windows: parsedWindows};
 }
 
-export function parseButton(value: unknown, stored: boolean) {
+function parseButton(value: unknown, stored: boolean) {
   const raw = hasExactKeys(
     value,
     ['id', 'label', 'icon', 'tooltip', 'keys', 'iconOnly', 'actions', 'legacy'],
@@ -463,3 +447,77 @@ export function parsePreparedButton(raw: unknown): PreparedButton {
     shellCwd,
   };
 }
+
+function parseCreateProfileInput(value: unknown): CreateProfileInput {
+  const obj = hasExactKeys(value, ['name', 'sourceSlug', 'chatFirstPreview'], 'Invalid create profile input', 'layout');
+  if (typeof obj.chatFirstPreview !== 'boolean') throw new TypeError('Invalid chat-first preview flag');
+  const result: CreateProfileInput = {
+    name: parseProfileName(obj.name),
+    sourceSlug: parseProfileSlug(obj.sourceSlug),
+    chatFirstPreview: obj.chatFirstPreview,
+  };
+  if (obj.layout !== undefined) result.layout = parseProfileLayout(obj.layout);
+  return result;
+}
+
+function parseSaveButtonInput(value: unknown): SaveButtonInput {
+  const {previousId, button, bars} = hasExactKeys(value, ['previousId', 'button', 'bars'], 'Invalid button edit');
+  if (!Array.isArray(bars) || bars.length > 64) throw new TypeError('Invalid bar membership');
+  return {
+    previousId: previousId === null ? null : parseControlId(previousId, 'button'),
+    button: parseButton(button, false),
+    bars: bars.map(bar => parseControlId(bar, 'bar')),
+  };
+}
+
+function parseBarEditInput(value: unknown): BarEditInput {
+  const obj = record(value, 'bar edit');
+  if (obj.kind === 'remove') {
+    const {id} = hasExactKeys(obj, ['kind', 'id'], 'Invalid bar removal');
+    return {kind: 'remove', id: parseControlId(id, 'bar')};
+  }
+  if (obj.kind === 'add' || obj.kind === 'move') {
+    const {kind, id, place} = hasExactKeys(obj, ['kind', 'id', 'place'], 'Invalid bar edit');
+    return {kind: kind as 'add' | 'move', id: parseControlId(id, 'bar'), place: parsePlace(place)};
+  }
+  throw new TypeError('Invalid bar edit');
+}
+
+function parseActionIndex(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value >= MAX_ACTIONS) {
+    throw new TypeError('Invalid button action index');
+  }
+  return value;
+}
+
+export const profilesRequests = defineRequests({
+  profilesSnapshot: request<ProfilesSnapshot>(0, () => []),
+  profilesSwitch: request<ProfilesSnapshot, [slug: string]>(1, ([slug]) => [parseProfileSlug(slug)]),
+  profilesCreate: request<ProfileCreateResult, [input: CreateProfileInput]>(1, ([input]) => [parseCreateProfileInput(input)]),
+  profilesRename: request<ProfilesSnapshot, [slug: string, name: string]>(2, ([slug, name]) => [parseProfileSlug(slug), parseProfileName(name)]),
+  profilesDelete: request<ProfilesSnapshot, [slug: string]>(1, ([slug]) => [parseProfileSlug(slug)]),
+  profilesSaveLayout: request<ProfilesSnapshot, [slug: string, layout: ProfileLayout]>(2,
+    ([slug, layout]) => [parseProfileSlug(slug), parseProfileLayout(layout)]),
+  profilesExport: request<ProfileExportResult | null, [slug: string]>(1, ([slug]) => [parseProfileSlug(slug)]),
+  profilesImport: request<ProfileImportResult | null>(0, () => []),
+  profilesOpenFolder: request<void>(0, () => []),
+  profilesSaveButton: request<ProfilesSnapshot, [input: SaveButtonInput]>(1, ([input]) => [parseSaveButtonInput(input)]),
+  profilesDeleteButton: request<ProfilesSnapshot, [id: string]>(1, ([id]) => [parseControlId(id, 'button')]),
+  profilesSaveBar: request<ProfilesSnapshot, [input: BarEditInput]>(1, ([input]) => [parseBarEditInput(input)]),
+  profilesPrepareButton: request<PreparedButton, [slug: string, id: string, context: ProfileButtonContext]>(3, ([slug, id, context]) => [
+    parseProfileSlug(slug), parseControlId(id, 'button'), parseProfileButtonContext(context),
+  ]),
+  profilesConfirmButton: request<PreparedButton, [planId: string]>(1, ([planId]) => [parsePlanId(planId)]),
+  profilesRunButtonShell: request<string | null, [planId: string, index: number]>(2, ([planId, index]) => [
+    parsePlanId(planId), parseActionIndex(index),
+  ]),
+  profilesFinishButton: request<void, [planId: string]>(1, ([planId]) => [parsePlanId(planId)]),
+}, {
+  gesture: {
+    profilesExport: 'Exporting a profile requires a user gesture.',
+    profilesImport: 'Importing a profile requires a user gesture.',
+    profilesOpenFolder: 'Opening the profile folder requires a user gesture.',
+    profilesDelete: 'Deleting a profile requires a user gesture.',
+    profilesPrepareButton: 'Running a profile button requires a user gesture.',
+  },
+});

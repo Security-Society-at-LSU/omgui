@@ -1,5 +1,5 @@
 import type {ClientHandle} from '../../../app/host/api';
-import {terminalRequests as requests} from '../shared/wiring';
+import {terminalRequests as requests} from '../shared/api';
 import {ProjectTerminalHost} from './projectTerminal';
 
 type ResolveRoot = (session: string, project: string) => Promise<string>;

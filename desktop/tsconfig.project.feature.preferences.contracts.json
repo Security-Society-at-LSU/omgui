@@ -4,5 +4,9 @@
     "features/preferences/renderer/api.ts",
     "features/preferences/shared/api.ts"
   ],
-  "references": []
+  "references": [
+    {
+      "path": "./tsconfig.project.shared.json"
+    }
+  ]
 }

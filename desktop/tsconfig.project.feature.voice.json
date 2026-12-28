@@ -14,8 +14,7 @@
     "features/voice/renderer/liveVoiceTranscript.ts",
     "features/voice/renderer/slots.ts",
     "features/voice/renderer/voicePeer.ts",
-    "features/voice/renderer/wiring.ts",
-    "features/voice/shared/wiring.ts"
+    "features/voice/renderer/wiring.ts"
   ],
   "references": [
     {

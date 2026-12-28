@@ -13,8 +13,7 @@
     "features/profiles/renderer/client.ts",
     "features/profiles/renderer/profilesModel.ts",
     "features/profiles/renderer/profilesStore.ts",
-    "features/profiles/renderer/wiring.ts",
-    "features/profiles/shared/wiring.ts"
+    "features/profiles/renderer/wiring.ts"
   ],
   "references": [
     {

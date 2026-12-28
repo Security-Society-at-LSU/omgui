@@ -1,4 +1,7 @@
-import type {RemoteShellKey, RemoteShellState, RemoteShellOverview, RemoteShellRead} from './api';
+import {
+  type RemoteShellKey, type RemoteShellState, type RemoteShellOverview, type RemoteShellRead,
+  parseNativeId, parseHostName,
+} from './api';
 import {type Json, text, record, isInt} from '../../../app/shared/validation';
 
 export const REMOTE_SHELL_POLL_MS = 200;
@@ -17,18 +20,6 @@ const states: readonly RemoteShellState[] = ['connecting', 'running', 'exited', 
 function shellStatus(row: Json): {state: RemoteShellState; message: string | null} {
   if (!states.includes(row.state as RemoteShellState)) throw new TypeError('Invalid remote shell state');
   return {state: row.state as RemoteShellState, message: row.message == null ? null : text(row.message, 'remote shell message')};
-}
-
-export function parseNativeId(value: unknown, label = 'remote shell id'): string {
-  if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value)) throw new TypeError(`Invalid ${label}`);
-  return value;
-}
-
-export function parseHostName(value: unknown): string {
-  if (typeof value !== 'string' || !value || value.length > 255 || /[\s\u0000-\u001f\u007f/\\]/.test(value)) {
-    throw new TypeError('Invalid remote host');
-  }
-  return value;
 }
 
 export function parseRemoteShellOverview(json: string): RemoteShellOverview {

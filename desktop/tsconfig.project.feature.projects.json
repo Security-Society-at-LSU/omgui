@@ -14,8 +14,7 @@
     "features/projects/renderer/client.ts",
     "features/projects/renderer/projectsScreenModel.ts",
     "features/projects/renderer/wiring.ts",
-    "features/projects/shared/projects.ts",
-    "features/projects/shared/wiring.ts"
+    "features/projects/shared/projects.ts"
   ],
   "references": [
     {

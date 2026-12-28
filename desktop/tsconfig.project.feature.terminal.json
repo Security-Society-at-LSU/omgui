@@ -12,8 +12,7 @@
     "features/terminal/host/wiring.ts",
     "features/terminal/renderer/TerminalPanel.tsx",
     "features/terminal/renderer/client.ts",
-    "features/terminal/renderer/wiring.ts",
-    "features/terminal/shared/wiring.ts"
+    "features/terminal/renderer/wiring.ts"
   ],
   "references": [
     {

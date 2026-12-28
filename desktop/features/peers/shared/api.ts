@@ -1,6 +1,7 @@
 import {text, int, type Json, record, flag, isInt} from '../../../app/shared/validation';
 import {parseSessionId} from '../../../app/shared/sessionId';
 import type {Transcript} from '../../transcript/shared/api';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 type Tone = 'ok' | 'warn' | 'danger' | 'faint';
 export interface StatusLine { text: string; tone: Tone }
@@ -45,39 +46,7 @@ export interface GrantRequest {
   sshConfirmed: boolean;
 }
 
-export interface PeersApi {
-  peersSnapshot(): Promise<PeersSnapshot>;
-  peersCheckPresence(): Promise<PeersSnapshot>;
-  peersRestartNode(): Promise<PeersSnapshot>;
-  peersAddPeer(key: string, address: string): Promise<PeersSnapshot>;
-  peersAddNearby(key: string): Promise<PeersSnapshot>;
-  peersRenamePeer(key: string, name: string): Promise<PeersSnapshot>;
-  peersRemovePeer(key: string): Promise<PeersSnapshot>;
-  peersCopyKey(key: string): Promise<void>;
-  peersChooseFolder(): Promise<{token: string; folder: string} | null>;
-  peersIssueGrant(grant: GrantRequest): Promise<PeersSnapshot>;
-  peersRenewGrant(id: string): Promise<PeersSnapshot>;
-  peersRevokeGrant(id: string): Promise<PeersSnapshot>;
-  peersScanTailnet(): Promise<{found: number; snapshot: PeersSnapshot}>;
-  peersSetTailscaleMode(mode: TailscaleMode): Promise<PeersSnapshot>;
-  peersSaveTailscaleSettings(hostname: string, sshRouting: boolean): Promise<PeersSnapshot>;
-  peersSubmitTailscaleAuthKey(authKey: string): Promise<PeersSnapshot>;
-  peersTailscaleLogout(): Promise<PeersSnapshot>;
-  peersOpenTailscaleLogin(): Promise<void>;
-  peersCopyTailscaleLogin(): Promise<void>;
-  peersOpenFolder(peer: string, folder: string): Promise<PeersSnapshot>;
-  peersListFolder(screen: string, path: string): Promise<PeersSnapshot>;
-  peersOpenFolderFile(screen: string, path: string): Promise<PeersSnapshot>;
-  peersFolderFileText(screen: string, path: string): Promise<string | null>;
-  peersSaveFolderFile(screen: string, path: string, content: string): Promise<PeersSnapshot>;
-  peersCloseFolderFile(screen: string): Promise<PeersSnapshot>;
-  peersCloseScreen(screen: string): Promise<PeersSnapshot>;
-  peersOpenRemoteSession(peer: string, session: string): Promise<PeersSnapshot>;
-  peersRemoteTranscript(screen: string): Promise<Transcript>;
-  peersSendRemotePrompt(screen: string, text: string): Promise<void>;
-  peersAnswerRemoteDecision(screen: string, decision: string, values: string[], reason: string): Promise<void>;
-  peersForkRemoteSession(peer: string, session: string): Promise<{sessionId: string; snapshot: PeersSnapshot}>;
-}
+export type PeersApi = ApiFor<typeof peersRequests>;
 
 const peerActions = [
   'peersChooseFolder', 'peersIssueGrant', 'peersRenewGrant', 'peersRevokeGrant', 'peersRemovePeer',
@@ -90,10 +59,10 @@ export const peerGestures = {peers: peerActions} as const;
 export const PEERS_REFRESH_MS = 2_000;
 export const REMOTE_SESSION_REFRESH_MS = 1_000;
 
-export const MAX_TEXT = 4_096;
+const MAX_TEXT = 4_096;
 const MAX_ROWS = 4_096;
-export const MAX_KEY = 128;
-export const MAX_FILE_TEXT = 16 * 1024 * 1024;
+const MAX_KEY = 128;
+const MAX_FILE_TEXT = 16 * 1024 * 1024;
 export const MAX_GRANT_HOURS = 24 * 365 * 10;
 export const PERMISSIONS: readonly Permission[] = ['view', 'suggest', 'drive', 'fork'];
 
@@ -107,7 +76,7 @@ function count(value: unknown, label: string): number {
   return int(value, 0, Number.MAX_SAFE_INTEGER, label);
 }
 
-export function oneOf<T extends string>(value: unknown, options: readonly T[], label: string): T {
+function oneOf<T extends string>(value: unknown, options: readonly T[], label: string): T {
   if (!options.includes(value as T)) throw new TypeError(`Invalid ${label}`);
   return value as T;
 }
@@ -200,7 +169,7 @@ function parseScreen(value: unknown): PeersScreen {
   }
 }
 
-export function screenId(value: unknown, label = 'Peers screen'): string {
+function screenId(value: unknown, label = 'Peers screen'): string {
   if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value)) throw new TypeError(`Invalid ${label}`);
   return value;
 }
@@ -272,7 +241,7 @@ export function parseFolderFileText(value: unknown): string | null {
   return value === null || value === undefined ? null : text(value, 'file text', MAX_FILE_TEXT);
 }
 
-export function arg(value: unknown, label: string, max: number, {empty = false, trim = false} = {}): string {
+function arg(value: unknown, label: string, max: number, {empty = false, trim = false} = {}): string {
   if (typeof value !== 'string' || value.length > max || /[\u0000-\u001f\u007f]/.test(value) ||
       (!empty && !(trim ? value.trim() : value))) {
     throw new TypeError(`Invalid ${label}`);
@@ -316,3 +285,83 @@ export function parseGrantRequest(value: unknown): GrantRequest {
     sshConfirmed: flag(grant.sshConfirmed, 'SSH confirmation'),
   };
 }
+
+function grantId(value: unknown): string {
+  const id = arg(value, 'grant id', MAX_KEY);
+  if (/\s/.test(id)) throw new TypeError('Invalid grant id');
+  return id;
+}
+
+const none = (): [] => [];
+
+export const peersRequests = defineRequests({
+  peersSnapshot: request<PeersSnapshot>(0, none),
+  peersCheckPresence: request<PeersSnapshot>(0, none),
+  peersRestartNode: request<PeersSnapshot>(0, none),
+  peersAddPeer: request<PeersSnapshot, [key: string, address: string]>(2, ([key, address]) =>
+    [parsePeerKey(key), arg(address, 'address', 512, {empty: true})]),
+  peersAddNearby: request<PeersSnapshot, [key: string]>(1, ([key]) => [parsePeerKey(key)]),
+  peersRenamePeer: request<PeersSnapshot, [key: string, name: string]>(2, ([key, name]) =>
+    [parsePeerKey(key), arg(name, 'peer name', 128, {trim: true})]),
+  peersRemovePeer: request<PeersSnapshot, [key: string]>(1, ([key]) => [parsePeerKey(key)]),
+  peersCopyKey: request<void, [key: string]>(1, ([key]) => [parsePeerKey(key)]),
+  peersChooseFolder: request<{token: string; folder: string} | null>(0, none),
+  peersIssueGrant: request<PeersSnapshot, [grant: GrantRequest]>(1, ([grant]) => [parseGrantRequest(grant)]),
+  peersRenewGrant: request<PeersSnapshot, [id: string]>(1, ([id]) => [grantId(id)]),
+  peersRevokeGrant: request<PeersSnapshot, [id: string]>(1, ([id]) => [grantId(id)]),
+  peersScanTailnet: request<{found: number; snapshot: PeersSnapshot}>(0, none),
+  peersSetTailscaleMode: request<PeersSnapshot, [mode: TailscaleMode]>(1, ([mode]) =>
+    [oneOf(mode, ['off', 'system', 'builtin'] as const, 'Tailscale mode')]),
+  peersSaveTailscaleSettings: request<PeersSnapshot, [hostname: string, sshRouting: boolean]>(2, ([hostname, sshRouting]) =>
+    [arg(hostname, 'Tailscale hostname', 63, {empty: true}), flag(sshRouting, 'Tailscale SSH routing')]),
+  peersSubmitTailscaleAuthKey: request<PeersSnapshot, [authKey: string]>(1, ([key]) =>
+    [arg(key, 'Tailscale auth key', 512, {trim: true})]),
+  peersTailscaleLogout: request<PeersSnapshot>(0, none),
+  peersOpenTailscaleLogin: request<void>(0, none),
+  peersCopyTailscaleLogin: request<void>(0, none),
+  peersOpenFolder: request<PeersSnapshot, [peer: string, folder: string]>(2, ([peer, folder]) =>
+    [parsePeerKey(peer), arg(folder, 'shared folder', MAX_TEXT)]),
+  peersListFolder: request<PeersSnapshot, [screen: string, path: string]>(2, ([screen, path]) =>
+    [screenId(screen, 'folder screen'), parseFolderPath(path)]),
+  peersOpenFolderFile: request<PeersSnapshot, [screen: string, path: string]>(2, ([screen, path]) =>
+    [screenId(screen, 'folder screen'), parseFolderPath(path, {file: true})]),
+  peersFolderFileText: request<string | null, [screen: string, path: string]>(2, ([screen, path]) =>
+    [screenId(screen, 'folder screen'), parseFolderPath(path, {file: true})]),
+  peersSaveFolderFile: request<PeersSnapshot, [screen: string, path: string, content: string]>(3, ([screen, path, content]) => {
+    if (typeof content !== 'string' || content.length > MAX_FILE_TEXT) throw new TypeError('Invalid file content');
+    return [screenId(screen, 'folder screen'), parseFolderPath(path, {file: true}), content];
+  }),
+  peersCloseFolderFile: request<PeersSnapshot, [screen: string]>(1, ([screen]) => [screenId(screen, 'folder screen')]),
+  peersCloseScreen: request<PeersSnapshot, [screen: string]>(1, ([screen]) => [screenId(screen)]),
+  peersOpenRemoteSession: request<PeersSnapshot, [peer: string, session: string]>(2, ([peer, session]) =>
+    [parsePeerKey(peer), arg(session, 'remote session', 256)]),
+  peersRemoteTranscript: request<Transcript, [screen: string]>(1, ([screen]) => [screenId(screen, 'remote screen')]),
+  peersSendRemotePrompt: request<void, [screen: string, text: string]>(2, ([screen, text]) => {
+    if (typeof text !== 'string' || !text.trim() || text.length > 256 * 1024) throw new TypeError('Enter a message to send');
+    return [screenId(screen, 'remote screen'), text];
+  }),
+  peersAnswerRemoteDecision: request<void, [screen: string, decision: string, values: string[], reason: string]>(4,
+    ([screen, decision, values, reason]) => {
+    if (!Array.isArray(values) || values.length > 64) throw new TypeError('Invalid answer');
+    if (typeof reason !== 'string' || reason.length > 64 * 1024) throw new TypeError('Invalid answer');
+    return [screenId(screen, 'remote screen'), arg(decision, 'decision', MAX_KEY), values.map(value => text(value, 'answer', 64 * 1024)), reason];
+  }),
+  peersForkRemoteSession: request<{sessionId: string; snapshot: PeersSnapshot}, [peer: string, session: string]>(2, ([peer, session]) =>
+    [parsePeerKey(peer), arg(session, 'remote session', 256)]),
+}, {
+  gesture: {
+    peersChooseFolder: 'Choosing a folder to share requires a user gesture.',
+    peersIssueGrant: 'Creating a grant requires a user gesture.',
+    peersRenewGrant: 'Renewing a grant requires a user gesture.',
+    peersRevokeGrant: 'Revoking a grant requires a user gesture.',
+    peersRemovePeer: 'Removing a peer requires a user gesture.',
+    peersCopyKey: 'Copying a peer key requires a user gesture.',
+    peersSubmitTailscaleAuthKey: 'Signing in to Tailscale requires a user gesture.',
+    peersTailscaleLogout: 'Signing out of Tailscale requires a user gesture.',
+    peersOpenTailscaleLogin: 'Opening the Tailscale sign-in link requires a user gesture.',
+    peersCopyTailscaleLogin: 'Copying the Tailscale sign-in link requires a user gesture.',
+    peersSaveFolderFile: "Saving a file on a peer requires a user gesture.",
+    peersSendRemotePrompt: "Prompting a peer's session requires a user gesture.",
+    peersAnswerRemoteDecision: "Answering a peer's decision requires a user gesture.",
+  },
+});

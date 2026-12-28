@@ -3,8 +3,8 @@ import {useSlots} from './slots';
 import {useEffect, useRef, useState} from 'react';
 import {Button, HStack, Selector, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand} from '../../terminal/shared/api';
-import {parseNativeId, REMOTE_SHELL_POLL_MS, REMOTE_SHELL_STATE_MS} from '../shared/remoteShell';
-import type {RemoteHostKey, RemoteShellOverview, RemoteShellRead} from '../shared/api';
+import {REMOTE_SHELL_POLL_MS, REMOTE_SHELL_STATE_MS} from '../shared/remoteShell';
+import {parseNativeId, type RemoteHostKey, type RemoteShellOverview, type RemoteShellRead} from '../shared/api';
 import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
 
@@ -182,4 +182,3 @@ export function RemoteShellPanel() {
       </>}
   </VStack>;
 }
-

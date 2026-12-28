@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {
-  parseHostName, parseNativeId, parseRemoteShellOverview, parseRemoteShellRead, REMOTE_SHELL_KEYS,
-} from './remoteShell';
+import {parseRemoteShellOverview, parseRemoteShellRead, REMOTE_SHELL_KEYS} from './remoteShell';
+import {parseHostName, parseNativeId} from './api';
 
 const overview = {
   hosts: ['build-box', 'relay.example'],

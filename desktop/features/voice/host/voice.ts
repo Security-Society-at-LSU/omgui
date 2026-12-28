@@ -1,7 +1,6 @@
 import type {VoiceNative} from './api';
 import type {BrowserWindow, WebContents} from 'electron';
-import {parseVoiceStatus, type VoiceStatus} from '../shared/api';
-import {voiceRequests} from '../shared/wiring';
+import {parseVoiceStatus, type VoiceStatus, voiceRequests} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 interface Owner {

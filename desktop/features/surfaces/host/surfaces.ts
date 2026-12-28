@@ -2,9 +2,8 @@ import type {BrowserWindow} from 'electron';
 import {extname} from 'node:path';
 import {
   parseSurfaceDocument, parseSurfaceEntry, parseSurfaceFrame, parseSurfacePreview, parseSurfacesSnapshot,
-  SURFACE_HTML_EXTENSIONS,
+  SURFACE_HTML_EXTENSIONS, surfacesRequests,
 } from '../shared/api';
-import {surfacesRequests} from '../shared/wiring';
 import type {DesktopHandle} from '../../../app/host/api';
 
 interface NativeSurfaceFrame {

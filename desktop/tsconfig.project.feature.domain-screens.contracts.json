@@ -6,6 +6,9 @@
   "references": [
     {
       "path": "./tsconfig.project.feature.session-controls.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.shared.json"
     }
   ]
 }

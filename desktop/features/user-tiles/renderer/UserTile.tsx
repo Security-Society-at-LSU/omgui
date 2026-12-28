@@ -5,8 +5,10 @@ import {useSlots} from './slots';
 import {preview, workerHost} from './workerHost';
 import {Button, List, ListItem, Stack, Text, TextInput, VStack, type SpacingStep} from '@astryxdesign/core';
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance} from '../shared/api';
-import {fitsTileEventBudget} from '../shared/tileEvent';
+import {
+  MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance,
+  fitsTileEventBudget,
+} from '../shared/api';
 import './userTile.css';
 
 type View = {node: TileNode} | {error: string};

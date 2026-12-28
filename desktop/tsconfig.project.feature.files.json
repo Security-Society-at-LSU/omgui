@@ -11,8 +11,7 @@
     "features/files/renderer/FilesPanel.tsx",
     "features/files/renderer/ProjectFileLink.tsx",
     "features/files/renderer/client.ts",
-    "features/files/renderer/wiring.ts",
-    "features/files/shared/wiring.ts"
+    "features/files/renderer/wiring.ts"
   ],
   "references": [
     {

@@ -7,7 +7,7 @@ import type {
   BrowserWindow, MessageBoxOptions, MessageBoxReturnValue, OpenDialogOptions, OpenDialogReturnValue,
 } from 'electron';
 import {parseRustSharingStatus, parseWorkloadSnapshot, parseWorkloadStopTicket} from '../shared/processManager';
-import {processManagerRequests} from '../shared/wiring';
+import {processManagerRequests} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProcessManagerNative {

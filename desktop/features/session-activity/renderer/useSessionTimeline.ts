@@ -1,6 +1,5 @@
 import {client} from './client';
-import {compareActivityIds} from '../shared/sessionTimeline';
-import type {ActivityRow, TimelineUpdate} from '../shared/api';
+import {compareActivityIds, type ActivityRow, type TimelineUpdate} from '../shared/api';
 import {createSessionReaders, type Subscribe} from './sessionReaders';
 import {buildActivityTree, type ActivityTree} from './sessionActivityTree';
 import {summarizeActivity, type ActivitySummary} from './sessionTimelineMetrics';

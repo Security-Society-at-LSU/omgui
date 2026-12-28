@@ -3,10 +3,10 @@ import type {
   SaveDialogOptions, SaveDialogReturnValue, WebFrameMain,
 } from 'electron';
 import {
-  importedPolicyViolation, isShellStep, parsePreparedButton, parseProfileCreateResult, parseProfileExportResult, parseProfileImportResult,
-  parseProfilesSnapshot, type PreparedButton,
+  importedPolicyViolation, isShellStep, parsePreparedButton, parseProfileCreateResult,
+  parseProfileExportResult, parseProfileImportResult, parseProfilesSnapshot, type PreparedButton,
+  profilesRequests,
 } from '../shared/api';
-import {profilesRequests} from '../shared/wiring';
 import type {DesktopHandle} from '../../../app/host/api';
 
 export interface ProfileDialogs {

@@ -16,8 +16,7 @@
     "features/domain-screens/renderer/groupModels.ts",
     "features/domain-screens/renderer/modelDrafts.ts",
     "features/domain-screens/renderer/slots.ts",
-    "features/domain-screens/renderer/wiring.ts",
-    "features/domain-screens/shared/wiring.ts"
+    "features/domain-screens/renderer/wiring.ts"
   ],
   "references": [
     {

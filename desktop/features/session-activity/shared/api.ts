@@ -1,6 +1,7 @@
-import {int, isPlainRecord, isInt, nullableString} from '../../../app/shared/validation';
+import {int, isPlainRecord, isInt, nullableString, nonBlankInput} from '../../../app/shared/validation';
 import {parseSessionId} from '../../../app/shared/sessionId';
 import {decodeTranscript, parseFullOutputRef, parseTranscriptMessages, type Transcript} from '../../transcript/shared/api';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
 
 export type AgentPresence = 'live' | 'idle' | 'asleep';
 export type ActivityTone = 'accent' | 'ok' | 'warn' | 'danger' | 'muted';
@@ -47,24 +48,7 @@ export type HarnessAvailabilityStatus =
 
 export type HarnessesOverview = ReturnType<typeof parseHarnessesOverview>;
 
-export interface SessionActivityApi {
-  sessionActivity(sessionId: string): Promise<SessionActivitySnapshot>;
-  sessionTimeline(sessionId: string, revision: string | null): Promise<TimelineUpdate>;
-  sessionAgentTranscript(sessionId: string, nodeId: number): Promise<AgentTranscriptPayload>;
-  sessionAgentTranscriptPreview(sessionId: string, nodeId: number): Promise<Transcript['messages']>;
-  sessionAgentDetach(sessionId: string, nodeId: number): Promise<string>;
-  sessionJobStop(sessionId: string, nodeId: number): Promise<void>;
-  sessionTree(sessionId: string): Promise<SessionTreeSnapshot>;
-  sessionTreeFork(sessionId: string, nodeId: number): Promise<string>;
-  sessionTreeRewind(sessionId: string, nodeId: number): Promise<RewindResult>;
-  sessionBtw(sessionId: string): Promise<BtwSnapshot>;
-  sessionBtwAsk(sessionId: string, question: string, recordId: string | null): Promise<BtwRecord>;
-  sessionBtwCancel(sessionId: string, recordId: string | null): Promise<boolean>;
-  harnessesOverview(): Promise<HarnessesOverview>;
-  harnessesSetDefault(id: string): Promise<HarnessesOverview>;
-  harnessesChooseExecutable(id: string): Promise<HarnessesOverview>;
-  harnessesResetExecutable(id: string): Promise<HarnessesOverview>;
-}
+export type SessionActivityApi = ApiFor<typeof sessionActivityRequests>;
 
 export interface ActivityRow {
   id: string;
@@ -100,7 +84,7 @@ export function parseNodeId(value: unknown): number {
   return int(value, 1, Number.MAX_SAFE_INTEGER, 'node ID');
 }
 
-export function parseHarnessId(value: unknown): string {
+function parseHarnessId(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 64 || /[^A-Za-z0-9_-]/.test(value)) {
     throw new TypeError('Invalid harness ID');
   }
@@ -399,3 +383,64 @@ export function parseHarnessesOverview(json: string) {
     }),
   };
 }
+
+export function compareActivityIds(a: string, b: string): number {
+  return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+const maxRevision = '18446744073709551615';
+export function isTimelineRevision(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value)
+    && compareActivityIds(value, maxRevision) <= 0;
+}
+
+function sessionNode([id, nodeId]: readonly unknown[]): [string, number] {
+  return [parseSessionId(id), parseNodeId(nodeId)];
+}
+
+function harnessArg([id]: readonly unknown[]): [string] {
+  return [parseHarnessId(id)];
+}
+
+function parseBtwRecordId(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length === 0 || value.length > 128 ||
+      /[\p{Cc}\uD800-\uDFFF]/u.test(value)) {
+    throw new TypeError('Invalid side question record ID');
+  }
+  return value;
+}
+
+export const sessionActivityRequests = defineRequests({
+  sessionActivity: request<SessionActivitySnapshot, [sessionId: string]>(1, ([id]) => [parseSessionId(id)]),
+  sessionAgentTranscript: request<AgentTranscriptPayload, [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionAgentTranscriptPreview: request<Transcript['messages'], [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionAgentDetach: request<string, [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionJobStop: request<void, [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionTimeline: request<TimelineUpdate, [sessionId: string, revision: string | null]>(2, ([id, revision]) => {
+    if (revision !== null && !isTimelineRevision(revision)) throw new TypeError('Invalid Session Activity revision');
+    return [parseSessionId(id), revision];
+  }),
+  sessionTree: request<SessionTreeSnapshot, [sessionId: string]>(1, ([id]) => [parseSessionId(id)]),
+  sessionTreeFork: request<string, [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionTreeRewind: request<RewindResult, [sessionId: string, nodeId: number]>(2, sessionNode),
+  sessionBtw: request<BtwSnapshot, [sessionId: string]>(1, ([id]) => [parseSessionId(id)]),
+  sessionBtwAsk: request<BtwRecord, [sessionId: string, question: string, recordId: string | null]>(3, ([id, question, recordId]) => [
+    parseSessionId(id),
+    nonBlankInput(question, SESSION_ACTIVITY_MAX_QUESTION_LENGTH, 'side question'),
+    parseBtwRecordId(recordId),
+  ]),
+  sessionBtwCancel: request<boolean, [sessionId: string, recordId: string | null]>(2, ([id, recordId]) => [
+    parseSessionId(id),
+    parseBtwRecordId(recordId),
+  ]),
+  harnessesOverview: request<HarnessesOverview>(0, () => []),
+  harnessesSetDefault: request<HarnessesOverview, [id: string]>(1, harnessArg),
+  harnessesChooseExecutable: request<HarnessesOverview, [id: string]>(1, harnessArg),
+  harnessesResetExecutable: request<HarnessesOverview, [id: string]>(1, harnessArg),
+}, {
+  activation: {
+    harnessesChooseExecutable: 'Changing a harness program requires a user gesture.',
+    harnessesResetExecutable: 'Changing a harness program requires a user gesture.',
+  },
+});

@@ -4,5 +4,9 @@
     "features/updates/renderer/api.ts",
     "features/updates/shared/api.ts"
   ],
-  "references": []
+  "references": [
+    {
+      "path": "./tsconfig.project.shared.json"
+    }
+  ]
 }

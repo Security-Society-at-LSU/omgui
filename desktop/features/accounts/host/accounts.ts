@@ -1,6 +1,8 @@
 import type {BrowserWindow} from 'electron';
-import {accountsRequests} from '../shared/wiring';
-import {isSafeHttpUrl, type AccountLoginState, type AccountProviderKey, type NativeAccountLoginState} from '../shared/api';
+import {
+  accountsRequests, isSafeHttpUrl, type AccountLoginState, type AccountProviderKey,
+  type NativeAccountLoginState,
+} from '../shared/api';
 import {parseAccountCredentials, parseAccountProviders, parseAccountSignOutResult, parseNativeLoginState} from '../shared/accounts';
 import type {DesktopHandle} from '../../../app/host/api';
 

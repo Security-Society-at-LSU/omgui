@@ -1,5 +1,10 @@
-import {type Decoded, oneOf, int, record, text, stringOrNull, flag, project} from '../../../app/shared/validation';
+import {
+  type Decoded, oneOf, int, record, text, stringOrNull, flag, project, exactRecord, utf8Text, hexToken,
+  fitsUtf8,
+} from '../../../app/shared/validation';
 import {parseProjectName} from '../../../app/shared/projectName';
+import {defineRequests, request, type ApiFor} from '../../../app/shared/request';
+import {parseSessionId} from '../../../app/shared/sessionId';
 
 export type ProjectSummary = Decoded<typeof summaryFields>;
 export type ProjectSessionItem = Decoded<typeof sessionFields>;
@@ -33,18 +38,9 @@ export interface CreateProjectInput {
   instructions: string;
 }
 
-export interface ProjectsApi {
-  listProjects(): Promise<ProjectSummary[]>;
-  projectWorkspace(project: string): Promise<ProjectWorkspace>;
-  projectOverview(project: string): Promise<ProjectOverview>;
-  chooseProjectFolder(): Promise<ChosenProjectFolder | null>;
-  createProject(input: CreateProjectInput): Promise<string>;
-  setProjectFolder(project: string): Promise<string | null>;
-  saveProjectSettings(project: string, edit: ProjectSettingsEdit): Promise<ProjectOverview>;
-  setProjectSessionIncluded(sessionId: string, included: boolean): Promise<boolean>;
-}
+export type ProjectsApi = ApiFor<typeof projectsRequests>;
 
-export function settingsRevision(value: unknown): string {
+function settingsRevision(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new TypeError('Invalid project settings revision');
   return value;
 }
@@ -110,3 +106,81 @@ export interface ProjectActionsApi {
   renameProject(from: string, to: string): Promise<void>;
   deleteProject(project: string): Promise<void>;
 }
+
+const MAX_PROJECT_INSTRUCTIONS_BYTES = 256 * 1024;
+const MAX_PINNED_PROJECT_FILES = 256;
+const MAX_PIN_PATH_BYTES = 1024;
+const MAX_PIN_NOTE_BYTES = 2048;
+const MAX_MODEL_BYTES = 256;
+
+function parseProjectNameInput(value: unknown): string {
+  if (typeof value !== 'string' || /[\p{Cc}\uD800-\uDFFF]/u.test(value)) {
+    throw new TypeError('Invalid project name');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new TypeError('Invalid project name');
+  }
+  return parseProjectName(trimmed);
+}
+
+function parseCreateProjectInput(value: unknown): CreateProjectInput {
+  const input = exactRecord(value, ['name', 'token', 'instructions'], 'Invalid new project input');
+  const {name, token, instructions} = input;
+  const text = utf8Text(instructions, MAX_PROJECT_INSTRUCTIONS_BYTES, 'project instructions');
+  return {
+    name: parseProjectNameInput(name),
+    token: hexToken(token, 'project folder selection'),
+    instructions: text,
+  };
+}
+
+function parsePinnedProjectFileInput(value: unknown): PinnedProjectFile {
+  const {path, note} = exactRecord(value, ['path'], 'Invalid pinned file', 'note');
+  if (typeof path !== 'string' || !path.trim() || /[\0\uD800-\uDFFF]/u.test(path) || !fitsUtf8(path.trim(), MAX_PIN_PATH_BYTES)) {
+    throw new TypeError('Invalid pinned file path');
+  }
+  const trimmedNote = note === undefined ? '' : utf8Text(note, MAX_PIN_NOTE_BYTES, 'pinned file note').trim();
+  return trimmedNote ? {path: path.trim(), note: trimmedNote} : {path: path.trim()};
+}
+
+function parseProjectSettingsEdit(value: unknown): ProjectSettingsEdit {
+  const {revision, instructions, pinned, digestModel} = exactRecord(value,
+    ['revision', 'instructions', 'pinned', 'digestModel'], 'Invalid project settings');
+  const text = utf8Text(instructions, MAX_PROJECT_INSTRUCTIONS_BYTES, 'project instructions');
+  if (!Array.isArray(pinned) || pinned.length > MAX_PINNED_PROJECT_FILES) {
+    throw new TypeError('Invalid pinned files list');
+  }
+  if (digestModel !== null && (typeof digestModel !== 'string' || /[\p{Cc}\uD800-\uDFFF]/u.test(digestModel) || !fitsUtf8(digestModel, MAX_MODEL_BYTES))) {
+    throw new TypeError('Invalid digest model');
+  }
+  const trimmedModel = digestModel === null ? null : digestModel.trim() || null;
+  return {
+    revision: settingsRevision(revision),
+    instructions: text,
+    pinned: pinned.map(parsePinnedProjectFileInput),
+    digestModel: trimmedModel,
+  };
+}
+
+export const projectsRequests = defineRequests({
+  listProjects: request<ProjectSummary[]>(0, () => []),
+  projectWorkspace: request<ProjectWorkspace, [project: string]>(1, ([project]) => [parseProjectName(project)]),
+  projectOverview: request<ProjectOverview, [project: string]>(1, ([project]) => [parseProjectName(project)]),
+  chooseProjectFolder: request<ChosenProjectFolder | null>(0, () => []),
+  createProject: request<string, [input: CreateProjectInput]>(1, ([input]) => [parseCreateProjectInput(input)]),
+  setProjectFolder: request<string | null, [project: string]>(1, ([project]) => [parseProjectName(project)]),
+  saveProjectSettings: request<ProjectOverview, [project: string, edit: ProjectSettingsEdit]>(2, ([project, edit]) => [
+    parseProjectName(project),
+    parseProjectSettingsEdit(edit),
+  ]),
+  setProjectSessionIncluded: request<boolean, [sessionId: string, included: boolean]>(2, ([sessionId, included]) => {
+    if (typeof included !== 'boolean') throw new TypeError('Invalid session context flag');
+    return [parseSessionId(sessionId), included];
+  }),
+}, {
+  activation: {
+    chooseProjectFolder: 'Choosing a project folder requires a user gesture.',
+    setProjectFolder: 'Changing a project folder requires a user gesture.',
+  },
+});

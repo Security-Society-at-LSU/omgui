@@ -13,8 +13,7 @@
     "features/usage/renderer/client.ts",
     "features/usage/renderer/usageModel.ts",
     "features/usage/renderer/wiring.ts",
-    "features/usage/shared/usage.ts",
-    "features/usage/shared/wiring.ts"
+    "features/usage/shared/usage.ts"
   ],
   "references": [
     {

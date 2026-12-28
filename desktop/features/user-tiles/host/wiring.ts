@@ -1,8 +1,10 @@
 import type {BrowserWindow, Dialog, WebContents, WebFrameMain} from 'electron';
-import {parseUserTileInstance, type UserTileCatalog, type UserTileDef} from '../shared/api';
+import {
+  parseUserTileInstance, type UserTileCatalog, type UserTileDef, userTilesRequests, parseUserTileReview,
+  parseUserTiles,
+} from '../shared/api';
 import {grants, type WorkerBroker, type WorkerNative} from '../../extensions/host/api';
 import type {DesktopHandle} from '../../../app/host/api';
-import {userTilesRequests, parseUserTileReview, parseUserTiles} from '../shared/wiring';
 
 export interface UserTilesNative extends WorkerNative {
   userTiles(dataDir: string, revision: string | null): Promise<string | null | undefined>;

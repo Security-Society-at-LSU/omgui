@@ -2,7 +2,7 @@ import {open} from './runtime';
 import {transform} from './transform';
 import type {Render, Request, Result, WorkerCall} from '../shared/protocol';
 import {hostCall} from './host';
-import {parseTileEvent} from '../shared/wiring';
+import {parseTileEvent} from '../shared/api';
 
 const live = new Map<string, {tile: ReturnType<typeof open>; state: unknown; revision?: string}>();
 const compiled = new Map<string, string>();

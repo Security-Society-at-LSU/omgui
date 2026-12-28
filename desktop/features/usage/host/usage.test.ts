@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import {USAGE_REFRESH_MS} from '../shared/usage';
-import {usageRequests} from '../shared/wiring';
-import type {UsageReport} from '../shared/api';
+import {usageRequests, type UsageReport} from '../shared/api';
 import type {DesktopHandle} from '../../../app/host/api';
 import {registerUsage, type UsageNative} from './usage';
 

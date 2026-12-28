@@ -3,7 +3,7 @@ import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
 import {browserActions} from '../../../app/host/api';
-import {surfacesRequests as requests} from '../shared/wiring';
+import {surfacesRequests as requests} from '../shared/api';
 import {externalLink, registerSurfaces, type SurfacesNative} from './surfaces';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;

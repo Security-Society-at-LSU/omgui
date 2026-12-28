@@ -1,10 +1,12 @@
 import {MAIN_WINDOW_TILE_KEY} from '../shared/window';
 import {EXTENSIONS_CHANGED} from '../../features/extensions/shared/api';
-import {frameEntry, registerExtensionSettings, registerFrameProtocol, type ExtensionSettingsNative} from '../../features/extensions/host/wiring';
+import {
+  frameEntry, registerExtensionSettings, registerFrameProtocol, type ExtensionSettingsNative,
+  workerBroker,
+} from '../../features/extensions/host/wiring';
 import type {BusySendMode} from '../../features/preferences/shared/api';
-import {NOTES_CLOSE_CHANNEL} from '../../features/notes/shared/wiring';
+import {NOTES_CLOSE_CHANNEL, parseProjectNote} from '../../features/notes/shared/wiring';
 import {registerUserTiles, trackDetachedUserTiles, type UserTilesNative} from '../../features/user-tiles/host/wiring';
-import {workerBroker} from '../../features/extensions/host/wiring';
 import {registerFiles, type ProjectFilesNative} from '../../features/files/host/wiring';
 import {registerDiff, type DiffProjectFs} from '../../features/diff/host/wiring';
 import {registerTerminal, registerBrowserTerminals} from '../../features/terminal/host/wiring';
@@ -31,7 +33,7 @@ import {
   bridgeRequests, HARNESSES_CHANGED_CHANNEL, RENDERER_URL_ARG, requests,
   SESSION_CHANGES_CHANNEL, SOURCE_RENDERER_ARG, SOURCE_RENDERER_CHANNEL, tileWindowPolicy,
 } from '../composition/ipc';
-import {parseHarnesses, parseSessionRows} from '../../features/sessions/shared/wiring';
+import {parseHarnesses, parseSessionRows} from '../../features/sessions/shared/api';
 import {parseTranscript} from '../../features/transcript/shared/api';
 import type {Request} from '../shared/request';
 import { resolveDataDir } from "./data-dir";
@@ -53,7 +55,6 @@ import {registerPreferences, type PreferencesNative} from '../../features/prefer
 import {registerProfiles, type ProfilesNative} from '../../features/profiles/host/wiring';
 import {registerProcessManager, type ProcessManagerNative} from '../../features/process-manager/host/wiring';
 import {parseProjectName} from '../shared/projectName';
-import {parseProjectNote} from '../../features/notes/shared/wiring';
 import {createNotesCloseGate} from '../../features/notes/host/wiring';
 import type {LocalImageStatus, InspectedImage} from '../../features/images/shared/api';
 import {nativeImagePath} from '../../features/images/shared/wiring';

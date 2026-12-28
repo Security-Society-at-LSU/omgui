@@ -12,6 +12,8 @@ import {
   splitSelectors, type ModelRolesProps, type ComposerGlowSettings, type DocumentKey, type DocumentRow,
   type DocumentTab, type InteropLimits, type RoleInventory, type PreferencesDocument, type PreferencesProject,
   type PreferencesSettings, type Selectors, type SettingEdit,
+  CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX,
+  CHAT_TEXT_SIZE_MIN, CHAT_TEXT_SIZE_STEP, MAX_RULE_BYTES, parseInteropLimit,
 } from '../shared/api';
 import type {HarnessChoice} from '../../../app/shared/api';
 import {
@@ -20,10 +22,6 @@ import {
 } from './configScope';
 import {publishComposerSettings} from './composerGlowSettings';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
-import {
-  CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN,
-  CHAT_TEXT_SIZE_STEP, MAX_RULE_BYTES, parseInteropLimit,
-} from '../shared/preferences';
 import './preferences.css';
 
 const settingsFeed = remoteFeed(() => client().preferencesSettings(), 'focus');

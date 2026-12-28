@@ -1,4 +1,5 @@
-import {parseTileEvent, parseUserTileReview, parseUserTiles} from '../../features/user-tiles/shared/wiring';
+import {combineRequests} from '../shared/features';
+import {parseTileEvent, parseUserTileReview, parseUserTiles} from '../../features/user-tiles/shared/api';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -351,4 +352,35 @@ test('notes close IPC accepts only correlated decisions and explicit readiness',
   }
   assert.throws(() => requests.answerNotesClose.parse([1, 'save']), /Invalid notes close answer/);
   assert.throws(() => bridgeRequests.notesCloseReady.parse([1]), /Invalid notes close readiness/);
+});
+
+test('each workspace and bridge operation has one distinct named channel', () => {
+  const workspace = Object.entries(requests);
+  const bridge = Object.entries(bridgeRequests);
+  assert.equal(workspace.length, 233);
+  assert.equal(bridge.length, 5);
+  const channels = new Set<string>();
+  for (const [name, request] of [...workspace, ...bridge]) {
+    assert.equal(request.channel, 'omgui:' + name);
+    assert.equal(channels.has(request.channel), false, name);
+    channels.add(request.channel);
+  }
+});
+
+test('request composition rejects overwrites, mismatched names and prototype keys', () => {
+  const existing = {send: requests.send};
+  assert.throws(() => combineRequests(existing, existing), /Duplicate request: send/);
+  assert.throws(() => combineRequests({send: requests.interrupt}), /Invalid request: send/);
+  assert.throws(() => combineRequests({['__proto__']: requests.send}), /Invalid request: __proto__/);
+  assert.equal(existing.send, requests.send);
+});
+
+test('optional public arguments are normalized before dispatch to native handlers', () => {
+  assert.deepEqual(requests.modelsSettingsStamp.parse([]), [null]);
+  assert.deepEqual(requests.modelsSettingsStamp.parse([undefined]), [null]);
+  assert.deepEqual(requests.sessionControls.parse(['session-id', null, true]), ['session-id', null, true, null]);
+  assert.deepEqual(requests.sessionControlsSet.parse(['session-id', {kind: 'goal', value: ' goal '}]),
+    ['session-id', {kind: 'goal', value: 'goal'}]);
+  assert.throws(() => requests.modelsSettingsStamp.parse([null, null]), /at most 1 argument/);
+  assert.throws(() => requests.sessionControls.parse(['session-id', null, true, 'injected']), /target/);
 });

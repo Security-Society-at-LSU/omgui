@@ -23,8 +23,7 @@
     "features/session-activity/renderer/slots.ts",
     "features/session-activity/renderer/useSessionTimeline.ts",
     "features/session-activity/renderer/wiring.ts",
-    "features/session-activity/shared/sessionTimeline.ts",
-    "features/session-activity/shared/wiring.ts"
+    "features/session-activity/shared/sessionTimeline.ts"
   ],
   "references": [
     {

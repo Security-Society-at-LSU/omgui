@@ -4,7 +4,6 @@ import {
 } from './api';
 import {project, plainRecord, stringOrNull} from '../../../app/shared/validation';
 
-export const ACCOUNTS_MAX_WAIT_MS = 30_000;
 export const ACCOUNTS_POLL_WAIT_MS = 15_000;
 
 export function parseAccountProviders(json: string): AccountProviderEntry[] {

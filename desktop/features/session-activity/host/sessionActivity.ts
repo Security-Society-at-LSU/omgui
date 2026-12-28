@@ -4,8 +4,8 @@ import {parseSessionId} from '../../../app/shared/sessionId';
 import {
   parseAgentTranscriptPayload, parseAgentTranscriptPreview, parseBtwRecord, parseBtwSnapshot,
   parseHarnessesOverview, parseRewindResult, parseSessionActivitySnapshot, parseSessionTreeSnapshot,
+  sessionActivityRequests,
 } from '../shared/api';
-import {sessionActivityRequests} from '../shared/wiring';
 import {parseTimelineUpdate} from '../shared/sessionTimeline';
 import type {DesktopHandle} from '../../../app/host/api';
 

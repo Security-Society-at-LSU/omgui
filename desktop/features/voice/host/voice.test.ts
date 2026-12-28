@@ -3,9 +3,8 @@ import {EventEmitter} from 'node:events';
 import {test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
-import type {VoiceStatus} from '../shared/api';
+import {type VoiceStatus, voiceRequests as requests} from '../shared/api';
 import {browserActions, type DesktopHandle} from '../../../app/host/api';
-import {voiceRequests as requests} from '../shared/wiring';
 import {registerVoice} from './voice';
 import type {VoiceNative} from './api';
 

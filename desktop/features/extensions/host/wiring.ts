@@ -1,6 +1,6 @@
 import type {DesktopHandle} from '../../../app/host/api';
 import {registerExtension, type HostExtension} from './api';
-import type {Combined} from '../shared/wiring';
+import type {Combined} from '../../../app/shared/features';
 export {registerExtensionSettings, type ExtensionSettingsNative} from './grants';
 export {frameEntry, registerFrameProtocol} from './frames';
 
