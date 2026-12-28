@@ -415,3 +415,74 @@ fn form_and_status_requests() {
     ] { mapper.test_frame(&w, f); }
     assert_eq!(sink.dom().root().unwrap().str_attr(attr::STATUS), None);
 }
+
+#[test]
+fn bash_tool_end_preserves_plain_text_and_attaches_styled_output_alongside_full_output() {
+    let (sink, mut mapper) = setup();
+    mapper.native_output_scope = "scope".into();
+    let w = DomWriter::new(&sink);
+    mapper.tool_start(&w, "b1", "bash", Some(&json!({"command":"run"})), None).unwrap();
+    let visible = "GREEN\nRED\n\nCommand exited with code 9";
+    let expected_styled = "\x1b[32mGREEN\x1b[0m\n\x1b[31mRED\x1b[0m\n\nCommand exited with code 9";
+    mapper.test_frame(&w, json!({
+        "type": "tool_execution_end",
+        "toolCallId": "b1",
+        "toolName": "bash",
+        "isError": true,
+        "result": {
+            "content": [{"type": "text", "text": visible}],
+            "details": {
+                "meta": {"truncation": {"artifactId": "42", "totalBytes": 100}},
+                "trace": {"history": [
+                    {"kind": "Output", "fd": 1, "text": "\x1b[32mGREEN\x1b[0m\n"},
+                    {"kind": "Output", "fd": 2, "text": "\x1b[31mRED\x1b[0m\n"}
+                ]}
+            }
+        }
+    }));
+    let dom = sink.dom();
+    let result = dom.iter().find(|n| n.kind == K::Result).unwrap();
+    assert_eq!(result.text, visible);
+    assert_eq!(result.str_attr(native_attr::OMP_FULL_OUTPUT), Some("scope:42:100"));
+    assert_eq!(result.str_attr(native_attr::OMP_STYLED_OUTPUT), Some(expected_styled));
+}
+
+#[test]
+fn a_finished_bash_job_gains_colors_without_changing_its_text() {
+    let (sink, mut mapper) = setup();
+    let w = DomWriter::new(&sink);
+    mapper.tool_start(&w, "b1", "bash", Some(&json!({"command":"run"})), None).unwrap();
+    let result = json!({
+        "content": [{"type": "text", "text": "ok\n"}],
+        "details": {"trace": {"history": [{"kind": "Output", "fd": 1, "text": "\x1b[32mok\x1b[0m\n"}]}}
+    });
+    let job = |dom: &omgui_core_api::Dom| {
+        let job = dom.iter().find(|n| n.kind == K::Job).unwrap();
+        (job.text.clone(), job.str_attr(native_attr::OMP_STYLED_OUTPUT).map(str::to_owned))
+    };
+    mapper.tool_update(&w, "b1", None, Some(&result)).unwrap();
+    assert_eq!(sink.with_dom(job), ("ok\n".into(), None));
+    mapper.tool_end(&w, "b1", Some(&result), false).unwrap();
+    assert_eq!(sink.with_dom(job), ("ok\n".into(), Some("\x1b[32mok\x1b[0m\n".into())));
+}
+
+#[test]
+fn non_bash_tool_ignores_styled_output_trace() {
+    let (sink, mut mapper) = setup();
+    let w = DomWriter::new(&sink);
+    mapper.tool_start(&w, "r1", "read", None, None).unwrap();
+    mapper.test_frame(&w, json!({
+        "type": "tool_execution_end",
+        "toolCallId": "r1",
+        "toolName": "read",
+        "isError": false,
+        "result": {
+            "content": [{"type": "text", "text": "RED"}],
+            "details": {"trace": {"history": [{"kind": "Output", "fd": 1, "text": "\x1b[31mRED\x1b[0m"}]}}
+        }
+    }));
+    let dom = sink.dom();
+    let result = dom.iter().find(|n| n.kind == K::Result).unwrap();
+    assert_eq!(result.text, "RED");
+    assert_eq!(result.str_attr(native_attr::OMP_STYLED_OUTPUT), None);
+}
