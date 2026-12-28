@@ -1,4 +1,4 @@
-use crate::platform::{aliased, links, program_name, short_names};
+use crate::platform::{POWERSHELL, aliased, links, program_name, short_names};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::SessionConfig;
 use serde_json::Value as Json;
@@ -288,7 +288,7 @@ fn tokens(line: &str) -> Option<Vec<Token>> {
         }
         let word = current.get_or_insert_with(|| Token { text: String::new(), quote: matches!(c, '\'' | '"').then_some(c) });
         match quote {
-            Some('\'') if cfg!(windows) && c == '\'' && chars.next_if_eq(&'\'').is_some() => word.text.push(c),
+            Some('\'') if POWERSHELL && c == '\'' && chars.next_if_eq(&'\'').is_some() => word.text.push(c),
             Some(open) if c == open => {
                 if word.text.ends_with('\\') || chars.peek().is_some_and(|next| !next.is_whitespace()) {
                     return None;
@@ -302,7 +302,7 @@ fn tokens(line: &str) -> Option<Vec<Token>> {
                 quote = Some(c);
             }
             None if c == ',' && (word.text.is_empty() || chars.peek().is_none_or(|next| next.is_whitespace())) => return None,
-            _ if c == '\\' && !cfg!(windows) => return None,
+            _ if c == '\\' && !POWERSHELL => return None,
             _ if breakout(c) && !(quote.is_some() && quotable(c)) => return None,
             _ => word.text.push(c),
         }

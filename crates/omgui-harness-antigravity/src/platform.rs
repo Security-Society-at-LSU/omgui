@@ -2,6 +2,8 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::Component;
 
+pub(crate) const POWERSHELL: bool = cfg!(windows);
+
 pub(crate) fn program_name(token: &str) -> String {
     if cfg!(windows) { token.to_ascii_lowercase() } else { token.to_owned() }
 }
