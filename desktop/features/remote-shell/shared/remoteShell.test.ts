@@ -11,12 +11,7 @@ const overview = {
 };
 
 test('parses remote hosts, open shells and host key questions', () => {
-  const parsed = parseRemoteShellOverview(JSON.stringify(overview));
-  assert.deepEqual(parsed.hosts, ['build-box', 'relay.example']);
-  assert.deepEqual(parsed.problems, ['old: unknown host']);
-  assert.deepEqual(parsed.shells[1], {id: '1', host: 'relay.example', state: 'exited', message: 'The shell on relay.example exited with code 0.'});
-  assert.equal(parsed.hostKeys[0]?.port, 2222);
-  assert.equal(parsed.hostKeys[0]?.changed, true);
+  assert.deepEqual(parseRemoteShellOverview(JSON.stringify(overview)), overview);
 });
 
 test('rejects malformed shell overviews and host key questions', () => {
@@ -31,14 +26,11 @@ test('rejects malformed shell overviews and host key questions', () => {
 });
 
 test('parses shell output with its cursor and truncation flag', () => {
-  const parsed = parseRemoteShellRead(JSON.stringify({state: 'running', message: null, output: 'hello', cursor: 5, truncated: false}));
-  assert.deepEqual(parsed, {state: 'running', message: null, output: 'hello', cursor: 5, truncated: false});
-  assert.throws(() => parseRemoteShellRead(JSON.stringify({state: 'running', message: null, output: 'hello', cursor: -1, truncated: false})),
-    /Invalid remote shell output/);
-  assert.throws(() => parseRemoteShellRead(JSON.stringify({state: 'running', message: null, output: 'x', cursor: 1.5, truncated: false})),
-    /Invalid remote shell output/);
-  assert.throws(() => parseRemoteShellRead(JSON.stringify({state: 'running', message: null, output: 'x', cursor: 1, truncated: 'no'})),
-    /Invalid remote shell output/);
+  const read = {state: 'running', message: null, output: 'hello', cursor: 5, truncated: false};
+  assert.deepEqual(parseRemoteShellRead(JSON.stringify(read)), read);
+  for (const invalid of [{cursor: -1}, {output: 'x', cursor: 1.5}, {output: 'x', cursor: 1, truncated: 'no'}]) {
+    assert.throws(() => parseRemoteShellRead(JSON.stringify({...read, ...invalid})), /Invalid remote shell output/);
+  }
 });
 
 test('host names are names, never paths or commands', () => {

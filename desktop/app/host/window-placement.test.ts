@@ -23,12 +23,12 @@ import {
   type WindowPlacementEvent,
 } from './window-placement';
 
-function makeScreen(displays: readonly DisplayWorkArea[], primaryIndex = 0): PlacementScreen {
+function makeScreen(displays: readonly DisplayWorkArea[]): PlacementScreen {
   return {
     getAllDisplays: () => displays,
-    getPrimaryDisplay: () => displays[primaryIndex] ?? displays[0],
+    getPrimaryDisplay: () => displays[0],
     getDisplayMatching: (rect) => {
-      let best = displays[primaryIndex] ?? displays[0];
+      let best = displays[0];
       let bestDist = Number.POSITIVE_INFINITY;
       const cx = rect.x + rect.width / 2;
       const cy = rect.y + rect.height / 2;
@@ -52,7 +52,7 @@ class FakeWindow implements ManagedWindow {
   normalBounds: WindowBounds;
   minWidth: number;
   minHeight: number;
-  maximized: boolean;
+  maximized = false;
   minimized = false;
   fullScreen = false;
   destroyed = false;
@@ -63,14 +63,12 @@ class FakeWindow implements ManagedWindow {
 
   constructor(
     initialBounds: WindowBounds = {x: 100, y: 100, width: 1200, height: 800},
-    options: {minWidth?: number; minHeight?: number; maximized?: boolean; visible?: boolean} = {},
+    options: {minWidth?: number; minHeight?: number} = {},
   ) {
     this.bounds = {...initialBounds};
     this.normalBounds = {...initialBounds};
     this.minWidth = options.minWidth ?? 360;
     this.minHeight = options.minHeight ?? 280;
-    this.maximized = options.maximized ?? false;
-    this.visible = options.visible ?? true;
   }
 
   isDestroyed() { return this.destroyed; }
@@ -87,12 +85,7 @@ class FakeWindow implements ManagedWindow {
     this.calls.push(`setBounds:${next.x},${next.y},${next.width},${next.height}`);
     const width = Math.max(this.minWidth, next.width);
     const height = Math.max(this.minHeight, next.height);
-    this.bounds = {x: next.x, y: next.y, width, height};
-    if (!this.maximized && !this.minimized && !this.fullScreen) {
-      this.normalBounds = {...this.bounds};
-    }
-    this.emit('move');
-    this.emit('resize');
+    this.userMoveResize({x: next.x, y: next.y, width, height});
   }
 
   setMinimumSize(width: number, height: number) {
@@ -104,19 +97,13 @@ class FakeWindow implements ManagedWindow {
   maximize() {
     this.calls.push('maximize');
     this.visible = true;
-    this.maximized = true;
-    this.bounds = {x: 0, y: 0, width: 1920, height: 1040};
-    this.emit('resize');
-    this.emit('maximize');
+    this.userMaximize();
   }
 
   unmaximize() {
     this.calls.push('unmaximize');
     this.visible = true;
-    this.maximized = false;
-    this.bounds = {...this.normalBounds};
-    this.emit('unmaximize');
-    this.emit('resize');
+    this.userUnmaximize();
   }
 
   on(event: WindowPlacementEvent, listener: () => void) {
@@ -177,10 +164,11 @@ class FakeWindow implements ManagedWindow {
   }
 }
 
-async function withTempDir(run: (dir: string) => Promise<void>) {
+async function withPlacement(run: (dir: string, screen: PlacementScreen, filePath: string) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'omgui-window-placement-'));
   try {
-    await run(dir);
+    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
+    await run(dir, screen, join(dir, WINDOW_PLACEMENT_FILE));
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
@@ -198,18 +186,25 @@ test('stable profile slugs and tile placement keys validate and normalize user t
   const secondUuid = 'user:custom-tile:22222222-2222-4222-8222-222222222222';
   assert.equal(tilePlacementKey(firstUuid), firstUuid);
   assert.equal(tilePlacementKey(secondUuid), secondUuid);
-  assert.notEqual(tilePlacementKey(firstUuid), tilePlacementKey(secondUuid));
 
   assert.equal(parseStoredTileKey(MAIN_WINDOW_TILE_KEY), MAIN_WINDOW_TILE_KEY);
   assert.equal(parseStoredTileKey('tile:session#2'), 'tile:session#2');
-  assert.equal(parseStoredTileKey('tile:session#01'), null);
   assert.equal(parseStoredTileKey('tile:notes'), 'tile:session');
   assert.equal(parseStoredTileKey(firstUuid), firstUuid);
-  assert.equal(parseStoredTileKey('user:custom-tile'), null);
-  assert.equal(parseStoredTileKey('tile:not-a-tile'), null);
-  assert.equal(parseStoredTileKey('user:con'), null);
-  assert.equal(parseStoredTileKey('unknown'), null);
+  for (const invalid of ['tile:session#01', 'user:custom-tile', 'tile:not-a-tile', 'user:con', 'unknown']) {
+    assert.equal(parseStoredTileKey(invalid), null, invalid);
+  }
 });
+
+function assertClamped(
+  screen: PlacementScreen,
+  input: {bounds: WindowBounds; maximized: boolean},
+  bounds: WindowBounds,
+  {minWidth = 360, minHeight = 280, platform}: {minWidth?: number; minHeight?: number; platform?: NodeJS.Platform} = {},
+) {
+  const expected = {bounds, maximized: input.maximized, minWidth, minHeight};
+  assert.deepEqual(clampWindowPlacement(input, screen, MAIN_WINDOW_MIN_SIZE, platform), expected);
+}
 
 test('clampWindowPlacement preserves negative-origin displays and clamps partial overhang to negative workArea edges', () => {
   const primary: DisplayWorkArea = {workArea: {x: 0, y: 0, width: 1920, height: 1040}};
@@ -217,129 +212,75 @@ test('clampWindowPlacement preserves negative-origin displays and clamps partial
   const topMonitor: DisplayWorkArea = {workArea: {x: 0, y: -1080, width: 1920, height: 1040}};
   const screen = makeScreen([primary, leftMonitor, topMonitor]);
 
-  const onLeft = clampWindowPlacement(
+  assertClamped(
+    screen,
     {bounds: {x: -1500, y: 120, width: 1000, height: 700}, maximized: false},
-    screen,
-    MAIN_WINDOW_MIN_SIZE,
+    {x: -1500, y: 120, width: 1000, height: 700},
   );
-  assert.deepEqual(onLeft, {
-    bounds: {x: -1500, y: 120, width: 1000, height: 700},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
-  const overhangingLeft = clampWindowPlacement(
+  assertClamped(
+    screen,
     {bounds: {x: -2100, y: 10, width: 1000, height: 700}, maximized: true},
-    screen,
-    MAIN_WINDOW_MIN_SIZE,
+    {x: -1920, y: 40, width: 1000, height: 700},
   );
-  assert.deepEqual(overhangingLeft, {
-    bounds: {x: -1920, y: 40, width: 1000, height: 700},
-    maximized: true,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
-  const onTop = clampWindowPlacement(
-    {bounds: {x: 1200, y: -1200, width: 1000, height: 700}, maximized: false},
+  assertClamped(
     screen,
-    MAIN_WINDOW_MIN_SIZE,
+    {bounds: {x: 1200, y: -1200, width: 1000, height: 700}, maximized: false},
+    {x: 920, y: -1080, width: 1000, height: 700},
   );
-  assert.deepEqual(onTop, {
-    bounds: {x: 920, y: -1080, width: 1000, height: 700},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 });
 
 test('clampWindowPlacement handles disconnected displays, small displays, and platform minimum dimensions', () => {
   const primaryOnly = makeScreen([{workArea: {x: 0, y: 24, width: 1440, height: 876}}]);
-  const fromDisconnectedRight = clampWindowPlacement(
+  assertClamped(
+    primaryOnly,
     {bounds: {x: 2400, y: 100, width: 1100, height: 700}, maximized: false},
-    primaryOnly,
-    MAIN_WINDOW_MIN_SIZE,
+    {x: 340, y: 100, width: 1100, height: 700},
   );
-  assert.deepEqual(fromDisconnectedRight, {
-    bounds: {x: 340, y: 100, width: 1100, height: 700},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
-  const fromDisconnectedLeft = clampWindowPlacement(
-    {bounds: {x: -2400, y: 0, width: 1100, height: 700}, maximized: true},
+  assertClamped(
     primaryOnly,
-    MAIN_WINDOW_MIN_SIZE,
+    {bounds: {x: -2400, y: 0, width: 1100, height: 700}, maximized: true},
+    {x: 0, y: 24, width: 1100, height: 700},
   );
-  assert.deepEqual(fromDisconnectedLeft, {
-    bounds: {x: 0, y: 24, width: 1100, height: 700},
-    maximized: true,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
   const smallDisplay = makeScreen([{workArea: {x: 0, y: 0, width: 800, height: 600}}]);
-  const shrunkToSmall = clampWindowPlacement(
-    {bounds: {x: 300, y: 200, width: 1440, height: 900}, maximized: false},
+  assertClamped(
     smallDisplay,
-    MAIN_WINDOW_MIN_SIZE,
+    {bounds: {x: 300, y: 200, width: 1440, height: 900}, maximized: false},
+    {x: 0, y: 0, width: 800, height: 600},
   );
-  assert.deepEqual(shrunkToSmall, {
-    bounds: {x: 0, y: 0, width: 800, height: 600},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
   const tinyDisplay = makeScreen([{workArea: {x: 10, y: 20, width: 300, height: 200}}]);
-  const shrunkToTiny = clampWindowPlacement(
-    {bounds: {x: 50, y: 50, width: 620, height: 600}, maximized: false},
+  assertClamped(
     tinyDisplay,
-    MAIN_WINDOW_MIN_SIZE,
+    {bounds: {x: 50, y: 50, width: 620, height: 600}, maximized: false},
+    {x: 10, y: 20, width: 300, height: 200},
+    {minWidth: 300, minHeight: 200},
   );
-  assert.deepEqual(shrunkToTiny, {
-    bounds: {x: 10, y: 20, width: 300, height: 200},
-    maximized: false,
-    minWidth: 300,
-    minHeight: 200,
-  });
 
-  const raisedToConfiguredMin = clampWindowPlacement(
-    {bounds: {x: 1200, y: 800, width: 50, height: 30}, maximized: false},
+  assertClamped(
     primaryOnly,
-    MAIN_WINDOW_MIN_SIZE,
-    'win32',
+    {bounds: {x: 1200, y: 800, width: 50, height: 30}, maximized: false},
+    {x: 1080, y: 620, width: 360, height: 280},
+    {platform: 'win32'},
   );
-  assert.deepEqual(raisedToConfiguredMin, {
-    bounds: {x: 1080, y: 620, width: 360, height: 280},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 
   assert.deepEqual(platformMinimumSize({minWidth: 10, minHeight: 10}, 'win32'), {minWidth: 136, minHeight: 39});
   assert.deepEqual(platformMinimumSize({minWidth: 10, minHeight: 10}, 'darwin'), {minWidth: 120, minHeight: 48});
   assert.deepEqual(platformMinimumSize({minWidth: 10, minHeight: 10}, 'linux'), {minWidth: 120, minHeight: 48});
 
-  const hugeCorrupt = clampWindowPlacement(
-    {bounds: {x: 1e308, y: -1e308, width: 1e308, height: 1e20}, maximized: false},
+  assertClamped(
     primaryOnly,
-    MAIN_WINDOW_MIN_SIZE,
+    {bounds: {x: 1e308, y: -1e308, width: 1e308, height: 1e20}, maximized: false},
+    {x: 0, y: 24, width: 1440, height: 876},
   );
-  assert.deepEqual(hugeCorrupt, {
-    bounds: {x: 0, y: 24, width: 1440, height: 876},
-    maximized: false,
-    minWidth: 360,
-    minHeight: 280,
-  });
 });
 
 test('restoring clamped normal bounds sets minimum size and normal bounds before maximizing', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
-    await writeFile(join(dir, WINDOW_PLACEMENT_FILE), JSON.stringify({
+  await withPlacement(async (dir, screen, filePath) => {
+    await writeFile(filePath, JSON.stringify({
       version: 1,
       profiles: {
         default: {
@@ -373,8 +314,7 @@ test('restoring clamped normal bounds sets minimum size and normal bounds before
 });
 
 test('persists normal bounds across maximize, minimize, unmaximize, and detached user tiles without reopening tiles', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
+  await withPlacement(async (dir, screen) => {
     const first = createWindowPlacement({parseStoredTileKey, dataDir: dir, screen, debounceMs: 0});
     await first.load();
 
@@ -436,9 +376,8 @@ test('persists normal bounds across maximize, minimize, unmaximize, and detached
 });
 
 test('keeps profile switches isolated, cancels stale debounced writes, and cleans deleted profiles', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
-    await writeFile(join(dir, WINDOW_PLACEMENT_FILE), JSON.stringify({
+  await withPlacement(async (dir, screen, filePath) => {
+    await writeFile(filePath, JSON.stringify({
       version: 1,
       profiles: {
         work: {
@@ -451,7 +390,7 @@ test('keeps profile switches isolated, cancels stale debounced writes, and clean
     const controller = createWindowPlacement({parseStoredTileKey, dataDir: dir, screen, initialProfileSlug: 'default', debounceMs: 500});
     await controller.load();
 
-    const mainWin = new FakeWindow({x: 100, y: 100, width: 1200, height: 800});
+    const mainWin = new FakeWindow();
     controller.attachMainWindow(mainWin, null);
     mainWin.userMoveResize({x: 160, y: 110, width: 1240, height: 820});
     mainWin.userMaximize();
@@ -492,7 +431,7 @@ test('keeps profile switches isolated, cancels stale debounced writes, and clean
     assert.equal(controller.hasSavedPlacement(MAIN_WINDOW_TILE_KEY, 'work'), false);
 
     await controller.flush();
-    const persisted = JSON.parse(await readFile(join(dir, WINDOW_PLACEMENT_FILE), 'utf8'));
+    const persisted = JSON.parse(await readFile(filePath, 'utf8'));
     assert.equal(persisted.profiles.work, undefined);
     assert.equal(persisted.profiles.fresh, undefined);
     assert.deepEqual(persisted.profiles.default.main, {
@@ -503,10 +442,8 @@ test('keeps profile switches isolated, cancels stale debounced writes, and clean
 });
 
 test('missing and corrupt placement files are handled safely without discarding valid sibling entries', async () => {
-  await withTempDir(async dir => {
+  await withPlacement(async (dir, screen, filePath) => {
     const warnings: string[] = [];
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
-    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
 
     const missing = createWindowPlacement({parseStoredTileKey, dataDir: dir, screen, warn: msg => warnings.push(msg)});
     await missing.load();
@@ -565,12 +502,11 @@ test('missing and corrupt placement files are handled safely without discarding 
 });
 
 test('deleteProfile retires detached trackers pinned to the deleted profile so closing them never recreates records', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
+  await withPlacement(async (dir, screen) => {
     const controller = createWindowPlacement({parseStoredTileKey, dataDir: dir, screen, initialProfileSlug: 'work', debounceMs: 500});
     await controller.load();
 
-    const mainWin = new FakeWindow({x: 100, y: 100, width: 1200, height: 800});
+    const mainWin = new FakeWindow();
     controller.attachMainWindow(mainWin, null);
 
     const tileA = new FakeWindow({x: 50, y: 60, width: 620, height: 600}, DETACHED_WINDOW_MIN_SIZE);
@@ -594,22 +530,18 @@ test('deleteProfile retires detached trackers pinned to the deleted profile so c
     controller.captureOpenWindows();
     await controller.flush();
 
-    assert.equal(controller.hasSavedPlacement('tile:terminal', 'work'), false);
-    assert.equal(controller.hasSavedPlacement('tile:notes', 'work'), false);
-    assert.equal(controller.hasSavedPlacement(MAIN_WINDOW_TILE_KEY, 'work'), false);
+    const keys = ['tile:terminal', 'tile:notes', MAIN_WINDOW_TILE_KEY];
+    for (const key of keys) assert.equal(controller.hasSavedPlacement(key, 'work'), false, key);
 
     const reloaded = createWindowPlacement({parseStoredTileKey, dataDir: dir, screen, initialProfileSlug: 'work', debounceMs: 0});
     await reloaded.load();
-    assert.equal(reloaded.hasSavedPlacement('tile:terminal', 'work'), false);
-    assert.equal(reloaded.hasSavedPlacement('tile:notes', 'work'), false);
-    assert.equal(reloaded.hasSavedPlacement(MAIN_WINDOW_TILE_KEY, 'work'), false);
+    for (const key of keys) assert.equal(reloaded.hasSavedPlacement(key, 'work'), false, key);
   });
 });
 
 test('switching to maximized placement while hidden defers native maximize until show without leaking bounds', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
-    await writeFile(join(dir, WINDOW_PLACEMENT_FILE), JSON.stringify({
+  await withPlacement(async (dir, screen, filePath) => {
+    await writeFile(filePath, JSON.stringify({
       version: 1,
       profiles: {
         work: {
@@ -628,47 +560,31 @@ test('switching to maximized placement while hidden defers native maximize until
     controller.attachMainWindow(mainWin, null);
     mainWin.userMoveResize({x: 140, y: 90, width: 1020, height: 710});
 
-    controller.prepareProfileSwitch();
-    mainWin.userHide();
-    assert.equal(mainWin.isVisible(), false);
+    for (const [slug, bounds] of [
+      ['work', {x: 420, y: 140, width: 960, height: 640}],
+      ['other', {x: 260, y: 120, width: 880, height: 620}],
+    ] as const) {
+      controller.prepareProfileSwitch();
+      mainWin.userHide();
+      assert.equal(mainWin.isVisible(), false);
+      assert.equal(controller.completeProfileSwitch(slug, MAIN_WINDOW_MIN_SIZE), true);
+      assert.equal(mainWin.isVisible(), false);
+      if (slug === 'work') assert.equal(mainWin.isMaximized(), false);
 
-    assert.equal(controller.completeProfileSwitch('work', MAIN_WINDOW_MIN_SIZE), true);
-    assert.equal(mainWin.isVisible(), false);
-    assert.equal(mainWin.isMaximized(), false);
+      controller.captureOpenWindows();
+      if (slug === 'work') await controller.flush();
+      assert.deepEqual(controller.getSavedPlacement(MAIN_WINDOW_TILE_KEY, slug), {bounds, maximized: true});
 
-    controller.captureOpenWindows();
-    await controller.flush();
-    assert.deepEqual(controller.getSavedPlacement(MAIN_WINDOW_TILE_KEY, 'work'), {
-      bounds: {x: 420, y: 140, width: 960, height: 640},
-      maximized: true,
-    });
-
-    mainWin.userShow();
-    assert.equal(mainWin.isVisible(), true);
-    assert.equal(mainWin.isMaximized(), true);
-    assert.deepEqual(mainWin.normalBounds, {x: 420, y: 140, width: 960, height: 640});
-
-    controller.prepareProfileSwitch();
-    mainWin.userHide();
-    assert.equal(mainWin.isVisible(), false);
-    assert.equal(controller.completeProfileSwitch('other', MAIN_WINDOW_MIN_SIZE), true);
-    assert.equal(mainWin.isVisible(), false);
-    controller.captureOpenWindows();
-    assert.deepEqual(controller.getSavedPlacement(MAIN_WINDOW_TILE_KEY, 'other'), {
-      bounds: {x: 260, y: 120, width: 880, height: 620},
-      maximized: true,
-    });
-
-    mainWin.userShow();
-    assert.equal(mainWin.isMaximized(), true);
-    assert.deepEqual(mainWin.normalBounds, {x: 260, y: 120, width: 880, height: 620});
+      mainWin.userShow();
+      assert.equal(mainWin.isVisible(), true);
+      assert.equal(mainWin.isMaximized(), true);
+      assert.deepEqual(mainWin.normalBounds, bounds);
+    }
   });
 });
 
 test('bounded writer never replaces a good store with oversized unreadable data', async () => {
-  await withTempDir(async dir => {
-    const screen = makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]);
-    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
+  await withPlacement(async (dir, screen, filePath) => {
 
     const goodData = {
       version: 1 as const,
@@ -741,8 +657,7 @@ test('bounded writer never replaces a good store with oversized unreadable data'
 });
 
 test('a failed placement replacement cleans up and the next bounded snapshot still saves', async () => {
-  await withTempDir(async dir => {
-    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
+  await withPlacement(async (dir, screen, filePath) => {
     await mkdir(filePath);
     const warnings: string[] = [];
     const bounds = {x: 300, y: 125, width: 800, height: 650};
@@ -750,7 +665,7 @@ test('a failed placement replacement cleans up and the next bounded snapshot sti
     const controller = createWindowPlacement({
       parseStoredTileKey,
       dataDir: dir,
-      screen: makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]),
+      screen,
       maxBytes: expected.byteLength,
       debounceMs: 0,
       warn: message => warnings.push(message),
@@ -770,13 +685,12 @@ test('a failed placement replacement cleans up and the next bounded snapshot sti
 });
 
 test('an oversized placement file reports its limit and a malformed byte stream fails closed', async () => {
-  await withTempDir(async dir => {
-    const filePath = join(dir, WINDOW_PLACEMENT_FILE);
+  await withPlacement(async (dir, screen, filePath) => {
     const warnings: string[] = [];
     const controller = createWindowPlacement({
       parseStoredTileKey,
       dataDir: dir,
-      screen: makeScreen([{workArea: {x: 0, y: 0, width: 1920, height: 1040}}]),
+      screen,
       warn: message => warnings.push(message),
     });
     const data = JSON.stringify({version: 1, profiles: {default: {

@@ -8,12 +8,19 @@ import {browserActions, watchMainRenderer, type DesktopHandle} from '../../../ap
 import {registerVoice} from './voice';
 import type {VoiceNative} from './api';
 
-function harness(native: VoiceNative) {
+function harness(overrides: Partial<VoiceNative>) {
   const handlers = new Map<string, (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>>();
   const handle: DesktopHandle = <Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
     handlers.set(request.channel, (window, ...args) => run(window, ...request.parse(args)));
   };
-  const {takeMicrophone, releaseWindow} = registerVoice(handle, native, '/tmp/omgui-data');
+  const {takeMicrophone, releaseWindow} = registerVoice(handle, {
+    voiceAvailable: async () => true,
+    voiceStart: async () => {},
+    voiceStatus: async () => JSON.stringify(ended),
+    voiceMute: async () => {},
+    voiceStop: async () => JSON.stringify(ended),
+    ...overrides,
+  }, '/tmp/omgui-data');
   const call = (method: string, window: BrowserWindow, ...args: unknown[]) => {
     const handler = handlers.get(`omgui:${method}`);
     assert.ok(handler);
@@ -35,11 +42,7 @@ const ended: VoiceStatus = {
 
 test('a status read failure ends voice and delivers completed speech only to the owning window', async () => {
   const {call} = harness({
-    voiceAvailable: async () => true,
-    voiceStart: async () => {},
     voiceStatus: async () => { throw new Error('Status unavailable'); },
-    voiceMute: async () => {},
-    voiceStop: async () => JSON.stringify(ended),
   });
   const owner = focusedWindow();
   const other = focusedWindow();
@@ -52,11 +55,7 @@ test('a status read failure ends voice and delivers completed speech only to the
 test('only the connected voice owner can consume a single microphone grant', async () => {
   const owner = focusedWindow();
   const {call, takeMicrophone} = harness({
-    voiceAvailable: async () => true,
-    voiceStart: async () => {},
     voiceStatus: async () => JSON.stringify({...ended, phase: 'listening', sdpAnswer: 'answer'}),
-    voiceMute: async () => {},
-    voiceStop: async () => JSON.stringify(ended),
   });
   assert.throws(() => call('voiceStart', owner, session, token, ''), /Invalid live voice offer/);
   await call('voiceStart', owner, session, token, 'v=0\r\n');
@@ -76,9 +75,8 @@ test('browser voice uses the caller identity for every operation and releases a 
   const unexpected = () => assert.fail('Unexpected workspace effect');
   const actions = browserActions(() => ({} as BrowserWindow), unexpected, unexpected);
   const first = {}, second = {};
-  const a = '1'.repeat(32), b = '2'.repeat(32);
-  const status = {phase: 'listening', started: true, input: 0, output: 0, voice: null, muted: false,
-    mutePending: false, turns: [], error: null};
+  const a = token, b = '2'.repeat(32);
+  const status: VoiceStatus = {...ended, phase: 'listening', turns: []};
   let ready!: () => void;
   const pending = new Promise<void>(resolve => { ready = resolve; });
   const stopped: string[] = [], muted: string[] = [];
@@ -120,10 +118,7 @@ test('a navigation during microphone admission stops once, only when the main do
   let finish!: () => void;
   const stopped = new Promise<void>(resolve => { finish = resolve; });
   const {call, releaseWindow} = harness({
-    voiceAvailable: async () => true,
     voiceStart: async () => promise,
-    voiceStatus: async () => JSON.stringify(ended),
-    voiceMute: async () => {},
     voiceStop: async (_, id) => { stops.push(id); finish(); return JSON.stringify(ended); },
   });
   const owner = focusedWindow();

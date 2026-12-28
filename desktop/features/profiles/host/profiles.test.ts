@@ -22,10 +22,10 @@ const snapshot = {
 };
 
 const frame = {url: 'file:///desktop/dist/renderer/index.html'};
-function windowWith(id: number) {
+function windowWith(id: number, mainFrame = frame, isDestroyed = () => false) {
   return {
-    isDestroyed: () => false,
-    webContents: {id, isDestroyed: () => false, mainFrame: frame},
+    isDestroyed,
+    webContents: {id, isDestroyed, mainFrame},
   } as unknown as BrowserWindow;
 }
 const window = windowWith(1);
@@ -50,9 +50,7 @@ function setup(
     profilesSaveButton: async () => JSON.stringify(snapshot),
     profilesDeleteButton: async () => JSON.stringify(snapshot),
     profilesSaveBar: async () => JSON.stringify(snapshot),
-    profilesPrepareButton: async () => JSON.stringify({
-      id: 'plan-1', origin: 'local', actions: [{kind: 'notify', value: 'done'}], shellCwd: null,
-    }),
+    profilesPrepareButton: async () => prepared([{kind: 'notify', value: 'done'}]),
     profilesRunButtonShell: async () => null,
     profilesFinishButton: async () => {},
     ...native,
@@ -65,9 +63,9 @@ function setup(
     showMessageBox: async () => ({response: 0, checkboxChecked: false}),
     ...dialogs,
   }, () => false, plans);
-  const call = (channel: string, ...args: unknown[]) => handlers.get(`omgui:${channel}`)!(window, ...args);
   const callFrom = (sender: BrowserWindow, channel: string, ...args: unknown[]) =>
     handlers.get(`omgui:${channel}`)!(sender, ...args);
+  const call = (channel: string, ...args: unknown[]) => callFrom(window, channel, ...args);
   return {call, callFrom, profiles};
 }
 
@@ -119,46 +117,24 @@ test('export uses the host save dialog and never takes a destination from the re
 test('a window that closes during the dialog gets no import or export', async () => {
   let destroyed = false;
   const profilesImport = mock.fn(async () => JSON.stringify({slug: 'work', warnings: [], snapshot}));
-  const {call} = setup({profilesImport}, {
-    showSaveDialog: async () => { destroyed = true; return {canceled: false, filePath: '/tmp/in.omgui-profile'}; },
-  });
+  const profilesExport = mock.fn(async () => JSON.stringify({path: '/tmp/x', warnings: []}));
+  const {call} = setup({profilesImport});
   const closing = {
     isDestroyed: () => destroyed,
     webContents: {isDestroyed: () => false, mainFrame: frame},
   } as unknown as BrowserWindow;
-  const handlers = new Map<string, Handler>();
-  registerProfiles(<Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
-    handlers.set(request.channel, async (sender, ...args) => run(sender, ...request.parse(args)));
-  }, {
-    profilesSnapshot: async () => JSON.stringify(snapshot),
-    profilesSwitch: async () => JSON.stringify(snapshot),
-    profilesCreate: async () => JSON.stringify({createdSlug: 'work', snapshot}),
-    profilesRename: async () => JSON.stringify(snapshot),
-    profilesDelete: async () => JSON.stringify(snapshot),
-    profilesSaveLayout: async () => JSON.stringify(snapshot),
-    profilesExport: async () => JSON.stringify({path: '/tmp/x', warnings: []}),
-    profilesImport,
-    profilesActiveFolder: async () => '/data/profiles/work',
-    profilesSaveButton: async () => JSON.stringify(snapshot),
-    profilesDeleteButton: async () => JSON.stringify(snapshot),
-    profilesSaveBar: async () => JSON.stringify(snapshot),
-    profilesPrepareButton: async () => JSON.stringify({
-      id: 'plan-1', origin: 'local', actions: [{kind: 'notify', value: 'done'}], shellCwd: null,
-    }),
-    profilesRunButtonShell: async () => null,
-    profilesFinishButton: async () => {},
-  }, '/data', async () => '', {
+  const {callFrom} = setup({profilesImport, profilesExport}, {
     showSaveDialog: async () => { destroyed = true; return {canceled: false, filePath: '/tmp/x.omgui-profile'}; },
     showOpenDialog: async () => ({canceled: false, filePaths: ['/tmp/in.omgui-profile']}),
     showMessageBox: async () => ({response: 1, checkboxChecked: false}),
-  }, () => false);
-  const closingCall = (channel: string, ...args: unknown[]) => handlers.get(`omgui:${channel}`)!(closing, ...args);
+  });
 
-  assert.equal(await closingCall('profilesExport', 'work'), null);
-  assert.equal(await closingCall('profilesImport'), null);
+  assert.equal(await callFrom(closing, 'profilesExport', 'work'), null);
+  assert.equal(await callFrom(closing, 'profilesImport'), null);
+  assert.equal(profilesExport.mock.callCount(), 0);
   assert.equal(profilesImport.mock.callCount(), 0);
-
   assert.equal(await call('profilesImport'), null, 'the default dialog cancels');
+  assert.equal(profilesImport.mock.callCount(), 0);
 });
 
 const context = {session: 'local-session', project: 'Work'};
@@ -204,11 +180,16 @@ test('prepare compiles natively and a shell step runs once through its bound pla
   await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /Unknown button run/);
 });
 
-test('canceling a plan frees it and prevents later shell calls', async () => {
+function setupShell(output: string | null, dialogs: Partial<ProfileDialogs> = {}, plans: ButtonPlanOptions = {}) {
   const profilesPrepareButton = mock.fn(async () => prepared([{kind: 'shell', value: 'echo hi'}], '/tmp/work'));
-  const profilesRunButtonShell = mock.fn(async () => null);
+  const profilesRunButtonShell = mock.fn(async () => output);
   const profilesFinishButton = mock.fn(async () => {});
-  const {call} = setup({profilesPrepareButton, profilesRunButtonShell, profilesFinishButton});
+  const host = setup({profilesPrepareButton, profilesRunButtonShell, profilesFinishButton}, dialogs, undefined, plans);
+  return {...host, profilesRunButtonShell, profilesFinishButton};
+}
+
+test('canceling a plan frees it and prevents later shell calls', async () => {
+  const {call, profilesRunButtonShell, profilesFinishButton} = setupShell(null);
 
   await call('profilesPrepareButton', 'work', 'run', context);
   await call('profilesFinishButton', 'plan-1');
@@ -219,10 +200,7 @@ test('canceling a plan frees it and prevents later shell calls', async () => {
 
 test('expired plans are released and rejected', async () => {
   let at = 0;
-  const profilesPrepareButton = mock.fn(async () => prepared([{kind: 'shell', value: 'echo hi'}], '/tmp/work'));
-  const profilesRunButtonShell = mock.fn(async () => null);
-  const profilesFinishButton = mock.fn(async () => {});
-  const {call} = setup({profilesPrepareButton, profilesRunButtonShell, profilesFinishButton}, {}, async () => '', {
+  const {call, profilesRunButtonShell, profilesFinishButton} = setupShell(null, {}, {
     now: () => at,
     ttlMs: 1_000,
   });
@@ -236,10 +214,7 @@ test('expired plans are released and rejected', async () => {
 });
 
 test('another window cannot use or finish a plan', async () => {
-  const profilesPrepareButton = mock.fn(async () => prepared([{kind: 'shell', value: 'echo hi'}], '/tmp/work'));
-  const profilesRunButtonShell = mock.fn(async () => null);
-  const profilesFinishButton = mock.fn(async () => {});
-  const {call, callFrom} = setup({profilesPrepareButton, profilesRunButtonShell, profilesFinishButton});
+  const {call, callFrom, profilesRunButtonShell, profilesFinishButton} = setupShell(null);
   const other = windowWith(2);
 
   await call('profilesPrepareButton', 'work', 'run', context);
@@ -296,16 +271,9 @@ test('waiting plans are capped per window and finishing one frees a slot', async
   assert.equal(profilesPrepareButton.mock.callCount(), 3);
 });
 
-function shellPlan(command = 'echo hi', shellCwd = '/tmp/work') {
-  return prepared([{kind: 'shell', value: command}], shellCwd);
-}
-
 test('a denied shell approval releases the plan and never runs the native command', async () => {
-  const profilesPrepareButton = mock.fn(async () => shellPlan());
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
   const showMessageBox = mock.fn(async () => ({response: 1, checkboxChecked: false}));
-  const {call} = setup({profilesPrepareButton, profilesRunButtonShell, profilesFinishButton}, {showMessageBox});
+  const {call, profilesRunButtonShell, profilesFinishButton} = setupShell('hi', {showMessageBox});
 
   await call('profilesPrepareButton', 'work', 'run', context);
   await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /canceled/);
@@ -318,9 +286,7 @@ test('a denied shell approval releases the plan and never runs the native comman
 test('a reserved shell index blocks a concurrent approval', async () => {
   let approve: ((value: MessageBoxReturnValue) => void) | undefined;
   const showMessageBox = mock.fn(() => new Promise<MessageBoxReturnValue>(resolve => { approve = resolve; }));
-  const profilesPrepareButton = mock.fn(async () => shellPlan());
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const {call} = setup({profilesPrepareButton, profilesRunButtonShell}, {showMessageBox});
+  const {call, profilesRunButtonShell} = setupShell('hi', {showMessageBox});
 
   await call('profilesPrepareButton', 'work', 'run', context);
   const first = call('profilesRunButtonShell', 'plan-1', 0);
@@ -331,75 +297,32 @@ test('a reserved shell index blocks a concurrent approval', async () => {
   assert.equal(profilesRunButtonShell.mock.callCount(), 1);
 });
 
-test('a window destroyed during approval cannot approve the shell step', async () => {
-  let destroyed = false;
-  const customFrame = {url: 'file:///desktop/dist/renderer/index.html'};
-  const custom = {
-    isDestroyed: () => destroyed,
-    webContents: {id: 9, isDestroyed: () => destroyed, mainFrame: customFrame},
-  } as unknown as BrowserWindow;
-  const showMessageBox = mock.fn(async () => {
-    destroyed = true;
-    return {response: 0, checkboxChecked: false};
+for (const [name, id, change] of [
+  ['a window destroyed during approval cannot approve the shell step', 9, 'destroy'],
+  ['a navigation during approval invalidates the shell step', 10, 'navigate'],
+  ['a navigation before the shell call invalidates the plan', 11, 'before'],
+] as const) {
+  test(name, async () => {
+    let destroyed = false;
+    const customFrame = {...frame};
+    const custom = windowWith(id, customFrame, () => destroyed);
+    const navigate = () => { customFrame.url = 'file:///other/index.html'; };
+    const showMessageBox = mock.fn(async () => {
+      if (change === 'destroy') destroyed = true;
+      else navigate();
+      return {response: 0, checkboxChecked: false};
+    });
+    const {callFrom, profilesRunButtonShell, profilesFinishButton} = setupShell('hi', {showMessageBox});
+
+    await callFrom(custom, 'profilesPrepareButton', 'work', 'run', context);
+    if (change === 'before') navigate();
+    const reason = change === 'before' ? /no longer belongs/ : /changed while/;
+    await assert.rejects(callFrom(custom, 'profilesRunButtonShell', 'plan-1', 0), reason);
+    assert.equal(showMessageBox.mock.callCount(), change === 'before' ? 0 : 1);
+    assert.equal(profilesRunButtonShell.mock.callCount(), 0);
+    assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
   });
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
-  const {callFrom} = setup({
-    profilesPrepareButton: async () => shellPlan(),
-    profilesRunButtonShell,
-    profilesFinishButton,
-  }, {showMessageBox});
-
-  await callFrom(custom, 'profilesPrepareButton', 'work', 'run', context);
-  await assert.rejects(callFrom(custom, 'profilesRunButtonShell', 'plan-1', 0), /changed while/);
-  assert.equal(profilesRunButtonShell.mock.callCount(), 0);
-  assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
-});
-
-test('a navigation during approval invalidates the shell step', async () => {
-  const customFrame = {url: 'file:///desktop/dist/renderer/index.html'};
-  const custom = {
-    isDestroyed: () => false,
-    webContents: {id: 10, isDestroyed: () => false, mainFrame: customFrame},
-  } as unknown as BrowserWindow;
-  const showMessageBox = mock.fn(async () => {
-    customFrame.url = 'file:///other/index.html';
-    return {response: 0, checkboxChecked: false};
-  });
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
-  const {callFrom} = setup({
-    profilesPrepareButton: async () => shellPlan(),
-    profilesRunButtonShell,
-    profilesFinishButton,
-  }, {showMessageBox});
-
-  await callFrom(custom, 'profilesPrepareButton', 'work', 'run', context);
-  await assert.rejects(callFrom(custom, 'profilesRunButtonShell', 'plan-1', 0), /changed while/);
-  assert.equal(profilesRunButtonShell.mock.callCount(), 0);
-  assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
-});
-
-test('a navigation before the shell call invalidates the plan', async () => {
-  const customFrame = {url: 'file:///desktop/dist/renderer/index.html'};
-  const custom = {
-    isDestroyed: () => false,
-    webContents: {id: 11, isDestroyed: () => false, mainFrame: customFrame},
-  } as unknown as BrowserWindow;
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
-  const {callFrom} = setup({
-    profilesPrepareButton: async () => shellPlan(),
-    profilesRunButtonShell,
-    profilesFinishButton,
-  });
-
-  await callFrom(custom, 'profilesPrepareButton', 'work', 'run', context);
-  customFrame.url = 'file:///other/index.html';
-  await assert.rejects(callFrom(custom, 'profilesRunButtonShell', 'plan-1', 0), /no longer belongs/);
-  assert.equal(profilesRunButtonShell.mock.callCount(), 0);
-  assert.deepEqual(profilesFinishButton.mock.calls[0].arguments, ['/data', 'plan-1']);
-});
+}
 
 test('a plan that expires during approval cannot run', async () => {
   let at = 0;
@@ -407,13 +330,10 @@ test('a plan that expires during approval cannot run', async () => {
     at = 2_000;
     return {response: 0, checkboxChecked: false};
   });
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
-  const {call} = setup({
-    profilesPrepareButton: async () => shellPlan(),
-    profilesRunButtonShell,
-    profilesFinishButton,
-  }, {showMessageBox}, async () => '', {now: () => at, ttlMs: 1_000});
+  const {call, profilesRunButtonShell, profilesFinishButton} = setupShell('hi', {showMessageBox}, {
+    now: () => at,
+    ttlMs: 1_000,
+  });
 
   await call('profilesPrepareButton', 'work', 'run', context);
   await assert.rejects(call('profilesRunButtonShell', 'plan-1', 0), /expired while/);
@@ -424,13 +344,7 @@ test('a plan that expires during approval cannot run', async () => {
 test('finishing during approval prevents the pending shell step', async () => {
   let approve: ((value: MessageBoxReturnValue) => void) | undefined;
   const showMessageBox = mock.fn(() => new Promise<MessageBoxReturnValue>(resolve => { approve = resolve; }));
-  const profilesRunButtonShell = mock.fn(async () => 'hi');
-  const profilesFinishButton = mock.fn(async () => {});
-  const {call} = setup({
-    profilesPrepareButton: async () => shellPlan(),
-    profilesRunButtonShell,
-    profilesFinishButton,
-  }, {showMessageBox});
+  const {call, profilesRunButtonShell, profilesFinishButton} = setupShell('hi', {showMessageBox});
 
   await call('profilesPrepareButton', 'work', 'run', context);
   const pending = call('profilesRunButtonShell', 'plan-1', 0);
@@ -522,11 +436,8 @@ test('imported confirmation allows the Diff command and denies after expiry or n
   await assert.rejects(expired.call('profilesConfirmButton', 'plan-1'), /expired/);
   assert.equal(profilesFinishButton.mock.callCount(), 1);
 
-  const customFrame = {url: 'file:///desktop/dist/renderer/index.html'};
-  const custom = {
-    isDestroyed: () => false,
-    webContents: {id: 12, isDestroyed: () => false, mainFrame: customFrame},
-  } as unknown as BrowserWindow;
+  const customFrame = {...frame};
+  const custom = windowWith(12, customFrame);
   const navigated = setup({
     profilesPrepareButton: async () => prepared([{kind: 'open', value: 'diff'}], null, 'imported'),
   });
@@ -539,18 +450,14 @@ test('window close, renderer loss and main-frame navigation release every plan',
   const {EventEmitter} = await import('node:events');
   function fakeWindow(id: number) {
     const web = Object.assign(new EventEmitter(), {
-      id, isDestroyed: () => false, mainFrame: {url: 'file:///desktop/dist/renderer/index.html'},
+      id, isDestroyed: () => false, mainFrame: {...frame},
     });
     const win = Object.assign(new EventEmitter(), {isDestroyed: () => false, webContents: web});
     return {win: win as unknown as BrowserWindow, events: {window: win, web}};
   }
 
   for (const kind of ['closed', 'render-process-gone', 'navigation', 'same-document'] as const) {
-    const profilesFinishButton = mock.fn(async () => {});
-    const {callFrom, profiles} = setup({
-      profilesPrepareButton: async () => shellPlan(),
-      profilesFinishButton,
-    });
+    const {callFrom, profiles, profilesFinishButton} = setupShell(null);
     const fake = fakeWindow(20);
     watchMainRenderer(fake.win, {profiles, accounts() {}, voice() {}, terminal() {}, notes() {}});
     await callFrom(fake.win, 'profilesPrepareButton', 'work', 'run', context);

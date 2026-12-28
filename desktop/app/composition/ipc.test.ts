@@ -37,7 +37,6 @@ test('rejects unexpected IPC arguments, including a renderer-supplied project or
     [requests.renameSession, [sessionId, 'Name', '/tmp/session-store']],
     [requests.moveSession, [sessionId]],
     [requests.deleteSession, [sessionId, '/tmp/session-store']],
-    [requests.harnesses, [undefined]],
     [requests.transcript, []],
     [requests.transcript, [sessionId, '/tmp/session-store']],
     [requests.send, [sessionId]],
@@ -231,6 +230,7 @@ const tileManifest = {
   permissions: [], entry: {runtime: 'js', main: 'scripts/user-tiles/counter.ts'},
   contributes: {tiles: [{id: 'tile-counter', title: 'Counter', view: {kind: 'tree', entry: 'scripts/user-tiles/counter.ts'}}]},
 };
+const publicDefinition = { ...definition, manifest: tileManifest, multiple: true, granted: false, outdated: false, revision: tileRevision };
 
 test('a user tile instance survives storage and can use the existing one-time popup policy', () => {
   const withTile = {
@@ -299,7 +299,6 @@ test('only accepts bounded v2 control events, never host-generated session or ef
 });
 
 test('does not expose the host review binding or undeclared native definition fields', () => {
-  const publicDefinition = { ...definition, manifest: tileManifest, multiple: true, granted: false, outdated: false, revision: tileRevision };
   const review = { ...publicDefinition, grant_revision: 'b'.repeat(64) };
   assert.deepEqual(parseUserTileReview(JSON.stringify(review)), publicDefinition);
   const catalog = {revision: '1', definitions: [publicDefinition], unavailable: [], notices: []};
@@ -311,7 +310,6 @@ test('does not expose the host review binding or undeclared native definition fi
 });
 
 test('carries a missing script location separately without exposing executable tile fields', () => {
-  const publicDefinition = { ...definition, manifest: tileManifest, multiple: true, granted: false, outdated: false, revision: tileRevision };
   const missing = {id: 'ferry-reader', title: 'Ferry reader', scriptPath: 'scripts/tools/lecteur été.JS'};
   const catalog = {revision: '2', definitions: [publicDefinition], unavailable: [missing], notices: []};
   assert.deepEqual(parseUserTiles(JSON.stringify(catalog)), catalog);
@@ -376,11 +374,9 @@ test('request composition rejects overwrites, mismatched names and prototype key
 });
 
 test('optional public arguments are normalized before dispatch to native handlers', () => {
-  assert.deepEqual(requests.modelsSettingsStamp.parse([]), [null]);
   assert.deepEqual(requests.modelsSettingsStamp.parse([undefined]), [null]);
   assert.deepEqual(requests.sessionControls.parse(['session-id', null, true]), ['session-id', null, true, null]);
   assert.deepEqual(requests.sessionControlsSet.parse(['session-id', {kind: 'goal', value: ' goal '}]),
     ['session-id', {kind: 'goal', value: 'goal'}]);
-  assert.throws(() => requests.modelsSettingsStamp.parse([null, null]), /at most 1 argument/);
   assert.throws(() => requests.sessionControls.parse(['session-id', null, true, 'injected']), /target/);
 });

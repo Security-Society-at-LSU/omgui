@@ -24,84 +24,81 @@ function setup(native: UsageNative) {
   return (window: number, channel: string, ...args: unknown[]) => handlers.get(channel)!({id: window} as BrowserWindow, args);
 }
 
-test('history reads share a pending and cached result across windows without starting live usage', async () => {
-  let finish!: (value: string) => void;
+function historyReader(read: () => string | Promise<string>) {
   let reads = 0;
   const invoke = setup({
     usageReport: async (_dir, mode) => {
       assert.equal(mode, 'history');
       reads++;
-      return new Promise(resolve => { finish = resolve; });
+      return read();
     },
     sessionUsage: async () => assert.fail('history read must not load a session'),
-    usageRedeemReset: async () => assert.fail('unexpected reset'),
+    usageRedeemReset: async () => assert.fail('history read must not redeem'),
   });
-  const channel = usageRequests.usageReport.channel;
-  const first = invoke(1, channel, 'history', false);
-  const another = invoke(2, channel, 'history', false);
+  const history = (window: number) => invoke(window, usageRequests.usageReport.channel, 'history', false) as Promise<UsageReport>;
+  return {history, reads: () => reads};
+}
+
+test('history reads share a pending and cached result across windows without starting live usage', async () => {
+  let finish!: (value: string) => void;
+  const {history, reads} = historyReader(() => new Promise<string>(resolve => { finish = resolve; }));
+  const first = history(1);
+  const another = history(2);
   finish(JSON.stringify({...empty, generatedAt: 123}));
   await Promise.all([first, another]);
-  const cached = await invoke(3, channel, 'history', false) as UsageReport;
+  const cached = await history(3);
   assert.equal(cached.generatedAt, 123);
-  assert.equal(reads, 1);
+  assert.equal(reads(), 1);
 });
 
 test('a failed history refresh keeps cached providers stale and recovers on the next success', async () => {
   const anthropic = {id: 'anthropic', name: 'Anthropic', capacity: null, accounts: []};
   const antigravity = {id: 'antigravity', name: 'Antigravity', capacity: null, accounts: []};
   let result: string | Error = JSON.stringify({...empty, generatedAt: 100, showSummary: false, providers: [anthropic]});
-  let reads = 0;
   let now = 1_000_000;
   const clock = Date.now;
   Date.now = () => now;
   try {
-    const invoke = setup({
-      usageReport: async (_dir, mode) => {
-        assert.equal(mode, 'history');
-        reads++;
-        if (result instanceof Error) throw result;
-        return result;
-      },
-      sessionUsage: async () => assert.fail('history read must not load a session'),
-      usageRedeemReset: async () => assert.fail('history refresh must not redeem'),
+    const {history, reads} = historyReader(() => {
+      if (result instanceof Error) throw result;
+      return result;
     });
-    const channel = usageRequests.usageReport.channel;
-    const initial = await invoke(1, channel, 'history', false) as UsageReport;
+    const initial = await history(1);
     assert.deepEqual(initial.providers, [anthropic]);
     now += USAGE_REFRESH_MS - 1;
-    assert.deepEqual((await invoke(2, channel, 'history', false) as UsageReport).providers, [anthropic]);
-    assert.equal(reads, 1);
+    assert.deepEqual((await history(2)).providers, [anthropic]);
+    assert.equal(reads(), 1);
 
     result = new Error('usage read failed');
     now += 1;
     const [failed, shared] = await Promise.all([
-      invoke(1, channel, 'history', false),
-      invoke(2, channel, 'history', false),
-    ]) as UsageReport[];
-    assert.equal(reads, 2);
+      history(1),
+      history(2),
+    ]);
+    assert.equal(reads(), 2);
     for (const report of [failed, shared]) {
       assert.equal(report.reportError, 'Could not read usage.');
       assert.equal(report.showSummary, false);
       assert.deepEqual(report.providers, [anthropic]);
     }
-    assert.equal((await invoke(3, channel, 'history', false) as UsageReport).reportError, 'Could not read usage.');
-    assert.equal(reads, 2);
+    assert.equal((await history(3)).reportError, 'Could not read usage.');
+    assert.equal(reads(), 2);
 
     result = JSON.stringify({...empty, providers: [antigravity], reportError: 'Partial usage.'});
     now += USAGE_REFRESH_MS;
-    const partial = await invoke(1, channel, 'history', false) as UsageReport;
+    const partial = await history(1);
     assert.equal(partial.reportError, 'Partial usage.');
     assert.deepEqual(partial.providers, [anthropic, antigravity]);
 
     result = JSON.stringify({...empty, providers: [], reportError: null});
     now += USAGE_REFRESH_MS;
-    const emptySuccess = await invoke(1, channel, 'history', false) as UsageReport;
+    const emptySuccess = await history(1);
     assert.equal(emptySuccess.reportError, null);
     assert.deepEqual(emptySuccess.providers, []);
 
     result = new Error('usage read failed');
     now += USAGE_REFRESH_MS;
-    assert.deepEqual((await invoke(1, channel, 'history', false) as UsageReport).providers, []);
+    assert.deepEqual((await history(1)).providers, []);
   } finally {
     Date.now = clock;
   }

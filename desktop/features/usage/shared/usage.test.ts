@@ -5,12 +5,12 @@ import {parseSessionUsage, usageRequests, type SessionUsageMetric} from './api';
 const session = 'a'.repeat(32);
 
 test('saved session usage distinguishes unknown, measured zero, and partial totals', () => {
-  assert.deepEqual(parseSessionUsage(JSON.stringify({
-    cost: {value: 0, partial: false}, tokens: {value: null, partial: true},
-  })), {cost: {value: 0, partial: false}, tokens: {value: null, partial: true}});
-  assert.deepEqual(parseSessionUsage(JSON.stringify({
-    cost: {value: 0.0125, partial: true}, tokens: {value: 17, partial: false},
-  })).tokens.value, 17);
+  for (const metrics of [
+    {cost: {value: 0, partial: false}, tokens: {value: null, partial: true}},
+    {cost: {value: 0.0125, partial: true}, tokens: {value: 17, partial: false}},
+  ]) {
+    assert.deepEqual(parseSessionUsage(JSON.stringify(metrics)), metrics);
+  }
 });
 
 test('invalid session usage cannot look like a real total or select an arbitrary saved session', () => {

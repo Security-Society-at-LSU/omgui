@@ -35,37 +35,29 @@ function snapshot(): Record<string, unknown> {
 }
 
 test('parses a peer snapshot and each screen shape', () => {
-  const parsed = parsePeersSnapshot(JSON.stringify(snapshot()));
-  assert.equal(parsed.node.running, true);
-  assert.equal(parsed.peers[0]?.transport, 'direct (QUIC)');
-  assert.deepEqual(parsed.peers[0]?.lastSeenMs, 1_699_999_000_000);
-  assert.equal(parsed.remoteSessions[0]?.canDrive, true);
-  assert.equal(parsed.resources[0]?.initial, 'fork');
-  assert.deepEqual(parsed.screen, {kind: 'panel'});
+  const example = snapshot();
+  const parsed: PeersSnapshot = parsePeersSnapshot(JSON.stringify(example));
+  assert.deepEqual(parsed, example);
+  assert.deepEqual(PERMISSIONS, ['view', 'suggest', 'drive', 'fork']);
+  assert.deepEqual(parsed.resources[0]?.permissions, ['suggest', 'drive', 'fork']);
   const peers = parsed.peers.map(row => ({...row, privateField: true}));
   assert.deepEqual(parsePeersSnapshot(JSON.stringify({...snapshot(), peers})), parsed);
   assert.deepEqual(parsePeersSnapshot(JSON.stringify({...snapshot(), node: {running: false}})).node,
     {running: false, startError: null, notice: null});
 
-  const folder = parsePeersSnapshot(JSON.stringify({
-    ...snapshot(),
-    screen: {
+  for (const screen of [
+    {
       kind: 'folder', id: '1', peer: other, peerName: 'peer', folder: '/srv/share', canWrite: true, path: 'docs',
       entries: [{name: 'notes.md', dir: false, size: 12}, {name: 'images', dir: true, size: 0}] satisfies FolderEntry[],
       file: {path: 'docs/notes.md', size: 12, binary: false},
     },
-  }));
-  assert.equal(folder.screen.kind, 'folder');
-  assert.equal(folder.screen.kind === 'folder' ? folder.screen.entries[1]?.dir : undefined, true);
-  assert.equal(folder.screen.kind === 'folder' ? folder.screen.id : undefined, '1');
-
-  const remote = parsePeersSnapshot(JSON.stringify({
-    ...snapshot(),
-    screen: {kind: 'remote', id: '2', peer: other, peerName: 'peer', session: 'session-1', title: 'A session', canDrive: false, canFork: true, notice: 'View only'},
-  }));
-  assert.equal(remote.screen.kind, 'remote');
-  assert.equal(remote.screen.kind === 'remote' ? remote.screen.notice : undefined, 'View only');
-  assert.equal(remote.screen.kind === 'remote' ? remote.screen.id : undefined, '2');
+    {
+      kind: 'remote', id: '2', peer: other, peerName: 'peer', session: 'session-1', title: 'A session',
+      canDrive: false, canFork: true, notice: 'View only',
+    },
+  ]) {
+    assert.deepEqual(parsePeersSnapshot(JSON.stringify({...snapshot(), screen})).screen, screen);
+  }
 });
 
 test('rejects malformed peer snapshots instead of passing them to the renderer', () => {
@@ -119,25 +111,11 @@ test('folder paths stay inside the share', () => {
 });
 
 test('grant requests carry every field and check their bounds', () => {
-  const grant = parseGrantRequest({
+  const grant = {
     peer: other, resource: CHOSEN_FOLDER, permission: 'view', ttlHours: 24, reshare: false, futureSessions: false, sshConfirmed: false,
-  });
-  assert.deepEqual(grant, {
-    peer: other, resource: CHOSEN_FOLDER, permission: 'view', ttlHours: 24, reshare: false, futureSessions: false, sshConfirmed: false,
-  });
-  assert.throws(() => parseGrantRequest({
-    peer: other, resource: CHOSEN_FOLDER, permission: 'view', ttlHours: 0, reshare: false, futureSessions: false, sshConfirmed: false,
-  }), /between 1 and 87600 hours/);
-  assert.throws(() => parseGrantRequest({
-    peer: other, resource: CHOSEN_FOLDER, permission: 'admin', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false,
-  }), /Invalid permission/);
-  assert.throws(() => parseGrantRequest({
-    peer: other, resource: CHOSEN_FOLDER, permission: 'view', ttlHours: 1, reshare: false, futureSessions: false, sshConfirmed: false, extra: 1,
-  }), /Invalid grant/);
-});
-
-test('snapshot types stay aligned with the four permissions', () => {
-  const parsed: PeersSnapshot = parsePeersSnapshot(JSON.stringify(snapshot()));
-  assert.deepEqual(PERMISSIONS, ['view', 'suggest', 'drive', 'fork']);
-  assert.deepEqual(parsed.resources[0]?.permissions, ['suggest', 'drive', 'fork']);
+  };
+  assert.deepEqual(parseGrantRequest({...grant}), grant);
+  assert.throws(() => parseGrantRequest({...grant, ttlHours: 0}), /between 1 and 87600 hours/);
+  assert.throws(() => parseGrantRequest({...grant, permission: 'admin', ttlHours: 1}), /Invalid permission/);
+  assert.throws(() => parseGrantRequest({...grant, ttlHours: 1, extra: 1}), /Invalid grant/);
 });

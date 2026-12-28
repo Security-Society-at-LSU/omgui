@@ -10,13 +10,12 @@ test('a host key answer names one live question and exactly trust or reject', ()
   assert.deepEqual(answer.parse([7, 'Trust']), [7, 'Trust']);
   assert.deepEqual(answer.parse([7, 'Reject']), [7, 'Reject']);
   assert.equal(hostPromptAnswer('Reject'), 'Reject');
-  assert.throws(() => answer.parse([0, 'Trust']), TypeError);
-  assert.throws(() => answer.parse([-1, 'Trust']), TypeError);
-  assert.throws(() => answer.parse([1.5, 'Trust']), TypeError);
-  assert.throws(() => answer.parse(['7', 'Trust']), TypeError);
-  assert.throws(() => answer.parse([7, 'Allow']), TypeError);
-  assert.throws(() => answer.parse([7, 'trust']), TypeError);
-  assert.throws(() => answer.parse([7]), TypeError);
+  for (const args of [
+    [0, 'Trust'], [-1, 'Trust'], [1.5, 'Trust'], ['7', 'Trust'],
+    [7, 'Allow'], [7, 'trust'], [7],
+  ]) {
+    assert.throws(() => answer.parse(args), TypeError);
+  }
 });
 
 test('host limits reject invalid grants before a confirmation and count UTF-8 bytes', () => {

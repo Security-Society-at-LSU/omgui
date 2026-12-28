@@ -104,7 +104,6 @@ test('desktop-only configuration edits are rejected before confirmation or nativ
   const edit = mock.fn(async () => 'null');
   const confirm = mock.fn(async () => { throw new Error('Unexpected prompt'); });
   registerDomainScreens(actions.share, {modelsEdit: edit} as never, '/data', () => null, confirm);
-  const revision = 'a'.repeat(64);
   const target = {session: null, projectToken: null};
   const base = {id: revision, revision};
   const draft = {name: 'demo', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};

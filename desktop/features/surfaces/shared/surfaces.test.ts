@@ -80,13 +80,9 @@ test('page addresses keep to web pages', () => {
 test('input keeps to the surface protocol', () => {
   const modifiers = {shift: false, ctrl: false, alt: true, meta: false};
   const buttons: SurfaceButton[] = ['left', 'middle', 'right', 'back', 'forward'];
-  for (const button of buttons) {
-    const pressed = {kind: 'mouseButton', x: 1, y: 2, button, pressed: true, modifiers};
-    assert.deepEqual(parseSurfaceInput(pressed), pressed);
-  }
   for (const input of [
     {kind: 'mouseMove', x: 0, y: 8192},
-    {kind: 'mouseButton', x: 1, y: 2, button: 'back', pressed: true, modifiers},
+    ...buttons.map(button => ({kind: 'mouseButton', x: 1, y: 2, button, pressed: true, modifiers})),
     {kind: 'scroll', x: 1, y: 2, dx: -40, dy: 120, modifiers},
     {kind: 'key', key: 'ArrowLeft', code: 'ArrowLeft', pressed: false, modifiers},
     {kind: 'text', text: 'ü'},
