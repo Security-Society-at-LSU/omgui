@@ -61,7 +61,7 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.4")), target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
-    Profile { harness: "opencode", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.19.6")), target: OPENCODE_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1295 (Windows)" },
+    Profile { harness: "opencode", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.19.6")), target: OPENCODE_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1295, #1448 (Windows)" },
     Profile { harness: "acp", agent: Some("opencode"), os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.19.6")), target: &[AccessLevel::ReadOnly], caller: false, auto_approval: false, usage: false, evidence: "#1293 (Windows)" },
 ];
 
@@ -252,9 +252,9 @@ mod tests {
     }
 
     #[test]
-    fn opencode_rows_cover_one_version_and_never_qualify_callers_or_other_agents() {
+    fn opencode_rows_cover_one_version_and_never_qualify_acp_callers_or_other_agents() {
         let row = |os, harness, agent, version| qualify_on(os, harness, agent, version).available().map(|profile| (profile.target, profile.caller));
-        assert_eq!(row(Os::Windows, "opencode", None, "1.19.6"), Some((OPENCODE_TARGET, false)));
+        assert_eq!(row(Os::Windows, "opencode", None, "1.19.6"), Some((OPENCODE_TARGET, true)));
         assert!(!OPENCODE_TARGET.contains(&AccessLevel::Edits), "Edits can create files through a link that leaves the project");
         assert_eq!(row(Os::Windows, "acp", Some("opencode"), "1.19.6"), Some((&[AccessLevel::ReadOnly][..], false)));
         for (harness, agent) in [("acp", None), ("acp", Some("gemini")), ("opencode", Some("opencode"))] {
