@@ -33,7 +33,7 @@ bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"
 byteorder = { version = "1" }
 bytes = { version = "1", features = ["serde"] }
 const-oid = { version = "0.9", default-features = false, features = ["db", "std"] }
-der = { version = "0.7", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
+der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "oid"] }
 either = { version = "1", features = ["use_std"] }
