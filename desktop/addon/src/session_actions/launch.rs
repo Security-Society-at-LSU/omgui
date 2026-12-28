@@ -4,12 +4,12 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::attr;
 use crate::maintenance::updates::{installation, launch};
 use omgui_node_surfaces::surfaces;
-use crate::tool_actions::{sandbox, session_tools, tools};
+use crate::tool_actions::{sandbox, session_tools};
 
 use crate::runtime::Lease;
 use omgui_napi::{blocking, Operation};
 
-async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config: &mut SessionConfig) -> Option<tools::SessionToolsLaunch> {
+async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config: &mut SessionConfig) -> Option<omgui_mcp::DropGuard> {
     if config.delegated_access.is_some() || app.binding(&config.session_id).is_some() { return None; }
     let capabilities = app.adapter(harness)?.capabilities();
     let session = config.session_id.clone();
@@ -55,11 +55,9 @@ pub(super) async fn open(lease: &Lease, app: &AppHandle, id: &str, new: Option<(
             sandbox::contribute(app, harness, resume, &mut config).await;
             tools
         } else { None };
-        let result = match (&target, resume) {
-            (Some((harness, _)), None) => app.start(harness, config).await,
-            _ => app.resume(id, config).await,
-        };
-        if let (Ok(_), Some(tools)) = (&result, tools) { tools.commit(); }
-        result
+        match (&target, resume) {
+            (Some((harness, _)), None) => app.start_with_tools(harness, config, tools).await,
+            _ => app.resume_with_tools(id, config, tools).await,
+        }
     }).await.map(drop).operation(if resume.is_some() { "Resume session" } else { "Start session" })
 }

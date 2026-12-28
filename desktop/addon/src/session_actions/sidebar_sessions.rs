@@ -90,7 +90,6 @@ async fn delete_session(data_dir: String, id: String) -> Result<()> {
         let id = id.clone();
         move || app.request_close(&id).operation("Close session")
     }).await?;
-    lease.tools().forget_session(&id);
     if let Err(error) = closing.finish(true, false).await {
         let app = app.clone();
         let session = id.clone();

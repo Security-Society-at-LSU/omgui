@@ -53,4 +53,4 @@ pub fn allow_all(_: &str, _: &str) -> bool {
     true
 }
 
-pub use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::{CancellationToken, DropGuard};
