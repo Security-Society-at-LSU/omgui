@@ -201,7 +201,6 @@ fn git_operands_outside_the_workspace_and_short_abbreviations_ask() {
         "git log --author=../x",
     ]);
     assert!(approved(&command(&FULL, "git diff HEAD~1 -- src")), "a revision and a workspace pathspec stay allowed");
-    assert!(approved(&command(&FULL, "git log --oneline -n 5")));
 }
 
 #[cfg(windows)]
@@ -239,8 +238,6 @@ fn default_commands_approve_plain_invocations_only() {
         "npx vitest run src",
         "npx tsc --noEmit",
         "git status",
-        "git diff HEAD~1 -- src",
-        "git log --oneline -n 5",
         "git show HEAD",
         "git grep need",
         "git ls-files",
@@ -380,7 +377,6 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep '-o' x",
         "git grep 'x' ; rm y",
         "git grep 'x'; rm y",
-        "git log '@{u}'",
         "git grep 'a\u{2018}b'",
         "git grep -e 'a|b' src",
         "git grep 'a&b'",

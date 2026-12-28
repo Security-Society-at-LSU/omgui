@@ -163,12 +163,16 @@ pub(in crate::docker) mod socket {
         stream.flush().await.unwrap();
     }
 
+    fn engine_fixture() -> (tempfile::TempDir, TestListener, Engine, ContainerId) {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, path) = TestListener::bind(dir.path());
+        let id: ContainerId = "a".repeat(64).parse().unwrap();
+        (dir, listener, test_engine(path), id)
+    }
+
     #[tokio::test]
     async fn log_tail_respects_since_and_caps_total_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut listener, path) = TestListener::bind(dir.path());
-        let engine = test_engine(path);
-        let id: ContainerId = "a".repeat(64).parse().unwrap();
+        let (_dir, mut listener, engine, id) = engine_fixture();
         let server = async {
             let (stream, _, _) = expect(&mut listener, &format!("GET /v1.52/containers/{id}/json")).await;
             respond_json(stream, "200 OK", json!({"Id": id})).await;
@@ -188,10 +192,7 @@ pub(in crate::docker) mod socket {
 
     #[tokio::test]
     async fn refuses_a_container_name_that_looks_like_the_requested_full_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut listener, path) = TestListener::bind(dir.path());
-        let engine = test_engine(path);
-        let id: ContainerId = "a".repeat(64).parse().unwrap();
+        let (_dir, mut listener, engine, id) = engine_fixture();
         let server = async {
             let (stream, _, _) = expect(&mut listener, &format!("GET /v1.52/containers/{id}/json")).await;
             respond_json(stream, "200 OK", json!({"Id": "b".repeat(64)})).await;
@@ -203,10 +204,7 @@ pub(in crate::docker) mod socket {
 
     #[tokio::test]
     async fn approved_shell_uses_a_bidirectional_upgrade_and_never_requests_elevation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut listener, path) = TestListener::bind(dir.path());
-        let engine = test_engine(path);
-        let id: ContainerId = "a".repeat(64).parse().unwrap();
+        let (_dir, mut listener, engine, id) = engine_fixture();
         let exec_id = "b".repeat(64);
         let server = async {
             let (stream, _, _) = expect(&mut listener, &format!("GET /v1.52/containers/{id}/json")).await;
@@ -239,10 +237,7 @@ pub(in crate::docker) mod socket {
 
     #[tokio::test]
     async fn run_command_polls_exec_inspect_when_running_once_after_stream_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut listener, path) = TestListener::bind(dir.path());
-        let engine = test_engine(path);
-        let id: ContainerId = "a".repeat(64).parse().unwrap();
+        let (_dir, mut listener, engine, id) = engine_fixture();
         let exec_id = "b".repeat(64);
         let server = tokio::spawn({
             let id = id.clone();

@@ -190,23 +190,21 @@ fn foreign_dev_edges_require_a_separate_current_justification() {
 
 #[test]
 fn forbidden_boundary_edges_are_rejected_even_if_allowlisted() {
-    let temp = workspace(&[
+    let forbidden: [&str; 3] = [
         "omgui-harness-claude -> omgui-harness",
         "omgui-node-sessions -> omgui-app",
         "omgui-node-sessions -> omgui-harness",
-    ]);
+    ];
+    let temp = workspace(&forbidden);
     let root = temp.path();
     package(root, "omgui-app", "", "");
     package(root, "omgui-harness", "", "");
     package(root, "omgui-harness-claude", "[dependencies]\nomgui-harness = {path='../omgui-harness'}", "");
     package(root, "omgui-node-sessions", "[dependencies]\nomgui-app = {path='../omgui-app'}\nomgui-harness = {path='../omgui-harness'}", "");
     let (_, errors) = lint(root, false);
-    for expected in [
-        "forbidden boundary edge: omgui-harness-claude -> omgui-harness",
-        "forbidden boundary edge: omgui-node-sessions -> omgui-app",
-        "forbidden boundary edge: omgui-node-sessions -> omgui-harness",
-    ] {
-        assert!(errors.contains(expected), "missing {expected} in {errors}");
+    for edge in forbidden {
+        let expected = format!("forbidden boundary edge: {edge}");
+        assert!(errors.contains(&expected), "missing {expected} in {errors}");
     }
 }
 
