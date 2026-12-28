@@ -149,11 +149,12 @@ impl Bound {
     }
 }
 
-enum PromptTarget<'a> {
+pub(crate) enum PromptTarget<'a> {
     Send(Option<&'a Arc<SessionWriter>>),
     Queue(&'a Slot),
     Steer(Arc<dyn HarnessSession>, NodeId),
     Prepared(Option<&'a Arc<dyn HarnessSession>>, Option<(String, bool)>),
+    Reserved(&'a Arc<dyn HarnessSession>),
 }
 
 impl SlotState {
@@ -719,7 +720,7 @@ impl Application {
         self.send_to(id, prompt, PromptTarget::Prepared(None, shell)).await
     }
 
-    async fn send_to(&self, id: &str, prompt: Prompt, target: PromptTarget<'_>) -> Result<()> {
+    pub(crate) async fn send_to(&self, id: &str, prompt: Prompt, target: PromptTarget<'_>) -> Result<()> {
         let slot = self.require_slot(id)?;
         self.send_inner(id, &slot, prompt, target).await.map(drop).map_err(DeliveryError::into_error)
     }
@@ -755,20 +756,21 @@ impl Application {
     {
         use DeliveryError::{Rejected, Uncertain};
         match target {
-            PromptTarget::Prepared(expected, _) => check_binding(running, expected).map_err(Rejected)?,
+            PromptTarget::Prepared(Some(binding), _) | PromptTarget::Reserved(binding) => check_binding(running, Some(binding)).map_err(Rejected)?,
             PromptTarget::Send(Some(writer)) if !Arc::ptr_eq(writer, &live.writer) =>
                 return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced"))),
             _ => {}
         }
         let shell = matches!(target, PromptTarget::Prepared(_, Some(_)));
         let plan = self.check_send_plan(running.as_ref(), live, shell).map_err(Rejected)?;
-        let reserve = || self.reserve_delegated_turn(id).map_err(|reason| Rejected(omgui_util_api::error::err(Errc::Busy, reason)));
-        let shell = match target {
-            PromptTarget::Prepared(_, shell) => shell,
+        let busy = |reason| Rejected(omgui_util_api::error::err(Errc::Busy, reason));
+        let (shell, reservation) = match target {
+            PromptTarget::Reserved(_) => (None, None),
+            PromptTarget::Prepared(_, shell) => (shell, Some(self.with_orchestration(|runtime| runtime.reserve_send(id)))),
             PromptTarget::Steer(binding, turn) => {
                 check_binding(running, Some(&binding)).map_err(Rejected)?;
                 steering_turn(running.as_ref(), &live.writer, Some(turn)).map_err(Rejected)?;
-                reserve()?;
+                self.reserve_delegated_turn(id).map_err(busy)?;
                 if prompt.by.is_empty() { prompt.by.clone_from(&self.0.node); }
                 if plan { prompt.text = plan::wrap_prompt(&prompt.text); }
                 return running.steer_with_delivery(turn, prompt).await.map(|()| PromptDelivery::Sent);
@@ -779,9 +781,9 @@ impl Application {
                 {
                     return Ok(queued);
                 }
-                reserve()?;
+                let owner = self.with_orchestration(|runtime| crate::delegation::reserve_turn(runtime, id).map(|()| runtime.reserve_send(id))).map_err(busy)?;
                 self.prepare_orchestrated_prompt(id, &mut prompt);
-                None
+                (None, Some(owner))
             }
         };
         if prompt.by.is_empty() { prompt.by.clone_from(&self.0.node); }
@@ -790,14 +792,15 @@ impl Application {
             self.before_turn(running.as_ref(), &live.writer, policy, &mut prompt);
         }
         if plan { prompt.text = plan::wrap_prompt(&prompt.text); }
-        self.track_orchestration_send(id);
         let role_note = if shell.is_none() { session_controls::prepare_role_note(&live.writer, &mut prompt) } else { None };
         let result = match shell {
             Some((command, exclude)) => running.shell(command, exclude).await.map_err(Uncertain),
             None => running.send_with_delivery(prompt).await,
         };
-        if result.is_err() {
-            self.clear_orchestration_send(id);
+        if let Err(Rejected(error) | Uncertain(error)) = &result {
+            if let Some((owner, opening)) = reservation {
+                self.with_orchestration(|runtime| runtime.send_failed(id, Some(owner), opening.map(|send| (send, error))));
+            }
             if let Some(policy) = turn_policy { policy.locked().hooks.clear_rules(); }
         } else if let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
             tracing::warn!(%error, "could not clear delivered role note");
