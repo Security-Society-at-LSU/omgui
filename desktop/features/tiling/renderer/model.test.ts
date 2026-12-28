@@ -1117,3 +1117,51 @@ test('repair keeps a hidden legacy composer stack and still rejects an oversized
   const many = Array.from({length: MAX_LAYOUT_TILES + 1}, (_, i) => ({type: 'pane', id: `h${i}`, tabs: [counter(i)], active: counter(i)}));
   assert.equal(repairLayout({...legacy, hidden: many}), null);
 });
+
+test('repair reserves later hidden IDs and their placement splits before naming replacements', () => {
+  const hidden = [{
+    type: 'pane', id: 'pane-repaired-1', tabs: ['terminal'], active: 'terminal',
+    placement: {split: 'split-repaired-1', beside: 'main', axis: 'row', ratio: 0.4, after: true},
+  }];
+  const original = {
+    root: {
+      type: 'split', id: 'bad split', axis: 'row', ratio: 0.5,
+      first: {type: 'pane', id: 'main', tabs: ['sidebar'], active: 'sidebar'},
+      second: {type: 'pane', id: 'main', tabs: ['chat'], active: 'chat'},
+    },
+    focus: 'main', locked: false, maximized: null, hidden,
+  };
+  assert.equal(parseLayout(original), null);
+  const fixed = repairLayout(original);
+  assert.equal(fixed?.repaired, true);
+  const root = split(fixed.layout.root);
+  assert.equal(root.id, 'split-repaired-2');
+  assert.equal(root.first.id, 'main');
+  assert.equal(root.second.id, 'pane-repaired-2');
+  assert.deepEqual(fixed.layout.hidden, hidden);
+  assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
+  assert.deepEqual(repairLayout(fixed.layout), {layout: fixed.layout, repaired: false});
+});
+
+test('repair reserves IDs from discarded branches and keeps the legacy fallback within the tile limit', () => {
+  const original = {
+    root: {
+      type: 'split', id: 'root', axis: 'column', ratio: 0.5,
+      first: {type: 'pane', id: '', tabs: ['composer'], active: 'composer'},
+      second: {type: 'pane', id: 'pane-repaired-1', tabs: [], active: 'unknown'},
+    },
+    focus: 'pane-repaired-1', locked: false, maximized: null,
+    hidden: Array.from({length: MAX_LAYOUT_TILES - 1}, (_, i) => ({
+      type: 'pane', id: 'bad id', tabs: [counter(i)], active: counter(i),
+    })),
+  };
+  const fixed = repairLayout(original);
+  assert.equal(fixed?.repaired, true);
+  assert.equal(fixed.layout.root.id, 'pane-repaired-2');
+  assert.equal(fixed.layout.focus, 'pane-repaired-2');
+  assert.deepEqual(pane(fixed.layout.root).tabs, ['chat']);
+  assert.equal(fixed.layout.hidden?.at(-1)?.id, `pane-repaired-${MAX_LAYOUT_TILES + 1}`);
+  assert.deepEqual(parseLayout(fixed.layout), fixed.layout);
+  const extra = {type: 'pane', id: 'extra', tabs: ['terminal'], active: 'terminal'};
+  assert.equal(repairLayout({...original, hidden: [...original.hidden, extra]}), null);
+});

@@ -38,7 +38,8 @@ type ReadContext = {
   repair: boolean;
   composer: 'defer' | 'seen' | 'restore';
   ids: Set<string>;
-  reserved: Set<string>;
+  repairSource?: RecordValue;
+  reserved?: Set<string>;
   tiles: Set<Tile>;
   rawPaneIds: Set<string>;
   rawTabCount: number;
@@ -46,12 +47,9 @@ type ReadContext = {
   dropped: boolean;
   exceeded: boolean;
 };
-type PaneResult<T extends Pane> =
+type TreeResult<T extends Tree = Tree> =
   | {malformed: true}
   | {malformed: false; tree: T | null; hasFocus: boolean};
-type TreeResult =
-  | {malformed: true}
-  | {malformed: false; tree: Tree | null; hasFocus: boolean};
 
 const MAX_RAW_TILE_ID_LENGTH = 256;
 const MAX_LAYOUT_IDS = MAX_LAYOUT_TILES * 4;
@@ -96,12 +94,6 @@ function isId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= 64 && !/[^A-Za-z0-9_-]/.test(id);
 }
 
-function claimId(id: unknown, ids: Set<string>): id is string {
-  if (!isId(id) || ids.has(id)) return false;
-  ids.add(id);
-  return true;
-}
-
 function reserveIds(value: unknown, reserved: Set<string>, depth: number) {
   if (depth >= MAX_LAYOUT_TILES || reserved.size > MAX_LAYOUT_IDS || !isRecord(value)) return;
   if (isId(value.id)) reserved.add(value.id);
@@ -110,14 +102,23 @@ function reserveIds(value: unknown, reserved: Set<string>, depth: number) {
   reserveIds(value.second, reserved, depth + 1);
 }
 
-function claimOrReplaceId(id: unknown, ctx: ReadContext, prefix: string): string | null {
-  if (claimId(id, ctx.ids)) return id;
-  if (!ctx.repair) return null;
-  ctx.dropped = true;
-  for (let n = 1; ; n++) {
-    const fresh = `${prefix}-repaired-${n}`;
-    if (!ctx.reserved.has(fresh) && claimId(fresh, ctx.ids)) return fresh;
+function claimOrReplaceId(value: unknown, ctx: ReadContext, prefix: 'pane' | 'split'): string | null {
+  let id = isId(value) ? value : null;
+  if (id === null || ctx.ids.has(id)) {
+    if (!ctx.repairSource) return null;
+    ctx.dropped = true;
+    if (!ctx.reserved) {
+      ctx.reserved = new Set();
+      reserveIds(ctx.repairSource.root, ctx.reserved, 0);
+      if (Array.isArray(ctx.repairSource.hidden)) for (const item of ctx.repairSource.hidden.slice(0, MAX_LAYOUT_TILES)) reserveIds(item, ctx.reserved, 0);
+    }
+    let n = 1;
+    do {
+      id = `${prefix}-repaired-${n++}`;
+    } while (ctx.reserved.has(id) || ctx.ids.has(id));
   }
+  ctx.ids.add(id);
+  return id;
 }
 
 function isAxis(axis: unknown): axis is Split['axis'] {
@@ -150,7 +151,7 @@ function readPlacement(placement: unknown, id: string, ctx: ReadContext): Placem
   return {split, beside, axis, ratio, after};
 }
 
-function readPane(value: unknown, ctx: ReadContext, hidden: boolean): PaneResult<HiddenPane> {
+function readPane(value: unknown, ctx: ReadContext, hidden: boolean): TreeResult<HiddenPane> {
   if (!fits(value, ctx, PANE_KEYS, ...(hidden ? ['placement'] : []))) return {malformed: true};
   const {type, tabs, active} = value;
   if (type !== 'pane' || !Array.isArray(tabs) || !tabs.length) return {malformed: true};
@@ -286,7 +287,6 @@ function read(raw: unknown, repair: boolean, restoreComposer: boolean): Repaired
     repair,
     composer: restoreComposer ? 'restore' : 'defer',
     ids: new Set(),
-    reserved: new Set(),
     tiles: new Set(),
     rawPaneIds: new Set(),
     rawTabCount: 0,
@@ -297,8 +297,7 @@ function read(raw: unknown, repair: boolean, restoreComposer: boolean): Repaired
   if (!fits(raw, ctx, ['root', 'focus', 'locked', 'maximized'], 'hidden', 'minimums', 'profile')) return null;
   if (repair) {
     missing(raw, ctx, ['focus', 'locked', 'maximized']);
-    reserveIds(raw.root, ctx.reserved, 0);
-    if (Array.isArray(raw.hidden)) for (const item of raw.hidden.slice(0, MAX_LAYOUT_TILES)) reserveIds(item, ctx.reserved, 0);
+    ctx.repairSource = raw;
   }
   let {focus, locked, maximized = null} = raw;
   if (!isId(focus) || typeof locked !== 'boolean' || (maximized !== null && !isId(maximized))) {
