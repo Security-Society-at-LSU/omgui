@@ -94,24 +94,19 @@ pub async fn transcript(data_dir: String, id: String) -> Result<String> {
     Lease::history(data_dir, id, |app, resources, id| {
         let binding = app.binding(id);
         let (dom, stream) = resources.snapshot(app, id, binding.is_some())?;
-        let mut projected = transcript::project_local_chat(&dom, binding.is_some());
+        let mut projected = transcript::project_local_chat(&dom, binding.as_ref().map(|binding| binding.harness()));
         if let Some(token) = stream { projected["stream"] = Value::String(token); }
-        if let Some(commands) = transcript::project_commands(&dom, binding.as_deref().map(|binding| binding.harness())) {
-            projected["commands"] = commands;
-        }
-        if binding.as_ref().is_some_and(|binding| binding.state() == omgui_harness_api::SessionState::Running)
-            && let Some(turn) = dom.turns().next_back()
-                .filter(|turn| turn.str_attr(omgui_core_api::attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
-        {
-            projected["activeTurn"] = Value::String(turn.id.0.to_string());
-        }
-        if binding.is_none() {
-            if let Some(reason) = app.session_disconnect(id) {
-                projected["disconnect"] = Value::String(reason);
+        if let Some(binding) = binding {
+            if binding.state() == omgui_harness_api::SessionState::Running
+                && let Some(turn) = dom.turns().next_back()
+                    .filter(|turn| turn.str_attr(attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
+            {
+                projected["activeTurn"] = Value::String(turn.id.0.to_string());
             }
-        } else {
             let rows = projected["messages"].as_array_mut().expect("transcript message list");
             app.visit_queued_prompts(id, &mut |sequence, prompt| rows.push(transcript::queued(sequence, prompt)));
+        } else if let Some(reason) = app.session_disconnect(id) {
+            projected["disconnect"] = Value::String(reason);
         }
         Ok(projected.to_string())
     }).await

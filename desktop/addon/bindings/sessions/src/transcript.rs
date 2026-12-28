@@ -9,7 +9,7 @@ use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_core_api::schema::native_attr;
 use omgui_harness_api::DraftAttachments;
-use omgui_journal::commands::{COMMANDS_SINCE, latest_omp_commands, latest_acp_commands};
+use omgui_journal::commands::{COMMANDS_SINCE, newest_advertisement, read_advertisement};
 const HARNESS: &str = "omp";
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
@@ -21,8 +21,8 @@ pub fn project(dom: &Dom) -> Value {
     project_transcript(dom, View::Transcript)
 }
 
-pub(crate) fn project_local_chat(dom: &Dom, bound: bool) -> Value {
-    project_transcript(dom, if bound { View::LocalChat } else { View::History })
+pub(crate) fn project_local_chat(dom: &Dom, binding: Option<&str>) -> Value {
+    project_transcript(dom, View::LocalChat(binding))
 }
 
 pub fn project_agent(dom: &Dom) -> Value {
@@ -34,7 +34,7 @@ pub fn preview(dom: &Dom) -> Value {
 }
 
 #[derive(PartialEq, Eq)]
-enum View { Transcript, LocalChat, History, Agent, Preview }
+enum View<'a> { Transcript, LocalChat(Option<&'a str>), Agent, Preview }
 
 enum Row<'a> {
     Message(&'a Node, &'static str),
@@ -43,9 +43,10 @@ enum Row<'a> {
     Ready(Value),
 }
 
-fn project_transcript(dom: &Dom, view: View) -> Value {
-    let local = matches!(view, View::LocalChat | View::History);
-    let live = matches!(view, View::Transcript | View::LocalChat);
+fn project_transcript(dom: &Dom, mode: View<'_>) -> Value {
+    let local = matches!(mode, View::LocalChat(_));
+    let live = matches!(mode, View::Transcript | View::LocalChat(Some(_)));
+    let mut advertisement = None;
     let root = dom.root();
     let latest_turn = dom.turns().next_back();
     let mut calls = CallLookup::default();
@@ -58,7 +59,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     for child in root.into_iter().flat_map(|root| dom.children(root.id)) {
         let is_turn = child.kind == ElementKind::Turn;
         if is_turn { merge_turn(&mut messages, &mut turn, &mut trailing); }
-        let active = view != View::Preview && match child.kind {
+        let active = mode != View::Preview && match child.kind {
             ElementKind::Turn => child.is_open_turn(),
             ElementKind::Job => is_shell(child) && child.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str()),
             ElementKind::Message => is_omp_retry(child),
@@ -77,7 +78,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
                     {
                         calls.record(dom, node);
                     }
-                    if !matches!(view, View::Agent | View::Preview) {
+                    if !matches!(mode, View::Agent | View::Preview) {
                         decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
                     }
                     continue;
@@ -87,7 +88,10 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
                 ElementKind::Compaction if local && !node.text.trim().is_empty() =>
                     Some(Row::Ready(row(node, "system", format!("Context compacted\n\n{}", node.text)))),
                 ElementKind::Job if !calls.record_shell(dom, node) => Some(Row::Job(node)),
-                ElementKind::Ext => project_notice(node).map(Row::Ready),
+                ElementKind::Ext => {
+                    if local && live { advertisement = newest_advertisement(advertisement, node); }
+                    project_notice(node).map(Row::Ready)
+                }
                 _ => None,
             };
             let Some(row) = row else { continue };
@@ -103,7 +107,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         Row::Job(node) => Some(project_job(node)),
         Row::Ready(value) => Some(value),
     });
-    if view == View::Preview { return tail_lines(messages, PREVIEW_LINES); }
+    if mode == View::Preview { return tail_lines(messages, PREVIEW_LINES); }
     let status = match latest_turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse) {
         Some(TurnStatus::Running) => "Running",
         Some(TurnStatus::Waiting) => "Waiting",
@@ -133,6 +137,10 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         view.insert("composerActivity".into(), activity);
     }
     if let Some(root) = root {
+        if let (View::LocalChat(Some(binding)), Some(listed)) = (mode, advertisement)
+            && let Some(commands) = project_commands(root, listed, binding) {
+            view.insert("commands".into(), commands);
+        }
         for (name, attr) in [("cwd", attr::CWD), ("mode", attr::MODE)].into_iter().chain(local.then_some(("model", attr::MODEL))) {
             if let Some(value) = root.str_attr(attr) {
                 view.insert(name.into(), Value::String(value.to_owned()));
@@ -173,26 +181,20 @@ fn tail_lines(messages: impl DoubleEndedIterator<Item = Value>, mut remaining: u
     Value::Array(rows)
 }
 
-pub(crate) fn project_commands(dom: &Dom, binding_harness: Option<&str>) -> Option<Value> {
-    let binding_harness = binding_harness?;
-    let root = dom.root()?;
-    let protocol = root.str_attr(attr::HARNESS)?;
-    let mut commands = if protocol == HARNESS {
-        if binding_harness != HARNESS { return None; }
-        let since = root.int_attr(COMMANDS_SINCE).and_then(|id| u64::try_from(id).ok()).unwrap_or_default();
-        latest_omp_commands(dom, NodeId(since))?
-    } else if matches!(protocol, "acp" | "antigravity") {
-        latest_acp_commands(dom)?
-    } else {
-        return None;
+fn project_commands(root: &Node, listed: &Node, binding: &str) -> Option<Value> {
+    let protocol = match root.str_attr(attr::HARNESS)? {
+        HARNESS if binding == HARNESS && root.int_attr(COMMANDS_SINCE)
+            .and_then(|id| u64::try_from(id).ok()).is_none_or(|id| id <= listed.id.0) => HARNESS,
+        "acp" | "antigravity" => "acp",
+        _ => return None,
     };
+    let mut commands = read_advertisement(listed, protocol)?;
     commands.retain_mut(|command| {
         let Some(object) = command.as_object_mut() else { return false };
         if !object.get("name").is_some_and(Value::is_string) { return false; }
         object.retain(|key, value| match key.as_str() {
-            "name" => true,
-            "description" => value.is_string(),
-            "aliases" => value.as_array_mut().is_some_and(|aliases| {
+            "name" | "description" => value.is_string(),
+            "aliases" if protocol == HARNESS => value.as_array_mut().is_some_and(|aliases| {
                 aliases.retain(Value::is_string);
                 true
             }),
@@ -838,7 +840,7 @@ mod tests {
             {"id": message.to_string(), "role": "user", "text": "Continue"},
         ]));
         assert_eq!(sink.with_dom(preview), sink.with_dom(project)["messages"]);
-        assert_eq!(sink.with_dom(|dom| project_local_chat(dom, true))["messages"], json!([
+        assert_eq!(sink.with_dom(|dom| project_local_chat(dom, Some(HARNESS)))["messages"], json!([
             {"id": first.to_string(), "role": "system", "text": "Context compacted\n\nFirst summary"},
             {"id": message.to_string(), "role": "user", "text": "Continue"},
             {"id": second.to_string(), "role": "system", "text": "Context compacted\n\nSecond summary"},
@@ -957,10 +959,37 @@ mod tests {
         transcript
     }
 
+    fn visible_commands(dom: &Dom, binding: Option<&str>) -> Option<Value> {
+        project_local_chat(dom, binding).get("commands").cloned()
+    }
+
+    #[test]
+    fn newest_advertisement_wins_even_when_nested_before_an_older_root_update() {
+        use omgui_journal::commands::{COMMANDS, latest_acp_commands};
+
+        let (sink, root, turn) = turn_fixture("antigravity", TurnStatus::Running);
+        let writer = DomWriter::new(&sink);
+        writer.ext(root, "acp", COMMANDS, json!({"commands":[{"name":"old"}]})).unwrap();
+        writer.ext(turn, "acp", COMMANDS, json!({"commands":[
+            {"name":"new","description":"Present","input":{"hint":"file"},"aliases":["private"],"extra":true}
+        ]})).unwrap();
+        sink.with_dom(|dom| {
+            assert_eq!(latest_acp_commands(dom), Some(vec![json!({
+                "name":"new","description":"Present","input":{"hint":"file"}
+            })]));
+            assert_eq!(visible_commands(dom, Some("antigravity")), Some(json!([{"name":"new","description":"Present"}])));
+            assert_eq!(visible_commands(dom, None), None);
+            assert!(project(dom).get("commands").is_none());
+            assert!(project_agent(dom).get("commands").is_none());
+        });
+        writer.ext(turn, "omp", COMMANDS, json!({"commands":[{"name":"foreign"}]})).unwrap();
+        assert_eq!(sink.with_dom(|dom| visible_commands(dom, Some("antigravity"))), None);
+    }
+
     #[test]
     fn projects_updates_from_both_omp_command_wire_shapes() {
         let (sink, mut mapper) = omp_preview_fixture();
-        let commands = |harness| sink.with_dom(|dom| project_commands(dom, harness));
+        let commands = |harness| sink.with_dom(|dom| visible_commands(dom, harness));
         let first = json!([
             {"name":"skill:Docs/write","description":"Write docs","aliases":["Write","write-docs"]},
             {"name":"resume"}, {"name":"branch"}
@@ -985,7 +1014,7 @@ mod tests {
     fn does_not_project_stale_or_foreign_omp_command_advertisements() {
         let (sink, mut mapper) = omp_preview_fixture();
         let writer = DomWriter::new(&sink);
-        let commands = || sink.with_dom(|dom| project_commands(dom, Some(HARNESS)));
+        let commands = || sink.with_dom(|dom| visible_commands(dom, Some(HARNESS)));
         let frame = json!({"type":"available_commands_update","commands":[{"name":"old"}]});
         omp_frame(&sink, &mut mapper, 2, frame.clone());
         assert_eq!(commands(), Some(json!([{"name":"old"}])));
@@ -1011,7 +1040,7 @@ mod tests {
         for harness in ["acp", "antigravity"] {
             let (sink, root) = session_fixture(harness);
             let writer = DomWriter::new(&sink);
-            let commands = |binding: &str| sink.with_dom(|dom| project_commands(dom, Some(binding)));
+            let commands = |binding: &str| sink.with_dom(|dom| visible_commands(dom, Some(binding)));
             assert_eq!(commands("antigravity"), None, "{harness}: nothing is advertised yet");
 
             writer.ext(root, "acp", "available_commands_update", json!({"availableCommands":[
@@ -1024,7 +1053,7 @@ mod tests {
                 {"name":"chrome-extensions"}
             ])), "{harness}");
             assert_eq!(commands("acp"), commands("antigravity"), "{harness}");
-            assert_eq!(sink.with_dom(|dom| project_commands(dom, None)), None, "{harness}: history is not a live command source");
+            assert_eq!(sink.with_dom(|dom| visible_commands(dom, None)), None, "{harness}: history is not a live command source");
 
             writer.ext(root, "acp", "available_commands_update", json!({"availableCommands":[{"name":"chrome-extensions"}]})).unwrap();
             assert_eq!(commands("antigravity"), Some(json!([{"name":"chrome-extensions"}])), "{harness}: a later update replaces the list");
@@ -1037,7 +1066,7 @@ mod tests {
         let (sink, root) = session_fixture("claude");
         let writer = DomWriter::new(&sink);
         writer.ext(root, "acp", "available_commands_update", json!({"availableCommands":[{"name":"resume"}]})).unwrap();
-        assert_eq!(sink.with_dom(|dom| project_commands(dom, Some("claude"))), None, "a protocol without ACP advertisements reads nothing");
+        assert_eq!(sink.with_dom(|dom| visible_commands(dom, Some("claude"))), None, "a protocol without ACP advertisements reads nothing");
     }
 
     fn preview_frames() -> impl FnMut(i64, Value) -> Value {
