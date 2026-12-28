@@ -7,3 +7,8 @@ export type ClientHandle<Owner extends object = object> = <Args extends unknown[
 ) => void;
 
 export type DesktopHandle = ClientHandle<BrowserWindow>;
+
+export interface Owners {
+  get(owner: object): string;
+  release(owner: object): string | undefined;
+}

@@ -52,6 +52,7 @@ import {registerUsage, type UsageNative} from '../../features/usage/host/wiring'
 import {registerPreferences, type PreferencesNative} from '../../features/preferences/host/wiring';
 import {registerProfiles, type ProfilesNative} from '../../features/profiles/host/wiring';
 import {registerProcessManager, type ProcessManagerNative} from '../../features/process-manager/host/wiring';
+import {OwnerTokens} from './owners';
 import {parseProjectName} from '../shared/projectName';
 import {parseProjectNote} from '../../features/notes/shared/wiring';
 import {createNotesCloseGate} from '../../features/notes/host/wiring';
@@ -629,13 +630,13 @@ async function start(): Promise<void> {
     actions.register(request, run);
     ipcMain.handle(request.channel, (event, ...args: unknown[]) => run(requireMainWindow(event), ...request.parse(args)));
   };
-  const releasePeers = registerPeers(handle, clientHandle, native, dataDir, {
+  const releasePeers = registerPeers(handle, clientHandle, native, dataDir, new OwnerTokens(), {
     chooseFolder: window => chooseFolder(window, "Choose a folder to share"),
     openExternal: url => shell.openExternal(url),
     writeClipboard: text => clipboard.writeText(text),
   });
-  const releaseShells = registerRemoteShell(handle, clientHandle, native, dataDir);
-  void native.peersSnapshot(dataDir).catch(error => console.warn("The peer endpoint didn't start:", error));
+  const releaseShells = registerRemoteShell(handle, clientHandle, native, dataDir, new OwnerTokens(), owner => owner === mainWindow);
+  void native.peersSnapshot(dataDir, new OwnerTokens().get({})).catch(error => console.warn("The peer endpoint didn't start:", error));
   serving.restore();
   let initialProfileSlug = 'default';
   try {

@@ -292,7 +292,7 @@ impl RemoteService {
             r = async {
                 self.approve(session_id, &host, Action::Command, &args.command, detail).await?;
                 check_access(Some(&host))?;
-                self.session(&host).await
+                self.session(&host, None).await
             } => r?,
             () = cancel.cancelled() => return Err(cancelled()),
         };
@@ -305,11 +305,11 @@ impl RemoteService {
         Ok(output)
     }
 
-    pub async fn open_shell(&self, host: &str, cols: u16, rows: u16) -> Result<Shell> {
+    pub async fn open_shell(&self, host: &str, cols: u16, rows: u16, owner: Option<String>) -> Result<Shell> {
         let result = async {
             let host = self.host(host)?;
             host.check_action(Action::Terminal)?;
-            self.session(&host).await?.open_shell(cols, rows).await
+            self.session(&host, owner).await?.open_shell(cols, rows).await
         };
         self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell", result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
     }
@@ -348,7 +348,7 @@ impl RemoteService {
         }
         let check_access = |approved: Option<&Arc<Host>>| self.check_peer_access(session_id, &host.name, action, Some(&requested), approved);
         check_access(None)?;
-        let sftp = self.session(&host).await?;
+        let sftp = self.session(&host, None).await?;
         let prefixes = check_access(None)?;
         let path = real_target(&host, &sftp, &requested, matches!(op, FileOp::Write(_)), &prefixes, target).await?;
         let write = async |bytes: &[u8], detail: String| {

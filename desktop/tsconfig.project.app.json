@@ -20,6 +20,7 @@
     "app/host/login-path.ts",
     "app/host/main.ts",
     "app/host/notifications.ts",
+    "app/host/owners.ts",
     "app/host/platform.ts",
     "app/host/preload.ts",
     "app/host/rendererRequests.ts",

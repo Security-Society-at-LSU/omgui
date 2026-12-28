@@ -12,6 +12,7 @@
     "app/host/data-dir.test.ts",
     "app/host/login-path.test.ts",
     "app/host/notifications.test.ts",
+    "app/host/owners.test.ts",
     "app/host/rendererRequests.test.ts",
     "app/host/startup-diagnostic.test.ts",
     "app/host/webActions.test.ts",

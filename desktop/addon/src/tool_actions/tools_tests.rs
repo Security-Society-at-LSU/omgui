@@ -196,14 +196,14 @@ fn host_cards_show_only_host_key_questions_and_offer_only_trust_or_reject() {
     use omgui_remote::{Action, ApprovalRequest, HostKeyChange, HostKeyPrompt};
 
     let host = PromptView {
-        id: 7,
+        id: 7, owner: None,
         prompt: Prompt::HostKey(HostKeyPrompt {
             host: "build".into(), hostname: "build.internal".into(), port: 2222,
             key_type: "ssh-ed25519".into(), fingerprint: "SHA256:\u{202e}abc".into(), change: HostKeyChange::New,
         }),
     };
     let approval = PromptView {
-        id: 8,
+        id: 8, owner: None,
         prompt: Prompt::Approval(ApprovalRequest {
             session_id: "s".into(), host: "build".into(), action: Action::Command, target: "ls".into(), detail: String::new(),
         }),

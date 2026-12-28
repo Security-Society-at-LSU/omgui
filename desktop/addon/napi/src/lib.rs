@@ -48,6 +48,10 @@ pub fn valid_hex_token(token: &str, len: usize) -> bool {
     token.len() == len && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub fn validate_owner(owner: &str) -> Result<()> {
+    invalid_if(!valid_hex_token(owner, 32), "Invalid owner")
+}
+
 static EDITS: Mutex<()> = Mutex::new(());
 
 pub fn config_edit() -> std::sync::MutexGuard<'static, ()> {
