@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {scan} from './scan.ts';
 
+function inputProblems(lines: string[], path = 'desktop/features/chat/verify/chat.ts') {
+  const {problems} = scan([path], () => lines.join('\n'), {comments: false, input: true, root: '.'});
+  return problems.map(([, line, message]) => [line, message.split(' ')[1]]);
+}
+
 test('verification calls must use synchronized input, including in nested sources', () => {
-  const path = 'desktop/features/chat/verify/nested/scenario.mjs';
-  const text = [
+  assert.deepEqual(inputProblems([
     'mouseClick (contents, point);',
     'await contents?.insertText(text);',
     '(contents.sendInputEvent)(event);',
@@ -16,9 +20,7 @@ test('verification calls must use synchronized input, including in nested source
     'contents["insertText"].call(contents, text);',
     'sendInputEvent(event);',
     'insertText(text);',
-  ].join('\n');
-  const {problems} = scan([path], () => text, {comments: false, input: true, root: '.'});
-  assert.deepEqual(problems.map(([, line, message]) => [line, message.split(' ')[1]]), [
+  ], 'desktop/features/chat/verify/nested/scenario.mjs'), [
     [1, 'mouseClick'], [2, 'insertText'], [3, 'sendInputEvent'], [4, 'mouseClick'], [5, 'sendInputEvent'],
     [6, 'sendInputEvent'], [7, 'insertText'], [7, 'sendInputEvent'], [8, 'sendInputEvent'], [9, 'insertText'],
     [10, 'sendInputEvent'], [11, 'insertText'],
@@ -45,8 +47,7 @@ test('input lint follows shared helpers and checks fixtures without banning stri
 });
 
 test('editing checks follow WebContents receivers through bindings, casts and indirect calls', () => {
-  const path = 'desktop/features/chat/verify/chat.ts';
-  const text = [
+  assert.deepEqual(inputProblems([
     'const {webContents: view} = window;',
     'const {paste: run, ["copy"]: clone} = view;',
     '(view.cut as any).call(view);',
@@ -61,17 +62,14 @@ test('editing checks follow WebContents receivers through bindings, casts and in
     'function other(target: Map<string, string>) { target.delete(key); }',
     'location.replace(url); buffer.copy(dest); data.delete(key); history.undo();',
     'const {copy, paste, replace} = options; copy(); paste(); replace(text);',
-  ].join('\n');
-  const {problems} = scan([path], () => text, {comments: false, input: true, root: '.'});
-  assert.deepEqual(problems.map(([, line, message]) => [line, message.split(' ')[1]]), [
+  ]), [
     [2, 'copy'], [2, 'paste'], [3, 'cut'], [4, 'selectAll'], [5, 'replace'], [7, 'pasteAndMatchStyle'],
     [8, 'delete'], [9, 'undo'], [10, 'redo'], [11, 'replaceMisspelling'],
   ]);
 });
 
 test('CDP command aliases reject input and dynamic commands but allow literal inspection', () => {
-  const path = 'desktop/features/chat/verify/chat.ts';
-  const text = [
+  assert.deepEqual(inputProblems([
     'const {sendCommand: send} = contents.debugger;',
     'send("Input.dispatchMouseEvent", params);',
     '(cdp.sendCommand as any).call(cdp, "Input.insertText", params);',
@@ -81,17 +79,14 @@ test('CDP command aliases reject input and dynamic commands but allow literal in
     'send.apply(cdp, ["Input.dispatchKeyEvent", params]);',
     'send("DOM.getDocument"); invoke("DOM.getBoxModel");',
     'cdp.sendCommand.call(cdp, "Runtime.evaluate" as const, params);',
-  ].join('\n');
-  const {problems} = scan([path], () => text, {comments: false, input: true, root: '.'});
-  assert.deepEqual(problems.map(([, line, message]) => [line, message.split(' ')[1]]), [
+  ]), [
     [2, 'Input.dispatchMouseEvent'], [3, 'Input.insertText'], [4, 'sendCommand'], [6, 'sendCommand'],
     [7, 'Input.dispatchKeyEvent'],
   ]);
 });
 
 test('input provenance follows workbench helpers, arrays and reassignment, not local names', () => {
-  const path = 'desktop/features/chat/verify/chat.ts';
-  const text = [
+  assert.deepEqual(inputProblems([
     'const contents = "hi"; contents.replace("h", "H");',
     'function remove(wc: Set<string>, contents: Set<string>) { wc.delete(key); contents.delete(key); }',
     'const page = await readyWorkbench(window); page.paste();',
@@ -106,9 +101,7 @@ test('input provenance follows workbench helpers, arrays and reassignment, not l
     'const inspect = cdp.sendCommand.bind(cdp, "DOM.getDocument"); inspect();',
     'Reflect.apply(cdp.sendCommand, cdp, ["DOM.getDocument"]);',
     'Reflect.apply(cdp.sendCommand, cdp, args);',
-  ].join('\n');
-  const {problems} = scan([path], () => text, {comments: false, input: true, root: '.'});
-  assert.deepEqual(problems.map(([, line, message]) => [line, message.split(' ')[1]]), [
+  ]), [
     [3, 'paste'], [4, 'copy'], [5, 'cut'], [8, 'undo'], [9, 'Input.insertText'],
     [10, 'Input.dispatchMouseEvent'], [11, 'redo'], [14, 'sendCommand'],
   ]);

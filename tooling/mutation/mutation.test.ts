@@ -3,7 +3,7 @@ import {fork, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {delimiter, join} from 'node:path';
-import {test} from 'node:test';
+import {test, type TestContext} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {cargoWorkspace} from '../verification/discovery-cargo.ts';
 import {python} from '../verification/platforms.ts';
@@ -328,6 +328,16 @@ test('Go build failures and inapplicable sources are not survivors', async t => 
   assert.ok(waived.violations.includes(`${policy}: unused equivalent ${key}`), waived.violations.join('\n'));
 });
 
+function rustRepository(t: TestContext, files: Record<string, string>, profile = '') {
+  const repo = repository(t, {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n' + profile,
+    ...files,
+  });
+  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: repo.root});
+  assert.equal(lock.status, 0, lock.stderr.toString());
+  return repo;
+}
+
 test('a changed helper is rebuilt before the planned consumer runs', async t => {
   const file = 'crates/omgui-sandbox-stub/src/main.rs';
   const code = `fn main() {
@@ -336,8 +346,7 @@ test('a changed helper is rebuilt before the planned consumer runs', async t => 
         println!("ready");
     }
 }`;
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/omgui-sandbox-stub/Cargo.toml': '[package]\nname="omgui-sandbox-stub"\nversion="0.1.0"\nedition="2021"\n',
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n',
     [file]: code.replace('n == 2', 'n != 2'),
@@ -347,8 +356,6 @@ test('a changed helper is rebuilt before the planned consumer runs', async t => 
         assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "ready");
     }`,
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({[file]: code});
   const report = await mutate(root, base);
   assert.ok(report.results.some(row => row.key.includes('FnValue')));
@@ -358,13 +365,10 @@ test('a changed helper is rebuilt before the planned consumer runs', async t => 
 
 test('Cargo rebuilds the restored baseline after a killed mutant even when build timestamps tie', async t => {
   const file = 'crates/consumer/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[lib]\ndoctest=false\n',
     [file]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({[file]: `pub fn enabled() -> bool { true }
 #[test] fn check() { assert!(enabled()); }`});
   const tick = new Date(Date.now() + 60_000);
@@ -390,8 +394,7 @@ test('Cargo rebuilds the restored baseline after a killed mutant even when build
 
 test('Rust mutations stop at the first kill in dependency order and survivors reach every consumer', async t => {
   const library = 'crates/library/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/library/Cargo.toml': '[package]\nname="library"\nversion="0.1.0"\nedition="2021"\n',
     [library]: '',
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nlibrary={path="../library"}\n',
@@ -401,8 +404,6 @@ test('Rust mutations stop at the first kill in dependency order and survivors re
     'crates/app/src/lib.rs': '',
     'crates/app/tests/far.rs': '#[test] fn far() { panic!("must not run after a kill"); }',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({[library]: 'pub fn enabled() -> bool { true }\n#[test] fn local() { assert!(enabled()); }'});
   const local = await mutate(root, base);
   assert.deepEqual(local.files[0].checks, ['library']);
@@ -426,13 +427,10 @@ test('Rust mutations stop at the first kill in dependency order and survivors re
 
 test('cargo test classifies a lint failure and an abort without touching the workspace target', async t => {
   const file = 'crates/consumer/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n',
     [file]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({[file]: `#![deny(unused_variables)]
 pub fn equal(n: u8) -> bool { n == 1 }
 #[test] fn check() {
@@ -463,15 +461,12 @@ test('canReuse requires archived coverage of packages, stub, and netd', () => {
 
 test('reuse skips baseline and runs nextest for all and strict-subset archives, but not uncovered packages', async t => {
   const file = 'crates/alpha/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/alpha/Cargo.toml': '[package]\nname="alpha"\nversion="0.1.0"\nedition="2021"\n',
     'crates/beta/Cargo.toml': '[package]\nname="beta"\nversion="0.1.0"\nedition="2021"\n',
     'crates/beta/src/lib.rs': 'pub fn b() -> bool { true }',
     [file]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({
     [file]: `pub fn equal(n: u8) -> bool { n == 1 }
 pub fn unused(n: u8) -> bool { n == 1 }
@@ -524,17 +519,14 @@ pub fn unused(n: u8) -> bool { n == 1 }
 
 test('scoped mutation runs keep features enabled by other precompiled packages', async t => {
   const file = 'crates/owner/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n[profile.ci]\ninherits = "dev"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/shared/Cargo.toml': '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n[features]\nextra=[]\n',
     'crates/shared/src/lib.rs': 'pub fn enabled() -> bool { cfg!(feature = "extra") }',
     'crates/owner/Cargo.toml': '[package]\nname="owner"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared={path="../shared"}\n',
     [file]: '',
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nowner={path="../owner"}\nshared={path="../shared",features=["extra"]}\n',
     'crates/consumer/src/lib.rs': '#[test] fn later() { panic!("must stop at owner"); }',
-  });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
+  }, '[profile.ci]\ninherits = "dev"\n');
   commit({[file]: 'pub fn check() -> bool { true }\n#[test] fn local() { assert!(shared::enabled() && check()); }'});
   const previous = process.env.OMGUI_MUTATION_TARGET;
   t.after(() => {
@@ -548,8 +540,7 @@ test('scoped mutation runs keep features enabled by other precompiled packages',
 });
 
 test('precompilePlan batches all Rust suites in one Cargo invocation and tracks stub/netd/runtimeArchive', t => {
-  const {root} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root} = rustRepository(t, {
     'crates/omgui-ci-features/Cargo.toml': '[package]\nname="omgui-ci-features"\nversion="0.1.0"\nedition="2021"\n',
     'crates/omgui-ci-features/src/lib.rs': 'pub fn ci() {}',
     'crates/omgui-sandbox-stub/Cargo.toml': '[package]\nname="omgui-sandbox-stub"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nstub-dep = { path = "../stub-dep" }\n',
@@ -565,8 +556,6 @@ test('precompilePlan batches all Rust suites in one Cargo invocation and tracks 
     'crates/gamma/Cargo.toml': '[package]\nname="gamma"\nversion="0.1.0"\nedition="2021"\n',
     'crates/gamma/src/lib.rs': 'pub const NETD: &str = "OMGUI_NETD";',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   const paths = [
     'Cargo.toml',
     'crates/omgui-ci-features/Cargo.toml', 'crates/omgui-ci-features/src/lib.rs',
@@ -688,13 +677,10 @@ test('fast', () => assert.ok(flag));`,
 
 test('nextest preserves doctest mutant kills and falls back to cargo test when nextest is absent', async t => {
   const file = 'crates/doconly/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/doconly/Cargo.toml': '[package]\nname="doconly"\nversion="0.1.0"\nedition="2021"\n',
     [file]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({
     [file]: `/// \`\`\`
 /// assert!(doconly::positive(1));
@@ -729,15 +715,12 @@ test('OMGUI_MUTATION_TARGET reuses prebuilt backend-runtime netd and ci stub wit
   if (process.platform === 'win32') return;
   const file = 'crates/consumer/src/lib.rs';
   const stubFile = 'crates/omgui-sandbox-stub/src/main.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n[profile.ci]\ninherits = "dev"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/omgui-sandbox-stub/Cargo.toml': '[package]\nname="omgui-sandbox-stub"\nversion="0.1.0"\nedition="2021"\n',
     [stubFile]: 'fn main() { println!("rebuilt"); }',
     'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n',
     [file]: '',
-  });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
+  }, '[profile.ci]\ninherits = "dev"\n');
   commit({
     [file]: `pub fn check(n: u8) -> bool { n == 1 }
 #[test] fn uses_prebuilt_runtime() {
@@ -784,8 +767,7 @@ test('rustDocPackages retains cdylib feature unification while omitting bin-only
     ['-p', 'omgui-app', '-p', 'omgui-ci-features'],
   );
   const file = 'crates/app/src/lib.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/shared/Cargo.toml': '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n[features]\nextra = []\n',
     'crates/shared/src/lib.rs': 'pub fn enabled() -> bool { cfg!(feature = "extra") }',
     'crates/node-addon/Cargo.toml': '[package]\nname="node-addon"\nversion="0.1.0"\nedition="2021"\n[lib]\ncrate-type = ["cdylib"]\n[dependencies]\napp = { path = "../app" }\nshared = { path = "../shared", features = ["extra"] }\n',
@@ -795,8 +777,6 @@ test('rustDocPackages retains cdylib feature unification while omitting bin-only
     'crates/app/Cargo.toml': '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared = { path = "../shared" }\n',
     [file]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({
     [file]: `/// \`\`\`
 /// assert!(app::check(1) && shared::enabled());
@@ -813,8 +793,7 @@ pub fn check(n: u8) -> bool { n == 1 }`,
 test('unmeasuredMutant does not learn a fail-fast timeout from a fast killed mutant', async t => {
   const fastFile = 'crates/timing/src/fast.rs';
   const slowFile = 'crates/timing/src/slow.rs';
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/timing/Cargo.toml': '[package]\nname="timing"\nversion="0.1.0"\nedition="2021"\n',
     'crates/timing/src/lib.rs': `pub mod fast;
 pub mod slow;
@@ -826,8 +805,6 @@ pub mod slow;
     [fastFile]: '',
     [slowFile]: '',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   commit({
     [fastFile]: 'pub fn check(n: u8) -> bool { n == 1 }',
     [slowFile]: 'pub fn check(n: u8) -> bool { n == 1 }',
@@ -878,8 +855,7 @@ pub fn read(n: u8) -> bool { platform::enabled(n) }
     assert!(read(1));
     assert!(!read(0));
 }`;
-  const {root, base, commit} = repository(t, {
-    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+  const {root, base, commit} = rustRepository(t, {
     'crates/folder/Cargo.toml': '[package]\nname="folder"\nversion="0.1.0"\nedition="2021"\n',
     'crates/folder/src/lib.rs': 'pub mod fs;\n',
     [fsFile]: fsSource,
@@ -887,8 +863,6 @@ pub fn read(n: u8) -> bool { platform::enabled(n) }
     [otherFile]: 'pub fn enabled(n: u8) -> bool { n == 2 }\n',
     [policy]: '[]',
   });
-  const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], {cwd: root});
-  assert.equal(lock.status, 0, lock.stderr.toString());
   const log = join(root, 'rust-runs.log');
   const originalLog = process.env.MUTATION_TEST_LOG;
   t.after(() => {

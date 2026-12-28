@@ -119,7 +119,12 @@ function fixture(t: TestContext, base = 'origin/main') {
   const ship = (options = {}) => task(path, ['ship'], options, doctor);
   const done = () => task(root, ['done', 'add-file'], {}, doctor);
   const pr = () => JSON.parse(readFileSync(file, 'utf8'));
-  return {root, path, remote, git, ship, done, pr, file, doctor};
+  function advanceMain(text = 'upstream') {
+    writeFileSync(join(root, 'tracked'), text);
+    git(root, 'commit', '-am', 'Advance main');
+    git(root, 'push', 'origin', 'main');
+  }
+  return {root, path, remote, git, ship, done, pr, file, doctor, advanceMain};
 }
 
 test('ship includes new and tracked files only from the task, updates its draft and removes only the merged head', t => {
@@ -244,10 +249,8 @@ test('draft conversion disables native auto-merge on a stacked PR', t => {
 });
 
 test('behind-base refusal precedes verification; explicit rebase preserves changes', t => {
-  const {root, path, git, ship, remote} = fixture(t);
-  writeFileSync(join(root, 'tracked'), 'main change');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  const {advanceMain, path, git, ship, remote} = fixture(t);
+  advanceMain('main change');
   writeFileSync(join(path, 'other'), 'local');
   assert.throws(() => ship(), /behind origin\/main.*--rebase/);
   assert.equal(git(path, 'status', '--porcelain'), '?? other');
@@ -257,13 +260,11 @@ test('behind-base refusal precedes verification; explicit rebase preserves chang
 });
 
 test('a failed check after rebasing a published task can be retried without losing remote changes', t => {
-  const {root, path, git, ship, remote, pr} = fixture(t);
+  const {root, advanceMain, path, git, ship, remote, pr} = fixture(t);
   writeFileSync(join(path, 'feature'), 'feature');
   ship({draft: true});
   const old = pr().headRefOid;
-  writeFileSync(join(root, 'tracked'), 'advanced');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain('advanced');
   writeFileSync(join(path, 'broken'), 'bad');
   assert.throws(() => ship({rebase: true}), /verify --affected/);
   assert.equal(git(remote, 'rev-parse', 'task/add-file'), old);
@@ -285,14 +286,17 @@ test('a failed check after rebasing a published task can be retried without losi
   assert.equal(git(remote, 'show', 'task/add-file:parallel'), 'other contributor');
 });
 
+function conflictingRebase(t: TestContext) {
+  const repo = fixture(t);
+  writeFileSync(join(repo.path, 'tracked'), 'local');
+  repo.ship();
+  repo.advanceMain();
+  assert.throws(() => repo.ship({rebase: true}), /rebase/);
+  return repo;
+}
+
 test('ship resumes a published task after resolving and continuing a rebase', t => {
-  const {root, path, git, ship, remote} = fixture(t);
-  writeFileSync(join(path, 'tracked'), 'local');
-  ship();
-  writeFileSync(join(root, 'tracked'), 'upstream');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
-  assert.throws(() => ship({rebase: true}), /rebase/);
+  const {path, git, ship, remote} = conflictingRebase(t);
   writeFileSync(join(path, 'tracked'), 'combined');
   git(path, 'add', 'tracked');
   git(path, '-c', 'core.editor=true', 'rebase', '--continue');
@@ -325,17 +329,15 @@ test('sync never writes to main when it is the PR head rather than its base', t 
 });
 
 test('sync by PR recreates a missing worktree and pushes the merged base without arming the default branch', t => {
-  const {root, path, remote, git, ship, pr, doctor} = fixture(t);
+  const {root, advanceMain, path, remote, git, ship, pr, doctor} = fixture(t);
   writeFileSync(join(path, 'feature'), 'local');
   ship();
   const previous = pr().headRefOid;
   git(root, 'worktree', 'remove', path);
   git(root, 'branch', '-D', 'task/add-file');
-  writeFileSync(join(root, 'tracked'), 'upstream');
   writeFileSync(join(root, 'heading.md'), 'Heading\n=======\n');
   git(root, 'add', 'heading.md');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain();
   task(root, ['sync', '17'], {}, doctor);
   assert.equal(git(remote, 'rev-parse', 'task/add-file^1'), previous);
   assert.equal(git(remote, 'rev-parse', 'task/add-file^2'), git(remote, 'rev-parse', 'main'));
@@ -344,14 +346,12 @@ test('sync by PR recreates a missing worktree and pushes the merged base without
 });
 
 test('sync accepts a local PR URL and waits for GitHub to report the pushed merge', t => {
-  const {root, path, git, ship, pr, file, doctor, remote} = fixture(t);
+  const {root, advanceMain, path, git, ship, pr, file, doctor, remote} = fixture(t);
   writeFileSync(join(path, 'feature'), 'change');
   ship();
   const url = pr().url;
   writeFileSync(file, JSON.stringify({...pr(), lag: 1}));
-  writeFileSync(join(root, 'tracked'), 'upstream');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain();
   assert.throws(() => task(root, ['sync', url.replace('/org/', '/another/')], {}, doctor), /from this repository/);
   task(root, ['sync', url], {}, doctor);
   assert.equal(pr().lag, 0);
@@ -360,15 +360,13 @@ test('sync accepts a local PR URL and waits for GitHub to report the pushed merg
 });
 
 test('sync retries only the unchanged local merge after a push failure', t => {
-  const {root, path, git, ship, pr, doctor, remote} = fixture(t);
+  const {root, advanceMain, path, git, ship, pr, doctor, remote} = fixture(t);
   process.env.TASK_DEFAULT = 'trunk';
   const sync = () => task(root, ['sync', '17'], {}, doctor);
   writeFileSync(join(path, 'feature'), 'change');
   ship();
   const old = pr().headRefOid;
-  writeFileSync(join(root, 'tracked'), 'upstream');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain();
   git(root, 'remote', 'set-url', '--push', 'origin', join(root, 'missing'));
   assert.throws(sync, /git push/);
   const merge = git(path, 'rev-parse', 'HEAD');
@@ -386,7 +384,7 @@ test('sync retries only the unchanged local merge after a push failure', t => {
 });
 
 test('sync rechecks the pending merge against a retargeted and advanced base', t => {
-  const {root, path, git, ship, pr, file, doctor, remote} = fixture(t, 'task/parent');
+  const {root, advanceMain, path, git, ship, pr, file, doctor, remote} = fixture(t, 'task/parent');
   writeFileSync(join(path, 'feature'), 'change');
   ship();
   writeFileSync(join(root, 'tracked'), 'parent');
@@ -397,9 +395,7 @@ test('sync rechecks the pending merge against a retargeted and advanced base', t
     return doctor(cwd, options);
   }), /base changed/);
   const pending = git(path, 'rev-parse', 'HEAD');
-  writeFileSync(join(root, 'tracked'), 'main');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain('main');
   process.env.TASK_BASE = 'origin/main';
   task(root, ['sync', '17'], {}, doctor);
   assert.equal(git(remote, 'rev-parse', 'task/add-file^1'), pending);
@@ -408,15 +404,13 @@ test('sync rechecks the pending merge against a retargeted and advanced base', t
 });
 
 test('sync by name reports all three blob ids, rejects staged markers and publishes the staged resolution', t => {
-  const {root, path, remote, git, ship, pr, doctor} = fixture(t);
+  const {root, advanceMain, path, remote, git, ship, pr, doctor} = fixture(t);
   const sync = () => task(root, ['sync', 'add-file'], {}, doctor);
   const base = git(root, 'rev-parse', 'HEAD:tracked');
   writeFileSync(join(path, 'tracked'), 'ours');
   ship();
   const ours = git(path, 'rev-parse', 'HEAD:tracked');
-  writeFileSync(join(root, 'tracked'), 'theirs');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
+  advanceMain('theirs');
   const theirs = git(root, 'rev-parse', 'HEAD:tracked');
   const previous = process.exitCode;
   try {
@@ -555,13 +549,7 @@ test('sync guards the checked commit from concurrent commits and PR retargeting'
 });
 
 test('a conflicted rebase stays visible and aborting it never authorizes a divergent push', t => {
-  const {root, path, git, doctor, ship, remote, pr} = fixture(t);
-  writeFileSync(join(path, 'tracked'), 'local');
-  ship();
-  writeFileSync(join(root, 'tracked'), 'upstream');
-  git(root, 'commit', '-am', 'Advance main');
-  git(root, 'push', 'origin', 'main');
-  assert.throws(() => ship({rebase: true}), /rebase/);
+  const {root, path, git, doctor, ship, remote, pr} = conflictingRebase(t);
   const list = task(root, ['list'], {}, doctor);
   assert.equal('tasks' in list && list.tasks[0].name, 'add-file');
   assert.throws(() => ship(), /conflicts/);
