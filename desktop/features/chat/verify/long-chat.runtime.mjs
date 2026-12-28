@@ -33,8 +33,10 @@ export async function run({window, root}) {
       headingIs(title) && hasMessage(expected) && document.activeElement === composer,
     untilArgs: [orchard.prompt, expected],
   });
-  await expectPage(contents, 'the archived sessions in the sidebar', ({nav}, count) =>
-    nav?.querySelectorAll('[data-sidebar-session]').length >= count, orchardHistory.length + 2);
+  await expectPage(contents, 'the archived sessions in the sidebar', ({nav, name}, titles) => {
+    const sessions = new Set(Array.from(nav?.querySelectorAll('button.session-row') ?? [], name));
+    return titles.every(title => sessions.has(title));
+  }, [station, orchard, ...orchardHistory].map(entry => entry.prompt));
   await openOrchard(orchardHistory.at(-1).prompt);
   await expectPage(contents, 'formatted history with tool calls', ({transcript}) =>
     !!transcript.querySelector('table') && !!transcript.querySelector('pre') && !!transcript.querySelector('.transcript-activity'));
