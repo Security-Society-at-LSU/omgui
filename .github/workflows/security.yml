@@ -34,7 +34,7 @@ jobs:
       - run: npm ci --ignore-scripts
         timeout-minutes: 10
         working-directory: desktop
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
         timeout-minutes: 10
         with:
           tool: cargo-audit@${{ steps.pins.outputs.audit }}
