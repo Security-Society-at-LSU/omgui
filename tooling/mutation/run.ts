@@ -53,6 +53,22 @@ export interface CargoDocInfo {
 
 const libraryKinds = new Set(['lib', 'rlib', 'cdylib', 'dylib', 'staticlib', 'proc-macro']);
 
+export function cargoDocInfo(root: string): CargoDocInfo {
+  const raw = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps', '--offline', '--locked', '--manifest-path', join(root, 'Cargo.toml')], {
+    cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
+  });
+  const meta: {workspace_members: string[]; packages: {id: string; name: string; targets: {kind: string[]; doctest?: boolean}[]}[]} = JSON.parse(raw);
+  const members = new Set(meta.workspace_members);
+  const doctest = new Set<string>();
+  const library = new Set<string>();
+  for (const pkg of meta.packages) {
+    if (!members.has(pkg.id)) continue;
+    if (pkg.targets.some(t => t.doctest)) doctest.add(pkg.name);
+    if (pkg.targets.some(t => t.kind.some(k => libraryKinds.has(k)))) library.add(pkg.name);
+  }
+  return {doctest, library};
+}
+
 export function rustDocPackages(checks: string[], info: CargoDocInfo, hasFeaturesCrate: boolean) {
   if (!checks.some(name => info.doctest.has(name))) return [];
   const selected = checks.filter(name => info.library.has(name));
@@ -64,6 +80,27 @@ export function rustDocPackages(checks: string[], info: CargoDocInfo, hasFeature
 export function rustPackages(cargo: Workspace, names: Set<string>) {
   if (names.size && cargo.packages.has('omgui-ci-features')) names.add('omgui-ci-features');
   return [...names].flatMap(name => ['-p', name]);
+}
+
+export function rustScope(cargo: Workspace, name: string, featureSets: Record<string, string[]>, nextest: boolean) {
+  const names = new Set([name]);
+  const direct = new Set(cargo.packages.get(name)!.dependencies.map(dep => cargo.directories.get(dep.directory)));
+  const enabled: string[] = [];
+  const indirect: string[] = [];
+  let dependencies: Set<string> | undefined;
+  for (const [pkg, active] of Object.entries(featureSets)) {
+    if (pkg === name || direct.has(pkg)) {
+      for (const feature of active) enabled.push(`${pkg}/${feature}`);
+    } else if (nextest && (dependencies ??= cargo.closure([name], false)).has(pkg)) {
+      names.add(pkg);
+      for (const feature of active) indirect.push(`${pkg}/${feature}`);
+    }
+  }
+  const packages = rustPackages(cargo, names);
+  const docFeatures = enabled.length ? ['--features', enabled.join(',')] : [];
+  if (!indirect.length) return {packages: packages.concat(docFeatures), docFeatures, filter: []};
+  packages.push('--no-default-features', '--features', enabled.concat(indirect).join(','));
+  return {packages, docFeatures, filter: ['-E', `package(=${name})`]};
 }
 
 export function rustSuites(cargo: Workspace, file: string) {
@@ -257,24 +294,6 @@ export function exercise(root: string, work: string, paths: string[], files: Map
   function hasNextest() {
     return (nextest ??= spawnSync('cargo', ['nextest', '--version'], options).status === 0);
   }
-  function cargoDocInfo() {
-    if (!docInfo) {
-      const raw = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps', '--offline', '--locked', '--manifest-path', join(root, 'Cargo.toml')], {
-        cwd: root, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-      });
-      const meta: {workspace_members: string[]; packages: {id: string; name: string; targets: {kind: string[]; doctest?: boolean}[]}[]} = JSON.parse(raw);
-      const members = new Set(meta.workspace_members);
-      const doctest = new Set<string>();
-      const library = new Set<string>();
-      for (const pkg of meta.packages) {
-        if (!members.has(pkg.id)) continue;
-        if (pkg.targets.some(t => t.doctest)) doctest.add(pkg.name);
-        if (pkg.targets.some(t => t.kind.some(k => libraryKinds.has(k)))) library.add(pkg.name);
-      }
-      docInfo = {doctest, library};
-    }
-    return docInfo;
-  }
   function invoke(baseline: boolean, cmd: string, args: string[], cwd = work): Outcome {
     const {error, status, stdout, stderr} = spawnSync(cmd, args, {...options, cwd});
     if (error) throw error;
@@ -378,27 +397,9 @@ export function exercise(root: string, work: string, paths: string[], files: Map
         }
         const workspace = cargo;
         return rustSuites(cargo, file).map(({job, checks, docs}): Suite => {
-          const names = new Set(checks);
-          const enabled: string[] = [];
-          const indirect: string[] = [];
-          let dependencies: Set<string> | undefined;
-          for (const [name, active] of Object.entries(featureSets)) {
-            const direct = name === checks[0] || workspace.reverse.get(name)?.has(checks[0]);
-            if (!direct) {
-              if (!useNextest || !(dependencies ??= workspace.closure(checks, false)).has(name)) continue;
-              names.add(name);
-            }
-            for (const feature of active) (direct ? enabled : indirect).push(`${name}/${feature}`);
-          }
-          const filter = indirect.length ? ['-E', `package(=${checks[0]})`] : [];
-          const packages = rustPackages(workspace, names);
-          const docPackages = rustDocPackages(docs, cargoDocInfo(), features);
-          if (docPackages.length && enabled.length) docPackages.push('--features', enabled.join(','));
-          if (indirect.length) {
-            packages.push('--no-default-features');
-            enabled.push(...indirect);
-          }
-          if (enabled.length) packages.push('--features', enabled.join(','));
+          const {packages, filter, docFeatures} = rustScope(workspace, checks[0], featureSets, useNextest);
+          const docPackages = rustDocPackages(docs, docInfo ??= cargoDocInfo(root), features);
+          if (docPackages.length) docPackages.push(...docFeatures);
           const reuse = canReuse(archivedPlan && {...archivedPlan, netd: archivedNetd, stub: archivedStub}, job);
           const docKey = JSON.stringify(docPackages);
           return {
