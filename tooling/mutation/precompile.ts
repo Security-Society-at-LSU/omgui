@@ -1,4 +1,4 @@
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, relative, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -7,7 +7,7 @@ import type {Workspace} from '../verification/discovery-cargo.ts';
 import {git} from '../verification/discovery-git.ts';
 import {python} from '../verification/platforms.ts';
 import {language} from './discover.ts';
-import {rustPackages, rustSuites} from './run.ts';
+import {cargoDocInfo, rustDocPackages, rustPackages, rustScope, rustSuites} from './run.ts';
 
 export interface RuntimeArchive {
   stub?: boolean;
@@ -93,8 +93,9 @@ export function precompile(root: string, baseRef: string) {
   const plan = precompilePlan(cargo, changed, runtimeArchive(process.env.OMGUI_MUTATION_RUNTIME, target, changed));
   const options = {cwd: root, stdio: 'inherit', env: {...process.env, CARGO_TARGET_DIR: target, CARGO_BUILD_BUILD_DIR: target}} as const;
   if (plan.packages.length) {
+    const build = ['test', '--locked', '--profile', 'ci', '--no-run'];
     const output = execFileSync('cargo', [
-      'test', '--locked', '--profile', 'ci', '--no-run', '--message-format=json-render-diagnostics', ...plan.packages,
+      ...build, '--message-format=json-render-diagnostics', ...plan.packages,
     ], {...options, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 32 * 1024 * 1024});
     const features = new Map<string, string[]>();
     for (const line of output.trimEnd().split('\n')) {
@@ -103,7 +104,24 @@ export function precompile(root: string, baseRef: string) {
       const name = cargo.owner(relative(root, artifact.target.src_path).split(sep).join('/'));
       if (name) features.set(name, artifact.features);
     }
-    writeFileSync(join(target, 'mutation-features.json'), JSON.stringify(Object.fromEntries(features)));
+    const featureSets = Object.fromEntries(features);
+    const nextest = spawnSync('cargo', ['nextest', '--version'], {cwd: root, stdio: 'ignore'}).status === 0;
+    const owners = new Set(changed.filter(file => language(file) === 'rust').map(file => cargo.owner(file)));
+    let info;
+    for (const name of owners) {
+      if (!name) continue;
+      const {packages, filter, docFeatures} = rustScope(cargo, name, featureSets, nextest);
+      if (packages.length === plan.packages.length && packages.every((arg, i) => arg === plan.packages[i])) continue;
+      execFileSync('cargo', [...build, '--quiet', ...packages], options);
+      if (filter.length) {
+        info ??= cargoDocInfo(root);
+        const docs = rustDocPackages([name], info, cargo.packages.has('omgui-ci-features'));
+        if (docs.length) execFileSync('cargo', [
+          'test', '--locked', '--profile', 'ci', '--quiet', '--doc', ...docs, ...docFeatures, '--', '--list',
+        ], {...options, stdio: ['ignore', 'ignore', 'inherit']});
+      }
+    }
+    writeFileSync(join(target, 'mutation-features.json'), JSON.stringify(featureSets));
   }
   if (plan.stub) execFileSync('cargo', ['build', '--locked', '--profile', 'ci', '-p', stubPackage], options);
   if (plan.netd) {

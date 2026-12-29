@@ -537,6 +537,18 @@ pub fn unused(n: u8) -> bool { n == 1 }
   assert.ok(uncoveredRuns.every(line => line === expectedRunner));
 });
 
+function precompileFixture(t: TestContext, root: string, base: string) {
+  const previous = process.env.OMGUI_MUTATION_TARGET;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OMGUI_MUTATION_TARGET;
+    else process.env.OMGUI_MUTATION_TARGET = previous;
+  });
+  const target = join(root, 'target');
+  process.env.OMGUI_MUTATION_TARGET = target;
+  precompile(root, base);
+  return target;
+}
+
 test('scoped mutation runs keep features enabled by other precompiled packages', async t => {
   const file = 'crates/owner/src/lib.rs';
   const {root, base, commit} = rustRepository(t, {
@@ -548,13 +560,56 @@ test('scoped mutation runs keep features enabled by other precompiled packages',
     'crates/consumer/src/lib.rs': '#[test] fn later() { panic!("must stop at owner"); }',
   }, '[profile.ci]\ninherits = "dev"\n');
   commit({[file]: 'pub fn check() -> bool { true }\n#[test] fn local() { assert!(shared::enabled() && check()); }'});
-  const previous = process.env.OMGUI_MUTATION_TARGET;
-  t.after(() => {
-    if (previous === undefined) delete process.env.OMGUI_MUTATION_TARGET;
-    else process.env.OMGUI_MUTATION_TARGET = previous;
+  precompileFixture(t, root, base);
+  const report = await mutate(root, base);
+  assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'owner']]);
+});
+
+test('precompile warms the scoped dependency graph without enabling features of a helper binary', async t => {
+  const file = 'crates/owner/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'vendor/Cargo.toml': '[package]\nname="vendor"\nversion="0.1.0"\nedition="2021"\n[features]\nextra=[]\n',
+    'vendor/src/lib.rs': 'pub fn scoped() -> bool { !cfg!(feature = "extra") }',
+    'crates/owner/Cargo.toml': '[package]\nname="owner"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nvendor={path="../../vendor"}\n',
+    [file]: '',
+    'crates/helper/Cargo.toml': '[package]\nname="helper"\nversion="0.1.0"\nedition="2021"\n[features]\ndefault=["tool"]\ntool=[]\n[dependencies]\nowner={path="../owner"}\nvendor={path="../../vendor",features=["extra"]}\n',
+    'crates/helper/src/main.rs': 'fn main() {}',
+  }, 'exclude = ["vendor"]\n[profile.ci]\ninherits = "dev"\n');
+  commit({[file]: 'pub fn check() -> bool { true }\n#[test] fn local() { assert!(vendor::scoped() && check(), "helper"); }'});
+  const target = precompileFixture(t, root, base);
+  const scratch = join(target, 'scratch');
+  mkdirSync(scratch);
+  for (const path of ['Cargo.toml', 'Cargo.lock', 'crates', 'vendor']) {
+    cpSync(join(root, path), join(scratch, path), {recursive: true, preserveTimestamps: true});
+  }
+  const build = spawnSync('cargo', ['test', '--locked', '--profile', 'ci', '--no-run', '--message-format=json', '-p', 'owner'], {
+    cwd: scratch, encoding: 'utf8', env: {...process.env, CARGO_TARGET_DIR: target, CARGO_BUILD_BUILD_DIR: target},
   });
-  process.env.OMGUI_MUTATION_TARGET = join(root, 'target');
-  precompile(root, base);
+  assert.equal(build.status, 0, build.stderr);
+  const artifacts = build.stdout.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.reason === 'compiler-artifact');
+  assert.ok(artifacts.some(row => row.target.name === 'vendor' && row.fresh));
+  const report = await mutate(root, base);
+  assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'owner']]);
+});
+
+test('scoped builds do not compile integration tests with doctest-only features', async t => {
+  const file = 'crates/owner/src/lib.rs';
+  const nextest = spawnSync('cargo', ['nextest', '--version']).status === 0;
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/shared/Cargo.toml': '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n[features]\nextra=[]\n',
+    'crates/shared/src/lib.rs': 'pub const EXTRA: bool = cfg!(feature = "extra");',
+    'crates/middle/Cargo.toml': '[package]\nname="middle"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared={path="../shared"}\n',
+    'crates/middle/src/lib.rs': 'pub use shared::EXTRA;',
+    'crates/owner/Cargo.toml': '[package]\nname="owner"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nmiddle={path="../middle"}\n',
+    'crates/owner/tests/check.rs': `${nextest ? 'const _: () = assert!(middle::EXTRA);' : ''}\n#[test] fn local() { assert!(owner::check()); }`,
+    [file]: '',
+    'crates/consumer/Cargo.toml': '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nowner={path="../owner"}\nshared={path="../shared",features=["extra"]}\n',
+    'crates/consumer/src/lib.rs': '',
+  }, '[profile.ci]\ninherits = "dev"\n');
+  commit({[file]: '/// ```\n/// assert!(owner::check());\n/// ```\npub fn check() -> bool { true }'});
+  precompileFixture(t, root, base);
   const report = await mutate(root, base);
   assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'owner']]);
 });
