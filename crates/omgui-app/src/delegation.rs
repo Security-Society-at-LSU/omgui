@@ -429,7 +429,7 @@ impl Interop {
             self.request("workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", |_: NoArgs| Operation::Workload).read_only(),
             self.request("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.",
                 |args: Subagent| Operation::Subagent(args.for_harness(String::new()))),
-            self.request("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
+            self.request("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository, or, when the caller's folder is not in a Git repository, that folder or any folder inside it; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
             self.request("task_status", "Read a delegated task’s status and acknowledge its result when it finishes. `denied` in a result lists actions the child was refused, so check it even when the status is done.", |args: TaskId| Operation::Status(args.id)).read_only(),
             self.tool("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. `denied` in a result lists actions the child was refused, so check it even when the status is done. The default timeout is 10 minutes and the cap is 25 minutes.", task_wait).read_only(),
             self.request("task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
@@ -1355,7 +1355,10 @@ fn git_command(cwd: &Path, args: &[&str], path: Option<&Path>) -> std::process::
 }
 
 pub fn git(cwd: &Path, args: &[&str], path: Option<&Path>) -> Result<String, String> {
-    let mut command = git_command(cwd, args, path);
+    run_git(git_command(cwd, args, path))
+}
+
+fn run_git(mut command: std::process::Command) -> Result<String, String> {
     let command = track(&mut command, Owner::Job("Delegated session worktree".into())).map_err(|error| format!("worktree_unavailable: {error}"))?;
     let output = command.output().map_err(|error| format!("worktree_unavailable: {error}"))?;
     if !output.status.success() { return Err(format!("worktree_unavailable: {}", String::from_utf8_lossy(&output.stderr).trim())); }
