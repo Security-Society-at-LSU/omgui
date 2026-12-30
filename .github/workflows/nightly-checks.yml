@@ -19,7 +19,7 @@ jobs:
       contents: read
       issues: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     concurrency: nightly-mutation
     env:
       CARGO_INCREMENTAL: '0'
@@ -97,6 +97,7 @@ jobs:
           restore-keys: desktop-timings-v1-${{ runner.os }}-
           path: ${{ runner.temp }}/omgui-timings.json
       - name: Precompile mutation suites
+        timeout-minutes: 60
         working-directory: desktop
         run: npx --no-install tsx --tsconfig ../tooling/tsconfig.json ../tooling/mutation/precompile.ts "$BASE"
       - name: Check changed lines
