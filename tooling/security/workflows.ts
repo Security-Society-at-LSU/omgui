@@ -171,7 +171,7 @@ export function checkWorkflow(path: string, doc: unknown, documents: Map<string,
     const jobPath = `${path}#jobs.${name}`;
     const publication = publicationWorkflow && name === 'publish';
     const nightReport = path === '.github/workflows/nightly-checks.yml' && name === 'mutation' &&
-      sameObject(job.permissions, {contents: 'read', issues: 'write'}) &&
+      sameObject(job.permissions, {actions: 'read', contents: 'read', issues: 'write'}) &&
       job.if === "github.repository == 'Security-Society-at-LSU/omgui' && github.ref == 'refs/heads/main'" &&
       events.length > 0 && events.every(event => event === 'schedule' || event === 'workflow_dispatch');
     if (publication) {

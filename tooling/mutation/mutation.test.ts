@@ -45,6 +45,7 @@ const enabled = true;`});
   symlinkSync(modules, join(root, 'desktop/node_modules'), 'junction');
   const weak = await mutate(root, base);
   assert.equal(weak.ok, false);
+  assert.equal(weak.checked, true);
   assert.ok(weak.results.some(result => result.status === 'survived' && result.line === 2));
   writeFileSync(join(root, suite), `${test}\ntest('host', () => assert.equal(reject('host'), true));`);
   const strong = await mutate(root, base);
@@ -208,6 +209,7 @@ test('renames and generated inputs never mutate unchanged lines', async t => {
   const empty = await mutate(root, base);
   assert.equal(empty.total, 0);
   assert.equal(empty.status, 'no mutable changed lines');
+  assert.equal(empty.checked, true);
   assert.ok(empty.ok);
   commit({[input]: null, [old]: source.replace('a > b', 'a < b')});
   const report = await mutate(root, renamed);
@@ -223,6 +225,7 @@ test('a skipped baseline fails and a mutant causing a skip is not a kill', async
   const skipped = await mutate(root, base);
   assert.equal(skipped.ok, false);
   assert.equal(skipped.viable, 0);
+  assert.equal(skipped.checked, false);
   assert.equal(skipped.results[0].status, 'skipped');
 });
 

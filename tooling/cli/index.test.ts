@@ -20,6 +20,10 @@ test('verify --files selects repo-relative tests with either path separator', as
   assert.deepEqual(plan.checks.map((check: {file: string}) => check.file), files);
 });
 
+test('--nightly is rejected outside mutate', async () => {
+  await assert.rejects(main('.', ['verify', '--nightly', '--all', '--plan']), /--nightly is not valid for verify/);
+});
+
 test('history validates its own options with --json before or after the command', () => {
   for (const args of [['--json', 'history'], ['history', '--json']]) {
     const result = spawnSync(process.execPath, [launcher, ...args, '--limit', '0'], {encoding: 'utf8'});
