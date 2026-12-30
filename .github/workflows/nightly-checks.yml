@@ -19,7 +19,7 @@ jobs:
       contents: read
       issues: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     concurrency: nightly-mutation
     env:
       CARGO_INCREMENTAL: '0'
@@ -103,7 +103,7 @@ jobs:
         shell: bash
         env:
           OMGUI_TIMINGS: ${{ runner.temp }}/omgui-timings.json
-        run: node tooling/omgui-dev.mjs mutate --json --base "$BASE" | tee "$RUNNER_TEMP/mutation.json"
+        run: node tooling/omgui-dev.mjs mutate --nightly --json --base "$BASE" | tee "$RUNNER_TEMP/mutation.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

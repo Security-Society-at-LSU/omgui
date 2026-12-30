@@ -6,7 +6,7 @@ import {diagnose, usage as doctorUsage} from '../doctor/cli.ts';
 import {commands, control} from '../driver/control.mjs';
 import {doctor} from '../doctor/index.ts';
 import {formal} from '../formal/index.ts';
-import {mutate} from '../mutation/index.ts';
+import {mutate, nightly} from '../mutation/index.ts';
 import {queueSettings} from '../queue/index.ts';
 import {task, taskHelp} from '../tasks/index.ts';
 import {discover, select} from '../verification/catalog.ts';
@@ -24,7 +24,8 @@ const launcher = 'node tooling/omgui-dev.mjs';
 const help = {
   doctor: doctorUsage,
   formal: 'formal — check TLA+ state machines and Lean proofs under formal/',
-  mutate: `mutate [--base <ref>] [--json] — sample changed Rust, Go and desktop JS/TS lines against origin/main.
+  mutate: `mutate [--base <ref>] [--nightly] [--json] — sample changed Rust, Go and desktop JS/TS lines against origin/main.
+    Stops after 12 viable mutants or 2 minutes; --nightly raises that to 60 or 30 minutes.
     Runs affected desktop units, planned Cargo packages and daemon suites. Viable survivors fail.
     For genuine equivalents, add {key, reason} to .github/ci/mutation-equivalents.json.`,
   queue: 'queue settings --print — print the GitHub auto-merge and stacked branch check setup commands without applying them',
@@ -102,7 +103,7 @@ export async function main(root: string, args: string[]) {
     plan: {type: 'boolean'}, check: {type: 'boolean'}, files: {type: 'boolean'}, dark: {type: 'boolean'},
     verbose: {type: 'boolean'}, artifacts: {type: 'string'}, observe: {type: 'boolean'},
     diff: {type: 'string'}, ci: {type: 'boolean'},
-    fix: {type: 'boolean'}, print: {type: 'boolean'},
+    fix: {type: 'boolean'}, print: {type: 'boolean'}, nightly: {type: 'boolean'},
   }});
   const [cmd, target, ...extra] = positionals;
   if (cmd && !Object.hasOwn(help, cmd)) throw new Error(`Unknown command ${cmd}. Run ${launcher} --help.`);
@@ -115,9 +116,9 @@ export async function main(root: string, args: string[]) {
   if (cmd === 'history') throw new Error(`Usage: ${help.history}`);
   if (cmd === 'task') return task(root, positionals.slice(1), values, doctor);
   if (cmd === 'mutate') {
-    if (target || Object.keys(values).some(option => option !== 'base' && option !== 'json')) throw new Error(`Usage: ${help.mutate}`);
+    if (target || Object.keys(values).some(option => option !== 'base' && option !== 'nightly' && option !== 'json')) throw new Error(`Usage: ${help.mutate}`);
     try {
-      const report = await mutate(root, values.base ?? 'origin/main');
+      const report = await mutate(root, values.base ?? 'origin/main', values.nightly ? nightly : undefined);
       if (!report.ok) process.exitCode = 1;
       return report;
     } catch (error) {
@@ -149,7 +150,7 @@ export async function main(root: string, args: string[]) {
     if (cmd === 'coverage' && (option === 'tier' || option === 'max-tier')) continue;
     if (cmd === 'optimize' && ['base', 'affected', 'plan', 'tier', 'max-tier'].includes(option)) continue;
     if (['issue', 'draft', 'rebase'].includes(option)) throw new Error(`--${option} is only valid for task.`);
-    if (cmd === 'verify' && !['check', 'instance', 'diff', 'ci', 'print'].includes(option)) continue;
+    if (cmd === 'verify' && !['check', 'instance', 'diff', 'ci', 'print', 'nightly'].includes(option)) continue;
     throw new Error(`--${option} is not valid for ${cmd}. Run ${launcher} ${cmd} --help.`);
   }
   if (cmd === 'doctor') {

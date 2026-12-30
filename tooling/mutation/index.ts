@@ -28,6 +28,7 @@ export interface Progress {
 }
 
 const limits = {prMs: 120_000, fileMs: 45_000, prCount: 12, fileCount: 4};
+export const nightly: Budget = {prMs: 1_800_000, fileMs: 300_000, prCount: 60, fileCount: 4};
 
 export async function mutate(root: string, base: string, budget: Budget = limits) {
   const started = Date.now();
