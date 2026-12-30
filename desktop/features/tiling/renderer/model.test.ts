@@ -685,18 +685,47 @@ test('valid layouts with many nested instances round-trip and cannot grow past t
   assert.deepEqual(decodeLayout(oversized), defaultLayout());
 });
 
-test('persistence accepts four nested panes but rejects deep or cyclic untrusted input', () => {
+test('persistence accepts nested panes up to the depth limit and rejects deeper or cyclic untrusted input', () => {
   let valid = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'profiles', zone: 'left'});
   valid = reducer(valid, {type: 'move', pane: 'chat', tile: 'session', zone: 'bottom'});
   assert.deepEqual(parseLayout(JSON.parse(JSON.stringify(valid))), valid);
   const state: LayoutState = defaultLayout();
   const leaf = split(state.root).first;
-  let deep: Tree = leaf;
-  for (let i = 0; i < 20_000; i++) {
-    deep = {type: 'split', id: `deep-${i}`, axis: 'row', ratio: 0.5, first: deep, second: leaf};
+  function nestedChain(splits: number): LayoutState {
+    const makePane = (i: number): Pane => ({
+      type: 'pane', id: `p-${i}`, tabs: [counter(i)], active: counter(i),
+    });
+    let tree: Tree = makePane(0);
+    for (let i = 1; i <= splits; i++) {
+      tree = {type: 'split', id: `s-${i}`, axis: 'row', ratio: 0.5, first: tree, second: makePane(i)};
+    }
+    return {root: tree, focus: 'p-0', locked: false, maximized: null};
   }
-  assert.equal(parseLayout({...state, root: deep}), null);
-  assert.deepEqual(decodeLayout({...state, root: deep}), state);
+  const atLimit = nestedChain(MAX_LAYOUT_TILES - 1);
+  assert.deepEqual(parseLayout(JSON.parse(JSON.stringify(atLimit))), atLimit);
+  const deeper = nestedChain(MAX_LAYOUT_TILES);
+  assert.equal(parseLayout(deeper), null);
+  assert.deepEqual(decodeLayout(deeper), state);
+  let depthReads = 0;
+  function lazySplit(): Record<string, unknown> {
+    const id = depthReads;
+    const node: Record<string, unknown> = {
+      type: 'split', id: `deep-${id}`, axis: 'row', ratio: 0.5, second: leaf,
+    };
+    Object.defineProperty(node, 'first', {
+      enumerable: true,
+      get() {
+        depthReads++;
+        return lazySplit();
+      },
+    });
+    return node;
+  }
+  assert.equal(parseLayout({...state, root: lazySplit()}), null);
+  assert.equal(depthReads, MAX_LAYOUT_TILES);
+  depthReads = 0;
+  assert.deepEqual(decodeLayout({...state, root: lazySplit()}), state);
+  assert.equal(depthReads, MAX_LAYOUT_TILES);
   const cycle = {...split(state.root)};
   cycle.first = cycle;
   assert.equal(parseLayout({...state, root: cycle}), null);

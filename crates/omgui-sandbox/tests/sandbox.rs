@@ -12,6 +12,7 @@ use omgui_sandbox::proto::{self, ExecRequest};
 use omgui_sandbox::{Admission, Approvals, Availability, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
 use omgui_util_api::error::{Errc, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::{Duration, timeout};
@@ -116,6 +117,13 @@ fn write(path: &str, content: &str) -> ToolCall {
     ("sandbox_write", json!({ "path": path, "content": content }))
 }
 
+#[derive(Default)]
+struct ShutdownGate {
+    entered: Notify,
+    release: Notify,
+    closed: AtomicBool,
+}
+
 #[derive(Clone, Default)]
 struct Scripted {
     calls: Vec<ToolCall>,
@@ -126,7 +134,7 @@ struct Scripted {
     hang: bool,
     started: Arc<Notify>,
     called: Arc<Notify>,
-    closed: Arc<Notify>,
+    shutdown: Option<Arc<ShutdownGate>>,
     edit: Option<(PathBuf, &'static str)>,
 }
 
@@ -200,7 +208,11 @@ impl HarnessSession for Session {
         Ok(())
     }
     async fn shutdown(&self) -> Result<()> {
-        self.script.closed.notify_one();
+        if let Some(gate) = &self.script.shutdown {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            gate.closed.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -299,17 +311,39 @@ async fn cancel_worker(
     let mut events = service.subscribe();
     let (cancel, trigger) = omgui_sandbox::Cancel::pair();
     admission.cancel = Some(cancel);
+    let gate = adapter.shutdown.as_ref().expect("shutdown gate").clone();
     let spec = service.host_tool_admitted(adapter.clone(), &parent(workspace), admission).unwrap();
     let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
-    let run = tokio::spawn(async move { call(&[spec], ctx, "sandbox_task", args).await });
-    assert!(matches!(timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap(), SandboxEvent::Started(_)));
-    timeout(Duration::from_secs(30), ready.notified()).await.expect("the worker reached the cancellation point");
-    trigger.cancel();
-    let error = timeout(Duration::from_secs(30), run).await.expect("the cancelled run ends").unwrap().unwrap_err();
-    assert_eq!(error.code, Errc::Cancelled, "{}", error.message);
-    timeout(Duration::from_secs(5), adapter.closed.notified()).await.expect("the worker session shut down before the call returned");
-    let event = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-    assert!(matches!(event, SandboxEvent::Failed { .. }), "a cancelled run reports failure, not a finished patch: {event:?}");
+    let specs = [spec];
+    let run = call(&specs, ctx, "sandbox_task", args);
+    tokio::pin!(run);
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("the run returned before reaching the cancellation point: {result:?}"),
+            () = ready.notified() => {}
+        }
+        let SandboxEvent::Started(started) = events.try_recv().unwrap() else { panic!("expected started event") };
+        trigger.cancel();
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("the run returned while worker shutdown was blocked: {result:?}"),
+            () = gate.entered.notified() => {}
+        }
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("the run returned while worker shutdown was blocked: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(!gate.closed.load(Ordering::Acquire));
+        gate.release.notify_one();
+        let error = run.await.unwrap_err();
+        assert_eq!(error.code, Errc::Cancelled, "{}", error.message);
+        assert!(gate.closed.load(Ordering::Acquire), "worker shutdown must finish before the call returns");
+        let event = events.try_recv().unwrap();
+        assert!(matches!(event, SandboxEvent::Failed { run: failed, .. } if failed == started.run), "a cancelled run reports failure, not a finished patch: {event:?}");
+    }).await.expect("the cancelled sandbox run tears down");
 }
 
 #[tokio::test]
@@ -454,7 +488,7 @@ async fn an_admitted_run_is_rechecked_before_any_provider_starts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_stops_the_worker_and_waits_for_its_teardown() {
     let repo = repository();
-    let adapter = Arc::new(Scripted { hang: true, ..Scripted::default() });
+    let adapter = Arc::new(Scripted { hang: true, shutdown: Some(Arc::default()), ..Scripted::default() });
     let args = json!({"task": "keep working", "kind": "local"});
     cancel_worker(&repo, service(), &adapter, &adapter.started, admission(), args).await;
     assert_checkout_removed(&repo);
@@ -610,6 +644,7 @@ async fn cancellation_does_not_copy_back_a_copied_workspace() {
     let adapter = Arc::new(Scripted {
         calls: vec![write("guest.txt", "guest\n")],
         hang: true,
+        shutdown: Some(Arc::default()),
         ..Scripted::default()
     });
     let admission = Admission { kinds: Some(vec![SandboxKind::Peer]), lock_options: false, ..admission() };

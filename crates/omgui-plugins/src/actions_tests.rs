@@ -283,7 +283,7 @@ const CHANGED_USER: Row = Row { version: "2.0.0", updated: "2026-01-03T00:00:00Z
 const DISABLED: Row = Row { enabled: false, ..PROJECT };
 const DISABLED_USER: Row = Row { enabled: false, ..USER };
 
-const LARGE_OUTPUT: &str = r#"awk 'BEGIN{for(i=0;i<1100000;i++)printf " "}'"#;
+const LARGE_OUTPUT: &str = "printf '%1048577s' ''";
 
 struct Manager {
     harness: &'static str,

@@ -483,10 +483,12 @@ mod tests {
         let root = w.commit(session_root("child", "omp", "n", 1, [])).unwrap();
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
+        w.ext(turn, "codex", "retry", "Connection reset").unwrap();
 
         w.insert(turn, ElementKind::Decision, [(attr::KIND, "question"), (attr::STATUS, "waiting")], "Choose").unwrap();
         let live = sink.with_dom(transcript::project);
         assert_eq!(live["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(live["composerActivity"], serde_json::json!({"kind": "retry", "detail": "Connection reset"}));
         let projected = sink.with_dom(transcript::project_agent);
         assert_eq!(projected["status"], live["status"]);
         assert_eq!(projected["working"], Value::Bool(false));

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -91,6 +92,26 @@ func TestTokenExpiryDeterministic(t *testing.T) {
 	expectClosed(t, ch, "expiry")
 	expectRejected(t, ts.addr, token, "expired token")
 	expectNoRegistrations(t, tokens)
+}
+
+func TestDefaultTokensExpireWithinTenSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tokens := NewTokens()
+		_, ch, err := tokens.Register(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10*time.Second + time.Millisecond)
+		synctest.Wait()
+		select {
+		case _, open := <-ch:
+			if open {
+				t.Fatal("an expired token delivered a connection")
+			}
+		default:
+			t.Fatal("a default token outlived ten seconds")
+		}
+	})
 }
 
 func TestTokenCancel(t *testing.T) {

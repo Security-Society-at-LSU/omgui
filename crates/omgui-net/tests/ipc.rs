@@ -119,9 +119,6 @@ async fn protocol_acceptance() {
     let endpoint = client.endpoint();
     expect_bad_auth(endpoint, 1, &[7u8; 32]).await;
     expect_bad_auth(endpoint, 2, &[9u8; 16]).await;
-    let token = echo_token(&client).await;
-    tokio::time::sleep(Duration::from_millis(10_500)).await;
-    expect_bad_auth(endpoint, 2, &token).await;
 
     let token = echo_token(&client).await;
     let (mut reader, mut writer) = client.open_data_stream(token).await.expect("open data stream");

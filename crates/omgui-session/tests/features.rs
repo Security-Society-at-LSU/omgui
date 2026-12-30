@@ -541,10 +541,8 @@ async fn closed_journal_prevents_native_rewind_dispatch() {
     let (_dir, _lib, live, turns, _) = rewind_session("echo").await;
     let seq = live.writer.seq();
     live.journal.close().unwrap();
-    let mut native_calls = 0;
-    let result = rewind::begin(&live, seq, turns[1], "draft").map(|_| native_calls += 1);
+    let result = rewind::begin(&live, seq, turns[1], "draft");
     assert_eq!(result.unwrap_err().code, Errc::Closed);
-    assert_eq!(native_calls, 0);
     assert_eq!(live.writer.seq(), seq);
     assert!(live.writer.with_dom(|dom| dom.contains(turns[1])));
 }

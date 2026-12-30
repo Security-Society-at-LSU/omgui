@@ -9,6 +9,12 @@ import {describePromptFileType} from '../shared/promptFiles';
 
 const file = (name: string) => new File([name], `${name}.png`, {type: 'image/png'});
 
+function sizedFile(name: string, size: number) {
+  const created = new File(['x'], name);
+  Object.defineProperty(created, 'size', {value: size});
+  return created;
+}
+
 test('unavailable OMP session commands match the first complete token, including with arguments', () => {
   assert.equal(unavailableOmpSessionCommand('/resume'), '/resume');
   assert.equal(unavailableOmpSessionCommand(' \t/resume missing-id'), '/resume');
@@ -79,14 +85,14 @@ test('rejected pastes do not consume numbers, and replacing selected tokens free
   const next = pasteImages(full, [one], 0, '[Image #1] '.length).draft!;
   assert.equal(next.text, '[Image #9] ' + full.text.slice('[Image #1] '.length));
 
-  const large = new File([new ArrayBuffer(MAX_PROMPT_IMAGE_BYTES - 1)], 'large.png');
+  const large = sizedFile('large.png', MAX_PROMPT_IMAGE_BYTES - 1);
   const draft: Draft = {text: '[Image #1]', images: [{number: 1, file: large}], lastImage: 1, files: [], lastFile: 0};
   assert.equal(pasteImages(draft, [one], 10, 10).warning, undefined);
   assert.match(pasteImages(draft, [one, one], 10, 10).warning!, /16 MiB/);
 });
 
 test('only recent inactive files survive for undo and an evicted number never binds to a new file', () => {
-  const large = new File([new ArrayBuffer(MAX_PROMPT_IMAGE_BYTES)], 'large.png');
+  const large = sizedFile('large.png', MAX_PROMPT_IMAGE_BYTES);
   const one = pasteImages(emptyDraft, [large], 0, 0).draft!;
   const two = pasteImages(changeDraftText(one, ''), [file('recent')], 0, 0).draft!;
   const cleared = changeDraftText(two, '');
@@ -155,7 +161,7 @@ test('addFiles and removeFile support text, extensionless code, Office, .xslx no
   const tooMany = addFiles(emptyDraft, Array.from({length: MAX_PROMPT_FILE_COUNT + 1}, (_, i) => new File(['a'], `f${i}.txt`)));
   assert.match(tooMany.warning!, /at most 16 files/);
 
-  const tooBig = addFiles(emptyDraft, [new File([new Uint8Array(MAX_PROMPT_FILE_BYTES + 1)], 'huge.pdf')]);
+  const tooBig = addFiles(emptyDraft, [sizedFile('huge.pdf', MAX_PROMPT_FILE_BYTES + 1)]);
   assert.match(tooBig.warning!, /32 MiB/);
 });
 

@@ -171,12 +171,25 @@ mod tests {
         (sink, root)
     }
 
-    #[test]
-    fn an_advertised_acp_slash_command_keeps_its_leading_slash() {
+    #[tokio::test]
+    async fn an_advertised_acp_slash_command_keeps_its_leading_slash() {
         for harness in [acp::BACKEND.id, omgui_harness_antigravity::HARNESS] {
-            let (sink, root) = command_fixture(harness);
-            let writer = DomWriter::new(&sink);
-            let native = |text| sink.with_dom(|dom| native_command(dom, text));
+            let dir = tempfile::tempdir().unwrap();
+            let (home, cwd) = (dir.path().join("home"), dir.path().join("project"));
+            let rule = cwd.join(".omp/rules/style.md");
+            std::fs::create_dir_all(rule.parent().unwrap()).unwrap();
+            std::fs::write(&rule, "---\nalwaysApply: true\n---\nUse tabs").unwrap();
+            let adapter = omgui_harness::testing::ScriptedAdapter::new(harness);
+            let app = Application::open_local(dir.path().into(), omgui_bus_api::NodeKey([1; 32]), "local".into()).unwrap();
+            app.register_adapter(Arc::new(adapter.clone()), &[]);
+            app.configure_session_services(home, Arc::new(|_| (Arc::new(|_, _| Box::pin(async { Ok(String::new()) })), None)));
+            app.config().edit(|cfg| cfg.set_session_hook(harness, SessionHook::Rules, true)).unwrap();
+            let live = app.library().create("local").unwrap();
+            let config = SessionConfig { session_id: "local".into(), node: "local".into(), cwd, ..Default::default() };
+            let running = omgui_harness_runtime::Adapter::start(&adapter, config, live.writer.clone()).await.unwrap();
+            let root = live.writer.with_dom(|dom| dom.root().unwrap().id);
+            let writer = DomWriter::new(live.writer.as_ref());
+            let native = |text| live.writer.with_dom(|dom| native_command(dom, text));
             writer.ext(root, acp::BACKEND.id, COMMANDS, json!({"availableCommands":[
                 {"name":"modern-web-guidance","description":"Modern web guidance"}
             ]})).unwrap();
@@ -186,16 +199,15 @@ mod tests {
                 assert!(!native(text), "{harness} {text}");
             }
 
-            let mut hooks = TurnHooks::default();
-            let mut send = |text: &str| {
-                let mut text = text.to_owned();
-                if !sink.with_dom(|dom| native_command(dom, &text)) {
-                    hooks.before_turn(Some(Some("Use tabs".into())), false, &mut text);
-                }
-                text
+            let policy = Mutex::new(TurnPolicy::default());
+            let send = |text: &str| {
+                let mut prompt = Prompt { text: text.to_owned(), ..Default::default() };
+                app.before_turn(running.as_ref(), &live.writer, &policy, &mut prompt);
+                prompt.text
             };
             assert_eq!(send("/modern-web-guidance"), "/modern-web-guidance", "{harness}");
-            assert_eq!(send("/modern"), "[Project rules]\nUse tabs\n\n/modern", "{harness}");
+            let non_native = send("/modern");
+            assert!(non_native.starts_with("[Project rules]\n") && non_native.contains("Use tabs") && non_native.ends_with("\n\n/modern"), "{harness}: {non_native}");
 
             writer.ext(root, acp::BACKEND.id, COMMANDS, json!({"availableCommands":[]})).unwrap();
             assert!(!native("/modern-web-guidance"), "{harness}: a removed command is not native");

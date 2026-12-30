@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use omgui_account_api::McpTransport;
 use omgui_settings_api::RemoteHost;
-use omgui_tools_api::{CallCtx, mcp::{McpServer, Route}};
+use omgui_tools_api::{CallCtx, ToolOutput, mcp::{McpServer, Route}};
 use omgui_remote::{Action, Approval, Host, OpenSshCli, Outcome, REMOTE_BASH, REMOTE_FILE, SERVER_NAME, import_aliases, load};
 use serde_json::{Value, json};
 use support::*;
@@ -40,26 +40,45 @@ async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
         ("none", RemoteHost { allowed_paths: Vec::new(), auto_approve: false, ..open() }),
     ];
     rig.service.hosts().replace_all(limits.map(|(name, entry)| rig.server.host(name, entry)));
-    let x = json!({"content": "x"});
+    let (refused, invalid) = (Outcome::Refused, Outcome::Error);
     let cases = [
-        (file("ro", "write", "/srv/x", x.clone()), Action::Write, Outcome::Refused),
-        (bash("ro", "echo"), Action::Command, Outcome::Refused),
-        (bash("nocmd", "echo"), Action::Command, Outcome::Refused),
-        (bash("nope", "echo"), Action::Command, Outcome::Refused),
-        (file("nope", "read", "/srv/x", json!({})), Action::Read, Outcome::Refused),
-        (file("srv", "read", "/srv/../etc/shadow", json!({})), Action::Read, Outcome::Refused),
-        (file("srv", "read", "/srvx/a", json!({})), Action::Read, Outcome::Refused),
-        (file("srv", "read", "/rel/a", json!({})), Action::Read, Outcome::Refused),
-        (file("srv", "read", "srv/a", json!({})), Action::Read, Outcome::Refused),
-        ((REMOTE_BASH, json!({"host": "srv", "command": "pwd", "cwd": "/etc"})), Action::Command, Outcome::Refused),
-        (file("none", "list", "/srv", json!({})), Action::List, Outcome::Refused),
-        (file("srv", "edit", "/srv/a", json!({"old": "", "new": "x"})), Action::Edit, Outcome::Error),
+        (file("ro", "write", "/srv/x", json!({"content": "x"})), ("ro", Action::Write, "/srv/x", refused)),
+        (bash("ro", "echo"), ("ro", Action::Command, "echo", refused)),
+        (bash("nocmd", "echo"), ("nocmd", Action::Command, "echo", refused)),
+        (bash("nope", "echo"), ("nope", Action::Command, "echo", refused)),
+        (file("nope", "read", "/srv/x", json!({})), ("nope", Action::Read, "/srv/x", refused)),
+        (file("srv", "read", "/srv/../etc/shadow", json!({})), ("srv", Action::Read, "/etc/shadow", refused)),
+        (file("srv", "read", "/srvx/a", json!({})), ("srv", Action::Read, "/srvx/a", refused)),
+        (file("srv", "read", "/rel/a", json!({})), ("srv", Action::Read, "/rel/a", refused)),
+        (file("srv", "read", "srv/a", json!({})), ("srv", Action::Read, "srv/a", refused)),
+        ((REMOTE_BASH, json!({"host": "srv", "command": "pwd", "cwd": "/etc"})), ("srv", Action::Command, "cd '/etc' && pwd", refused)),
+        (file("none", "list", "/srv", json!({})), ("none", Action::List, "/srv", refused)),
+        (file("srv", "edit", "/srv/a", json!({"old": "", "new": "x"})), ("srv", Action::Edit, "/srv/a", invalid)),
     ];
-    for (i, (request, action, outcome)) in cases.into_iter().enumerate() {
-        let result = rig.call("s9", request).await;
-        let row = rig.last();
-        assert!(result.is_err() && (row.session_id.as_str(), row.action, row.outcome) == ("s9", action, outcome), "case {i}: {result:?} {row:?}");
+    let expected: Vec<_> = cases.iter().map(|(_, row)| ("s9", *row)).collect();
+    assert!(rig.service.audit().query(None, 1).unwrap().is_empty());
+    let mut prev_id = None;
+    for (i, (request, (host, action, target, outcome))) in cases.into_iter().enumerate() {
+        let error = rig.call("s9", request).await.unwrap_err();
+        if outcome == invalid {
+            assert!(error.contains("non-empty `old`"), "case {i}: {error}");
+        }
+        let rows = rig.service.audit().query(None, i + 2).unwrap();
+        assert_eq!(rows.len(), i + 1, "case {i}: expected exactly one new audit row");
+        let row = &rows[0];
+        if let Some(prev) = prev_id {
+            assert!(row.id > prev, "case {i}: audit id {} must exceed {prev}", row.id);
+        }
+        prev_id = Some(row.id);
+        assert_eq!(
+            (row.session_id.as_str(), row.host.as_str(), row.action, row.target.as_str(), row.outcome, row.detail.as_str()),
+            ("s9", host, action, target, outcome, error.as_str()),
+            "case {i}: {row:?}"
+        );
     }
+    let rows = rig.service.audit().query(None, expected.len() + 1).unwrap();
+    let actual: Vec<_> = rows.iter().rev().map(|r| (r.session_id.as_str(), (r.host.as_str(), r.action, r.target.as_str(), r.outcome))).collect();
+    assert_eq!(actual, expected);
     assert!(rig.server.seen("connect").is_empty(), "nothing may be sent");
 }
 
@@ -153,7 +172,7 @@ async fn approvals_gate_writes_and_commands_per_session_and_class() {
         ("s1", write("B"), Ok(r#""mode": "atomic""#), 2),
         ("s1", file("box", "edit", "/srv/f", json!({"old": "B", "new": "C"})), Ok(r#""op": "edit""#), 2),
         ("s1", bash("box", "fail"), Err(r#""exit_status": 3"#), 3),
-        ("s1", (REMOTE_BASH, json!({"host": "box", "command": "hang", "timeout_secs": 1})), Err(r#""end": "timed_out""#), 3),
+        ("s1", bash("box", "echo approved"), Ok(r#""stdout": "approved\n""#), 3),
         ("s2", write("D"), Err("denied by the user"), 4),
         ("s3", file("box", "read", "/srv/f", json!({})), Ok(r#""content": "C""#), 4),
         ("s3", file("box", "edit", "/srv/f", json!({"old": "C"})), Err("`new` is required for op `edit`"), 4),
@@ -165,11 +184,24 @@ async fn approvals_gate_writes_and_commands_per_session_and_class() {
         assert!(matched && rig.asked().1.len() == asked, "step {i}: {got:?} {:?}", rig.asked());
     }
     assert_eq!(rig.asked().1[2], "fail");
-    rig.server.wait_for("signal", "KILL").await;
     let rows = rig.service.audit().query(None, 100).unwrap();
     let outcomes: Vec<_> = rows.iter().rev().map(|r| (r.session_id.as_str(), r.outcome)).collect();
     let (ok, denied) = (Outcome::Ok, Outcome::Denied);
-    assert_eq!(outcomes, [("s1", denied), ("s1", ok), ("s1", ok), ("s1", ok), ("s1", Outcome::TimedOut), ("s2", denied), ("s3", ok)]);
+    assert_eq!(outcomes, [("s1", denied), ("s1", ok), ("s1", ok), ("s1", ok), ("s1", ok), ("s2", denied), ("s3", ok)]);
+}
+
+#[tokio::test]
+async fn command_deadline_kills_the_remote_process_and_audits_timeout() {
+    let rig = Rig::new(open(), Setup::default()).await;
+    let request = (REMOTE_BASH, json!({"host": "box", "command": "hang", "timeout_secs": 1}));
+    let error = rig.call("s", request).await.unwrap_err();
+    assert!(error.contains(r#""end": "timed_out""#), "{error}");
+    let row = rig.last();
+    assert_eq!(
+        (row.session_id.as_str(), row.host.as_str(), row.action, row.target.as_str(), row.outcome),
+        ("s", "box", Action::Command, "hang", Outcome::TimedOut)
+    );
+    rig.server.wait_for("signal", "KILL").await;
 }
 
 async fn status(url: &str, authorization: &str) -> u16 {
@@ -184,17 +216,29 @@ async fn status(url: &str, authorization: &str) -> u16 {
 
 #[tokio::test]
 async fn http_serves_a_session_only_while_its_token_is_valid() {
-    let rig = Rig::new(open(), Setup::default()).await;
-    let instructions = "Work on SSH hosts that do not run the app. Host names come from the user's Remote hosts list.";
-    let route = Route { path: "mcp", name: SERVER_NAME.into(), instructions: Some(instructions), tools: rig.tools.clone(), resources: None };
-    let http = omgui_mcp::HttpServer.start(vec![route]).await.unwrap();
     let session = "claude-session";
+    let report = omgui_tools::typed("session", "Report the calling session", |ctx: CallCtx, _: BTreeMap<String, Value>| async move {
+        Ok(ToolOutput::text(ctx.session_id))
+    });
+    let instructions = "Work on SSH hosts that do not run the app. Host names come from the user's Remote hosts list.";
+    let route = Route { path: "mcp", name: SERVER_NAME.into(), instructions: Some(instructions), tools: vec![report], resources: None };
+    let http = omgui_mcp::HttpServer.start(vec![route]).await.unwrap();
     let token = http.token(CallCtx { session_id: session.into(), ..Default::default() });
-    let McpTransport::Http { url, headers } = http.spec(SERVER_NAME, "mcp", &token).transport else { panic!("an HTTP spec") };
-    let token = &headers["Authorization"];
-    assert_ne!(status(&url, token).await, 401);
-    http.forget(session);
-    assert_eq!((status(&url, token).await, status(&url, "Bearer nope").await), (401, 401));
+    let spec = http.spec(SERVER_NAME, "mcp", &token);
+    let manager = omgui_mcp::Manager::new(Default::default()).unwrap();
+    manager.add(omgui_mcp::ServerSpec::new(&spec.name, spec.transport.clone()).unwrap()).unwrap();
+    let mut connection = manager.watch(&spec.name).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert_eq!(*connection.wait_for(|status| matches!(status, omgui_mcp::Status::Running | omgui_mcp::Status::Error(_))).await.unwrap(), omgui_mcp::Status::Running);
+        let result = omgui_mcp::to_output(manager.call_tool(&spec.name, "session", None, &omgui_mcp::allow_all).await.unwrap());
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.joined_text(), session);
+
+        let McpTransport::Http { url, headers } = spec.transport else { panic!("an HTTP spec") };
+        http.forget(session);
+        assert_eq!((status(&url, &headers["Authorization"]).await, status(&url, "Bearer nope").await), (401, 401));
+        manager.shutdown().await;
+    }).await.expect("the HTTP session is served and revoked");
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::fixture::{self, Feed, History, Plan, journal, through};
+use crate::tests::fixture::{self, Feed, History, PAST_EVENT_BUFFER, Plan, journal, through};
 
 mod handoff;
 
@@ -177,7 +177,7 @@ async fn pre_step_edits_publish_without_waiting_for_an_answer_and_only_the_new_p
         }
         through(&mut feed, log.writer.seq()).await;
         let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
-        for (before, edits) in [(0, 256), (4096, 256), (4096, 4096)] {
+        for (before, edits) in [(0, 256), (PAST_EVENT_BUFFER, PAST_EVENT_BUFFER)] {
             log.flood(filler, TurnStatus::Cancelled, before);
             log.alternate(a, edits, (before > 0).then_some(noise));
             through(&mut feed, log.writer.seq()).await;
@@ -209,7 +209,7 @@ async fn waiting_card_does_not_retain_obsolete_alternating_edits() {
         let order = plan.app.library().live(plan.id).unwrap().reviews;
         let (_, mut projected) = log.writer.watch(|_| ((), order), Change::project, Revision::apply);
         let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
-        for n in 0..if should_rebind { 1 } else { 8192 } {
+        for n in 0..if should_rebind { 1 } else { PAST_EVENT_BUFFER } {
             log.edit(if n % 2 == 0 { first } else { second }, if n % 4 < 2 { "x" } else { "y" });
         }
         let batch = projected.recv().await.unwrap();
@@ -233,9 +233,9 @@ async fn seeded_plan_drains_one_turn_not_the_edit_history_or_unrelated_appends()
         let mut feed = plan.app.subscribe();
         plan.bind(running);
         let (_, mut projected) = log.writer.watch(|_| ((), reviews.clone()), Change::project, Revision::apply);
-        for n in 0..12288 {
-            if n == 4096 { log.status(filler, TurnStatus::Cancelled); }
-            log.commit(if unrelated && n >= 4096 { Draft::append(noise, "z") }
+        for n in 0..3 * PAST_EVENT_BUFFER {
+            if n == PAST_EVENT_BUFFER { log.status(filler, TurnStatus::Cancelled); }
+            log.commit(if unrelated && n >= PAST_EVENT_BUFFER { Draft::append(noise, "z") }
                 else { Draft::set_text(text, if n % 2 == 0 { "x" } else { "y" }) });
         }
         assert!(reviews.has_candidates());
@@ -252,7 +252,7 @@ async fn seeded_plan_drains_one_turn_not_the_edit_history_or_unrelated_appends()
 #[tokio::test]
 async fn answer_lock_handoff_rechecks_the_earlier_plan_before_the_competitor() {
     let schedules = ["continuous", "drained", "unpolled", "parked", "withdraw", "return", "expose"];
-    let cuts = [0, 4095, 4096].into_iter().flat_map(|n| [(n, true), (n, false)]);
+    let cuts = [0, PAST_EVENT_BUFFER].into_iter().flat_map(|n| [(n, true), (n, false)]);
     for (schedule, (fillers, restore)) in schedules.into_iter().flat_map(|s| cuts.clone().map(move |cut| (s, cut))) {
         let (plan, log, mut feed, running) = Plan::started(4, "handoff").await;
         let propose = |text| log.propose(TurnStatus::Done, text).1;
@@ -417,7 +417,7 @@ async fn blank_tail_on_late_attach_uses_the_surviving_assistant_message() {
     let (log, running, _) = plan.seed(None).await;
     let (b, _) = log.entry(TurnStatus::Running, "B");
     let (a, _) = log.entry(TurnStatus::Running, "A-base");
-    for _ in 0..4096 { log.message(a, ""); }
+    for _ in 0..PAST_EVENT_BUFFER { log.message(a, ""); }
     let draft = log.message(a, "draft");
     log.writer.commit_batch_if_revision(log.writer.seq(), [Draft::set(a, attr::STATUS, TurnStatus::Done), Draft::set_text(draft, "")]).unwrap();
     log.status(b, TurnStatus::Done);

@@ -115,22 +115,37 @@ test('export uses the host save dialog and never takes a destination from the re
 });
 
 test('a window that closes during the dialog gets no import or export', async () => {
-  let destroyed = false;
   const profilesImport = mock.fn(async () => JSON.stringify({slug: 'work', warnings: [], snapshot}));
   const profilesExport = mock.fn(async () => JSON.stringify({path: '/tmp/x', warnings: []}));
   const {call} = setup({profilesImport});
-  const closing = {
-    isDestroyed: () => destroyed,
+  let exportDestroyed = false;
+  let importDestroyed = false;
+  const exporting = {
+    isDestroyed: () => exportDestroyed,
+    webContents: {isDestroyed: () => false, mainFrame: frame},
+  } as unknown as BrowserWindow;
+  const importing = {
+    isDestroyed: () => importDestroyed,
     webContents: {isDestroyed: () => false, mainFrame: frame},
   } as unknown as BrowserWindow;
   const {callFrom} = setup({profilesImport, profilesExport}, {
-    showSaveDialog: async () => { destroyed = true; return {canceled: false, filePath: '/tmp/x.omgui-profile'}; },
-    showOpenDialog: async () => ({canceled: false, filePaths: ['/tmp/in.omgui-profile']}),
+    showSaveDialog: async () => {
+      assert.equal(exportDestroyed, false);
+      exportDestroyed = true;
+      return {canceled: false, filePath: '/tmp/x.omgui-profile'};
+    },
+    showOpenDialog: async () => {
+      assert.equal(importDestroyed, false);
+      importDestroyed = true;
+      return {canceled: false, filePaths: ['/tmp/in.omgui-profile']};
+    },
     showMessageBox: async () => ({response: 1, checkboxChecked: false}),
   });
 
-  assert.equal(await callFrom(closing, 'profilesExport', 'work'), null);
-  assert.equal(await callFrom(closing, 'profilesImport'), null);
+  assert.equal(await callFrom(exporting, 'profilesExport', 'work'), null);
+  assert.equal(await callFrom(importing, 'profilesImport'), null);
+  assert.equal(exportDestroyed, true);
+  assert.equal(importDestroyed, true);
   assert.equal(profilesExport.mock.callCount(), 0);
   assert.equal(profilesImport.mock.callCount(), 0);
   assert.equal(await call('profilesImport'), null, 'the default dialog cancels');

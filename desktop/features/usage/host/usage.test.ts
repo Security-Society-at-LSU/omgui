@@ -142,29 +142,44 @@ test('saved session usage reads the selected journal without probing account quo
 
 test('a stale or invalid credential report has no ticket; an expired ticket cannot spend', async () => {
   const spent: string[] = [];
-  let deadline = Date.now() + USAGE_REFRESH_MS;
-  const invoke = setup({
-    usageReport: async () => JSON.stringify({
-      ...redeemable, providers: [{...redeemable.providers[0], accounts: [{
-        ...redeemable.providers[0].accounts[0], resetExpiresAt: deadline,
-      }]}],
-    }),
-    usageRedeemReset: async (_dir, target) => { spent.push(target); },
-    sessionUsage: async () => assert.fail('unexpected session read'),
-  });
-  deadline = Date.now() - 1;
-  const stale = await invoke(1, usageRequests.usageReport.channel, 'live', true) as UsageReport;
-  assert.equal(stale.providers[0].accounts[0].resetTarget, null);
-  assert.equal(stale.providers[0].accounts[0].resetUnavailable, 'refresh-required');
-  deadline = Date.now() + USAGE_REFRESH_MS;
-  const valid = await invoke(1, usageRequests.usageReport.channel, 'live', true) as UsageReport;
-  const ticket = valid.providers[0].accounts[0].resetTarget!;
+  let reads = 0;
+  let now = 1_000_000;
+  let deadline = now + 10;
   const clock = Date.now;
+  Date.now = () => now;
   try {
-    Date.now = () => deadline + 1;
-    await assert.rejects(invoke(1, usageRequests.usageRedeemReset.channel, ticket), /no longer available/);
+    const invoke = setup({
+      usageReport: async () => {
+        reads++;
+        return JSON.stringify({
+          ...redeemable, providers: [{...redeemable.providers[0], accounts: [{
+            ...redeemable.providers[0].accounts[0], resetExpiresAt: deadline,
+          }]}],
+        });
+      },
+      usageRedeemReset: async (_dir, target) => { spent.push(target); },
+      sessionUsage: async () => assert.fail('unexpected session read'),
+    });
+    deadline = now - 1;
+    const stale = await invoke(1, usageRequests.usageReport.channel, 'live', true) as UsageReport;
+    assert.equal(stale.providers[0].accounts[0].resetTarget, null);
+    assert.equal(stale.providers[0].accounts[0].resetUnavailable, 'refresh-required');
+
+    deadline = now + 10;
+    const valid = await invoke(1, usageRequests.usageReport.channel, 'live', true) as UsageReport;
+    const validTicket = valid.providers[0].accounts[0].resetTarget!;
+    await invoke(1, usageRequests.usageRedeemReset.channel, validTicket);
+    assert.deepEqual(spent, [rawTarget]);
+
+    const expiring = await invoke(1, usageRequests.usageReport.channel, 'live', true) as UsageReport;
+    const expiredTicket = expiring.providers[0].accounts[0].resetTarget!;
+    const readsAfterIssue = reads;
+    now = deadline;
+    await assert.rejects(invoke(1, usageRequests.usageRedeemReset.channel, expiredTicket), /no longer available/);
+    await invoke(1, usageRequests.usageReport.channel, 'live', false);
+    assert.equal(reads, readsAfterIssue);
+    assert.deepEqual(spent, [rawTarget]);
   } finally {
     Date.now = clock;
   }
-  assert.deepEqual(spent, []);
 });

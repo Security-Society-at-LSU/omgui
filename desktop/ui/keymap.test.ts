@@ -105,10 +105,12 @@ test('KEYMAP entries have unique IDs, non-empty labels, and unique key chords', 
 });
 
 test('usesCommandModifier and formatShortcut use platform-appropriate modifiers and labels', () => {
-  assert.equal(usesCommandModifier('MacIntel'), true);
-  assert.equal(usesCommandModifier('darwin'), true);
-  assert.equal(usesCommandModifier('Win32'), false);
-  assert.equal(usesCommandModifier('Linux x86_64'), false);
+  for (const platform of ['MacIntel', 'MacPPC', 'Mac68K', 'Macintosh', 'macOS', 'darwin']) {
+    assert.equal(usesCommandModifier(platform), true, platform);
+  }
+  for (const platform of ['Win32', 'Linux x86_64', 'Linux armv8l', '']) {
+    assert.equal(usesCommandModifier(platform), false, platform);
+  }
 
   const byId = new Map(KEYMAP.map(entry => [entry.id, entry]));
   assert.equal(formatShortcut(byId.get('session.new')!.keys, 'Win32'), 'Ctrl+N');
@@ -270,6 +272,47 @@ test('input focus is global on the platform primary modifier without taking the 
     assert.equal(matchShortcut(keyEvent({...chord, ...primary}), {platform})?.id, 'input.focus');
     assert.equal(matchShortcut(keyEvent({...chord, ...other}), {platform}), null);
     assert.equal(matchShortcut(keyEvent({...chord, ...primary, shiftKey: true}), {platform})?.id, 'layout.lock.toggle');
+  }
+});
+
+test('layout lock matches across layouts and platforms and rejects wrong modifiers, keys, and ignored states', () => {
+  const lock = (overrides: Partial<ShortcutEvent> = {}) => keyEvent({
+    key: 'L', code: 'KeyL', shiftKey: true, ...overrides,
+  });
+  for (const platform of ['Win32', 'Linux x86_64', '']) {
+    assert.equal(matchShortcut(lock({ctrlKey: true}), {platform})?.id, 'layout.lock.toggle', `${platform} KeyL/L`);
+    assert.equal(matchShortcut(lock({ctrlKey: true, key: 'l'}), {platform})?.id, 'layout.lock.toggle', `${platform} KeyL/l`);
+    assert.equal(matchShortcut(lock({ctrlKey: true, code: '', key: 'l'}), {platform})?.id, 'layout.lock.toggle', `${platform} lowercase l`);
+    assert.equal(matchShortcut(lock({ctrlKey: true, code: '', key: 'L'}), {platform})?.id, 'layout.lock.toggle', `${platform} uppercase L`);
+    assert.equal(matchShortcut(lock({ctrlKey: true, code: 'KeyL', key: 'д'}), {platform})?.id, 'layout.lock.toggle', `${platform} non-Latin KeyL`);
+  }
+  for (const platform of ['MacIntel', 'Macintosh', 'darwin']) {
+    assert.equal(matchShortcut(lock({metaKey: true}), {platform})?.id, 'layout.lock.toggle', `${platform} KeyL/L`);
+    assert.equal(matchShortcut(lock({metaKey: true, key: 'l'}), {platform})?.id, 'layout.lock.toggle', `${platform} KeyL/l`);
+    assert.equal(matchShortcut(lock({metaKey: true, code: '', key: 'l'}), {platform})?.id, 'layout.lock.toggle', `${platform} lowercase l`);
+  }
+
+  for (const [overrides, platform] of [
+    [{metaKey: true}, 'Win32'],
+    [{metaKey: true}, 'Linux x86_64'],
+    [{ctrlKey: true}, 'MacIntel'],
+    [{ctrlKey: true, metaKey: true}, 'Win32'],
+    [{ctrlKey: true, metaKey: true}, 'MacIntel'],
+    [{}, 'Win32'],
+    [{}, 'MacIntel'],
+    [{ctrlKey: true, altKey: true}, 'Win32'],
+    [{metaKey: true, altKey: true}, 'MacIntel'],
+    [{ctrlKey: true, repeat: true}, 'Win32'],
+    [{ctrlKey: true, isComposing: true}, 'Win32'],
+    [{ctrlKey: true, defaultPrevented: true}, 'Win32'],
+    [{metaKey: true, repeat: true}, 'MacIntel'],
+    [{metaKey: true, isComposing: true}, 'MacIntel'],
+    [{metaKey: true, defaultPrevented: true}, 'MacIntel'],
+    [{ctrlKey: true, code: 'KeyK', key: 'K'}, 'Win32'],
+    [{metaKey: true, code: 'KeyK', key: 'k'}, 'MacIntel'],
+    [{ctrlKey: true, code: 'Enter', key: 'Enter'}, 'Win32'],
+  ] as const) {
+    assert.equal(matchShortcut(lock(overrides), {platform}), null);
   }
 });
 

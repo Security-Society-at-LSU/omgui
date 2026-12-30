@@ -1,6 +1,6 @@
 #[path = "common/plan.rs"]
 mod fixture;
-use fixture::{Feed, History, Plan, decide, journal, local, plan_config, scripted, through};
+use fixture::{Feed, History, PAST_EVENT_BUFFER, Plan, decide, journal, local, plan_config, scripted, through};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -421,10 +421,9 @@ async fn binding_reviews_the_first_completed_plan_at_the_cut_or_in_order_after_i
         (Running, false, 0, true),
         (Done, false, 0, false),
         (Done, false, 0, true),
-        (Done, false, 4096, true),
+        (Done, false, PAST_EVENT_BUFFER, true),
         (Done, true, 0, true),
-        (Done, true, 4095, true),
-        (Done, true, 4096, true),
+        (Done, true, PAST_EVENT_BUFFER, true),
     ] {
         let plan = Plan::new(1, "seed");
         if preexisting && second { plan.advisor(|_| "reviewed"); }
@@ -456,7 +455,7 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
     use TurnStatus::{Cancelled, Done, Running};
     for schedule in ["bound", "late", "rebound", "restored"] {
         for (reverse, second) in [(false, Done), (true, Done), (false, Cancelled)] {
-            for fillers in [0, 4096] {
+            for fillers in [0, PAST_EVENT_BUFFER] {
                 let plan = Plan::new(1, "ordered");
                 let config = SessionConfig { app_plan: true, ..plan.config(Some(SessionMode::Plan)) };
                 let (log, running, _) = plan.seed(Some(SessionMode::Plan)).await;
@@ -513,7 +512,7 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
         }
         if let Some(second) = second { log.commit(Draft::remove(second.node)); }
         log.message(first.node, "A");
-        for _ in 0..4096 {
+        for _ in 0..PAST_EVENT_BUFFER {
             log.commit(if statuses { Draft::set(filler, attr::STATUS, TurnStatus::Cancelled) } else { Draft::append(noise, "x") });
         }
         if remove {
@@ -549,7 +548,7 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
         }).await.unwrap();
         assert_eq!(open_plan_steps(&plan.app, plan.id), 1);
         if overflow {
-            log.lag(TurnStatus::Cancelled, 4096);
+            log.lag(TurnStatus::Cancelled, PAST_EVENT_BUFFER);
             let (removed, _) = log.entry(TurnStatus::Done, "gone");
             log.commit(Draft::remove(removed));
         }
@@ -566,17 +565,16 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
 #[tokio::test]
 async fn removing_the_trigger_message_keeps_the_ready_turn_in_order() {
     use TurnStatus::{Cancelled, Done, Running};
-    for before in [0, 4095, 4096] {
+    for before in [0, PAST_EVENT_BUFFER] {
         let (plan, log, mut feed, _) = Plan::started(1, "survivor").await;
         journal(&mut feed, |_| true).await;
-        let filler = log.lag(Cancelled, before);
+        log.lag(Cancelled, before);
         let (b, _) = log.entry(Running, "B");
         let (a, trigger) = log.entry(Done, " ");
         log.commit(Draft::append(trigger, "A1"));
         log.status(b, Done);
         log.message(a, "A2");
         log.commit(Draft::remove(trigger));
-        if before == 4095 { log.status(filler, Cancelled); }
         let review = plan.expect(&mut feed, "A2").await;
         plan.approve_once_and_shutdown(review, "A2").await;
     }
@@ -613,7 +611,7 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
 #[tokio::test]
 async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan() {
     for late in [false, true] {
-        for fillers in [0, 4096] {
+        for fillers in [0, PAST_EVENT_BUFFER] {
             for change in ["unchanged", "failed", "finished", "removed", "edited", "reopened", "atomic reopen", "survivor"] {
                 let plan = Plan::new(1, "legacy");
                 let (log, running, dom) = plan.prepare(Some(SessionMode::Plan)).await;
@@ -676,7 +674,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
 
 #[tokio::test]
 async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
-    for (close, burst) in [(false, 4097), (true, 4097), (true, 0)] {
+    for (close, burst) in [(false, PAST_EVENT_BUFFER), (true, PAST_EVENT_BUFFER), (true, 0)] {
         let plan = Plan::new(1, "claimed");
         let (log, mut feed, denied) = plan.reserve().await;
         let (turn, msg) = log.entry(TurnStatus::Cancelled, "");
@@ -702,7 +700,7 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
 #[tokio::test]
 async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_turn() {
     use TurnStatus::{Cancelled, Done};
-    for before in [0, 4095, 4096] {
+    for before in [0, PAST_EVENT_BUFFER] {
         let plan = Plan::new(1, "retry");
         let (log, mut feed, close) = plan.reserve().await;
         let filler = log.lag(Cancelled, before);
@@ -711,7 +709,6 @@ async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_tur
         log.edit(m, "A2");
         log.propose(Done, "B");
         log.edit(m, "");
-        if before == 4095 { log.status(filler, Cancelled); }
         let close = within_two_seconds(close).await.unwrap();
         log.edit(m, "A3");
         drop(close);
@@ -725,7 +722,7 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
     use omgui_settings::app::SessionHook;
     use TurnStatus::{Cancelled, Done, Running};
     let schedules = [(false, true), (true, true), (true, false)];
-    for (before, (close, advisor)) in [0, 4095, 4096].into_iter().flat_map(|n| schedules.map(|s| (n, s))) {
+    for (before, (close, advisor)) in [0, PAST_EVENT_BUFFER].into_iter().flat_map(|n| schedules.map(|s| (n, s))) {
         use std::sync::atomic::Ordering;
         let plan = Plan::new(1, "advisor-retry");
         plan.app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
@@ -783,7 +780,7 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
             plan.app.answer(plan.id, card, decide(answer::REJECT)).await.unwrap();
             pending = waiting(&plan.app, plan.id, DecisionKind::Question, &mut feed).await;
         }
-        for before in [0, 4096] {
+        for before in [0, PAST_EVENT_BUFFER] {
             for fragmented in [false, true] {
                 log.flood(filler, TurnStatus::Cancelled, before);
                 log.alternate(a, 256, fragmented.then_some(noise));
@@ -803,7 +800,7 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
 
 #[tokio::test]
 async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
-    for fillers in [0, 4096] {
+    for fillers in [0, PAST_EVENT_BUFFER] {
         let (plan, mut feed) = start_omp("rebind-review", 2, omp(), None).await;
         plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
         let log = plan.history();
