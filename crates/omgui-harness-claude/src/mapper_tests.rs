@@ -715,3 +715,177 @@ fn nested_and_foreign_streams_are_ignored_while_recorded_payloads_stay_canonical
     assert_eq!(notices(&dom, "new_event").next().unwrap().text, r#"{"b":[{"a":2,"z":1}],"type":"new_event","z":3}"#);
     assert_eq!(dom.iter().find(|n| n.kind == E::Input).unwrap().text, r#"{"a":{"a":3,"z":2},"z":1}"#);
 }
+
+fn usage_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("tokenmunchers")).unwrap();
+    dir
+}
+
+fn usage_lines(agent: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(agent.join("tokenmunchers").join("external-usage.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn metered(
+    agent: &std::path::Path,
+    session: &str,
+    baseline: Option<std::collections::BTreeMap<String, omgui_harness_runtime::usage_report::CallTokens>>,
+) -> Mapper {
+    let (_, mut mapper) = started(session, "work");
+    mapper.native.native_id = Some(session.into());
+    let reporter = omgui_harness_runtime::usage_report::UsageReporter::at(agent.to_owned(), HARNESS, None);
+    mapper.attach_meter(crate::usage::Meter::with_baseline(reporter, baseline));
+    mapper
+}
+
+fn usage_summary(line: &Value) -> (&str, &str, &str, u64, u64, u64, u64) {
+    (
+        line["id"].as_str().unwrap(),
+        line["session_id"].as_str().unwrap(),
+        line["model"].as_str().unwrap(),
+        line["input_tokens"].as_u64().unwrap(),
+        line["output_tokens"].as_u64().unwrap(),
+        line["cache_read_tokens"].as_u64().unwrap(),
+        line["cache_write_tokens"].as_u64().unwrap_or(0),
+    )
+}
+
+#[test]
+fn usage_records_exact_foreground_stream_counts_and_ignores_placeholder_assistant() {
+    let agent = usage_dir();
+    let mut mapper = metered(agent.path(), "native-1", Some(Default::default()));
+    mapper.message_start(json!({"id":"msg-1","model":"claude-sonnet-4-6","usage":{
+        "input_tokens":120,"output_tokens":1,"cache_read_input_tokens":300,"cache_creation_input_tokens":40,
+        "iterations":[{"type":"message","input_tokens":999,"output_tokens":999}]
+    }}));
+    mapper.usage_delta(json!({"input_tokens":null,"output_tokens":85,"iterations":[{"type":"message","output_tokens":999}]}));
+    mapper.stream(json!({"type":"message_stop"}));
+    mapper.handle(json!({"type":"assistant","session_id":"native-1","message":{
+        "id":"msg-1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],
+        "usage":{"input_tokens":1,"output_tokens":2}
+    }})).unwrap();
+    mapper.handle(json!({"type":"stream_event","session_id":"native-1","parent_tool_use_id":"sub","event":{
+        "type":"message_start","message":{"id":"sub-msg","model":"claude-haiku-4-5","usage":{"input_tokens":50,"output_tokens":10}}
+    }})).unwrap();
+    mapper.handle(json!({"type":"stream_event","session_id":"native-1","parent_tool_use_id":"sub","event":{"type":"message_stop"}})).unwrap();
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-1","session_id":"native-1","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":120,"outputTokens":85,"cacheReadInputTokens":300,"cacheCreationInputTokens":40}
+    }})).unwrap();
+    let lines = usage_lines(agent.path());
+    assert_eq!(lines.len(), 1);
+    assert_eq!(usage_summary(&lines[0]), ("claude-code:msg-1", "claude-code:native-1", "claude-sonnet-4-6", 120, 85, 300, 40));
+    assert_eq!(lines[0]["provider"], "anthropic");
+}
+
+#[test]
+fn usage_records_subagent_remainder_and_only_new_difference_on_next_result() {
+    let agent = usage_dir();
+    let mut mapper = metered(agent.path(), "native-2", Some(Default::default()));
+    mapper.message_start(json!({"id":"msg-1","model":"claude-opus-4-6","usage":{
+        "input_tokens":100,"output_tokens":20,"cache_read_input_tokens":10,"cache_creation_input_tokens":5
+    }}));
+    mapper.stream(json!({"type":"message_stop"}));
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-1","session_id":"native-2","modelUsage":{
+        "claude-opus-4-6[1m]":{"canonicalModel":"claude-opus-4-6","inputTokens":150,"outputTokens":45,"cacheReadInputTokens":10,"cacheCreationInputTokens":5},
+        "claude-haiku-4-5[1m]":{"inputTokens":300,"outputTokens":60,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}
+    }})).unwrap();
+    let raw = usage_lines(agent.path());
+    let first: Vec<_> = raw.iter().map(usage_summary).collect();
+    assert_eq!(first, [
+        ("claude-code:msg-1", "claude-code:native-2", "claude-opus-4-6", 100, 20, 10, 5),
+        ("claude-code:res-1:claude-haiku-4-5", "claude-code:native-2", "claude-haiku-4-5", 300, 60, 0, 0),
+        ("claude-code:res-1:claude-opus-4-6", "claude-code:native-2", "claude-opus-4-6", 50, 25, 0, 0),
+    ]);
+
+    mapper.open_turn(&owner_prompt("next"), "turn-2").unwrap();
+    mapper.message_start(json!({"id":"msg-2","model":"claude-opus-4-6","usage":{"input_tokens":80,"output_tokens":15}}));
+    mapper.stream(json!({"type":"message_stop"}));
+    mapper.handle(json!({"type":"result","subtype":"error","is_error":true,"terminal_reason":"aborted_streaming","uuid":"res-2","session_id":"native-2","modelUsage":{
+        "claude-opus-4-6[1m]":{"canonicalModel":"claude-opus-4-6","inputTokens":230,"outputTokens":60,"cacheReadInputTokens":10,"cacheCreationInputTokens":5},
+        "claude-haiku-4-5[1m]":{"inputTokens":340,"outputTokens":70,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}
+    }})).unwrap();
+    let raw = usage_lines(agent.path());
+    let all: Vec<_> = raw.iter().map(usage_summary).collect();
+    assert_eq!(all[3..], [
+        ("claude-code:msg-2", "claude-code:native-2", "claude-opus-4-6", 80, 15, 0, 0),
+        ("claude-code:res-2:claude-haiku-4-5", "claude-code:native-2", "claude-haiku-4-5", 40, 10, 0, 0),
+    ]);
+}
+
+#[test]
+fn usage_uses_last_cost_state_line_from_resumed_transcript() {
+    let agent = usage_dir();
+    let transcript = agent.path().join("source.jsonl");
+    let content = [
+        json!({"type":"user","message":{"role":"user","content":"mentions cost-state"}}).to_string(),
+        json!({"type":"cost-state","modelUsage":{"claude-opus-4-6":{"inputTokens":10,"outputTokens":5}}}).to_string(),
+        json!({"type":"cost-state","modelUsage":{"claude-opus-4-6[1m]":{"canonicalModel":"claude-opus-4-6","inputTokens":500,"outputTokens":100,"cacheReadInputTokens":200,"cacheCreationInputTokens":50}}}).to_string(),
+        json!({"type":"cost-state","modelUsage":"invalid"}).to_string(),
+        "{\"type\":\"cost-state\",\"modelUsage\":".to_owned(),
+    ].join("\n");
+    std::fs::write(&transcript, content).unwrap();
+    let baseline = crate::usage::read_baseline(&transcript);
+    assert!(baseline.is_some());
+    assert!(crate::usage::read_baseline(&agent.path().join("missing.jsonl")).is_none());
+
+    let mut mapper = metered(agent.path(), "native-3", baseline);
+    mapper.message_start(json!({"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":20,"output_tokens":10}}));
+    mapper.stream(json!({"type":"message_stop"}));
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-1","session_id":"native-3","modelUsage":{
+        "claude-opus-4-6[1m]":{"canonicalModel":"claude-opus-4-6","inputTokens":560,"outputTokens":125,"cacheReadInputTokens":200,"cacheCreationInputTokens":50}
+    }})).unwrap();
+    let raw = usage_lines(agent.path());
+    let lines: Vec<_> = raw.iter().map(usage_summary).collect();
+    assert_eq!(lines, [
+        ("claude-code:msg-1", "claude-code:native-3", "claude-opus-4-6", 20, 10, 0, 0),
+        ("claude-code:res-1:claude-opus-4-6", "claude-code:native-3", "claude-opus-4-6", 40, 15, 0, 0),
+    ]);
+}
+
+#[test]
+fn usage_without_cost_state_baseline_establishes_on_first_result_and_tracks_later() {
+    let agent = usage_dir();
+    let mut mapper = metered(agent.path(), "native-4", None);
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-1","session_id":"native-4","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":1000,"outputTokens":200}
+    }})).unwrap();
+    assert!(usage_lines(agent.path()).is_empty());
+
+    mapper.open_turn(&owner_prompt("two"), "turn-2").unwrap();
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-2","session_id":"native-4","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":1050,"outputTokens":210}
+    }})).unwrap();
+    mapper.open_turn(&owner_prompt("three"), "turn-3").unwrap();
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-3","session_id":"native-4","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":40,"outputTokens":5}
+    }})).unwrap();
+    mapper.open_turn(&owner_prompt("four"), "turn-4").unwrap();
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-4","session_id":"native-4","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":65,"outputTokens":12}
+    }})).unwrap();
+    let raw = usage_lines(agent.path());
+    let lines: Vec<_> = raw.iter().map(usage_summary).collect();
+    assert_eq!(lines, [
+        ("claude-code:res-2:claude-sonnet-4-6", "claude-code:native-4", "claude-sonnet-4-6", 50, 10, 0, 0),
+        ("claude-code:res-4:claude-sonnet-4-6", "claude-code:native-4", "claude-sonnet-4-6", 25, 7, 0, 0),
+    ]);
+}
+
+#[test]
+fn usage_writes_nothing_without_meter() {
+    let agent = usage_dir();
+    let (_, mut mapper) = started("no-meter", "work");
+    mapper.native.native_id = Some("no-meter".into());
+    mapper.message_start(json!({"id":"msg-1","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"output_tokens":10}}));
+    mapper.stream(json!({"type":"message_stop"}));
+    mapper.handle(json!({"type":"result","subtype":"success","uuid":"res-1","session_id":"no-meter","modelUsage":{
+        "claude-sonnet-4-6":{"inputTokens":100,"outputTokens":20}
+    }})).unwrap();
+    assert!(usage_lines(agent.path()).is_empty());
+    assert!(!agent.path().join("tokenmunchers").join("external-usage.jsonl").exists());
+    assert!(omgui_harness_runtime::usage_report::UsageReporter::for_config(&SessionConfig::default(), HARNESS).is_none());
+}

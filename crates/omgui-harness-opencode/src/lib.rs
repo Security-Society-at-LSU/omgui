@@ -1,6 +1,7 @@
 pub mod mapper;
 mod native;
 pub mod owned;
+mod usage;
 
 pub use mapper::HARNESS;
 pub use native::OpenCodeNative;
@@ -12,6 +13,7 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::qualification::Os;
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, qualification, refuse_sandbox_launch};
+use omgui_harness_runtime::usage_report::UsageReporter;
 use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core_api::writer::DomWriter;
@@ -181,7 +183,15 @@ impl OpenCodeAdapter {
         let (client, mut owned) = self.connect(&mut config, prior).await?;
         let events = client.endpoint(Method::GET, "/event", None).await?;
         let writer = DomWriter::new(&*sink);
-        let mapper = mapper(&client, &writer, &config).await?;
+        let mut mapper = mapper(&client, &writer, &config).await?;
+        if let Some(reporter) = UsageReporter::for_config(&config, HARNESS) {
+            match client.probe("/config/providers").await {
+                Ok((status, providers)) if status.is_success() => {
+                    mapper.set_meter(usage::Meter::new(reporter, usage::proxied_providers(&providers), owned.is_some().then_some(&config.env)));
+                }
+                _ => tracing::warn!("OpenCode didn't share its provider settings, so its usage isn't reported to TokenMunchers"),
+            }
+        }
         if let Some(server) = &mut owned {
             writer.set(mapper.root(), mapper::X_OWNED, "true")?;
             if config.delegated_access.is_none() { ask_for_app_tools(&client, mapper.native_id(), &config.mcp_servers).await?; }

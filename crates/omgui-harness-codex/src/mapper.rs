@@ -1,4 +1,4 @@
-use super::{HARNESS, array_at, canonical, str_at};
+use super::{HARNESS, array_at, canonical, str_at, usage::Meter};
 use omgui_rpc::rpc::id_key;
 use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result, record_policy_denial, sync_todos};
 use omgui_harness_runtime::insert_root;
@@ -120,6 +120,7 @@ pub struct Mapper {
     retry: Option<NodeId>,
     items: HashMap<String, Item>,
     usage: Option<[Option<i64>; TOKEN_COUNTERS.len()]>,
+    meter: Option<Meter>,
     jobs: HashMap<String, NodeId>,
     decisions: HashMap<NodeId, (Json, Pending)>,
     groups: HashMap<Arc<str>, InputGroup>,
@@ -169,7 +170,11 @@ impl Mapper {
 
     fn new(session: NodeId, model: Option<String>) -> Self {
         let (turns, items, jobs, decisions, groups) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, interrupt_requested: false, interrupt_turn: None, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, jobs, decisions, groups }
+        Self { ledger: TurnLedger::new(session), model, turns, turn_id: None, prompted: false, interrupt_requested: false, interrupt_turn: None, unconfirmed_cancels: Vec::new(), once_approvals_only: false, retry: None, items, usage: None, meter: None, jobs, decisions, groups }
+    }
+
+    pub(super) fn set_meter(&mut self, meter: Option<Meter>) {
+        self.meter = meter;
     }
 
     pub(super) fn require_once_approvals(&mut self) {
@@ -269,6 +274,9 @@ impl Mapper {
             };
         }
         if self.ledger.state() == SessionState::Closed { return Ok(None) }
+        if let Some(meter) = &mut self.meter {
+            meter.observe(method, &params, self.model.as_deref());
+        }
         if let Some((_, handler)) = NOTIFICATIONS.iter().find(|(name, _)| *name == method) {
             handler(self, &mut params, w)?;
         } else if let (Some(turn), Some(id)) = (self.ledger.turn(), str_at(&params, "turnId"))

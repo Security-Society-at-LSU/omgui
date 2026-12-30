@@ -95,6 +95,9 @@ test('editing app settings preserves unrelated and unknown TOML, including neste
   assert.equal((await edit('chatLineLength', 480)).chatLineLength, 480);
   assert.equal((await edit('chatLineLength', null)).chatLineLength, null);
   assert.equal((await edit('interopEnabled', true)).interopEnabled, true);
+  assert.equal((await edit('reportUsage', true)).reportUsage, true);
+  assert.match(await readFile(file, 'utf8'), /^report_usage = true$/m);
+  assert.equal((await edit('reportUsage', false)).reportUsage, false);
   const changed = await edit('appRules', true, {harness: 'codex'});
   assert.equal(changed.harnesses.find(h => h.id === 'codex').appRules, true);
   assert.equal((await edit('defaultHarness', 'codex')).defaultHarness, 'codex');

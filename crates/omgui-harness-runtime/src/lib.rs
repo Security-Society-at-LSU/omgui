@@ -2,6 +2,7 @@ pub mod delegation;
 pub mod platform;
 pub mod qualification;
 pub mod registry;
+pub mod usage_report;
 
 use async_trait::async_trait;
 use omgui_account_api::McpServerSpec;
@@ -170,6 +171,7 @@ pub struct SessionConfig {
     pub delegation_source_cwd: Option<PathBuf>,
     pub private_dir: Option<PathBuf>,
     pub usage_parent: Option<UsageParent>,
+    pub report_usage: bool,
     pub approval_selection: Option<String>,
     pub context: Option<String>,
     pub instructions: Option<String>,

@@ -305,7 +305,6 @@ pub const BACKEND: omgui_harness_runtime::registry::Harness = omgui_harness_runt
 };
 
 mod platform;
-mod external_usage;
 #[cfg(test)]
 mod turn_tests;
 

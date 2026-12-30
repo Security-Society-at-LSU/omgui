@@ -5,13 +5,14 @@ mod delegated;
 mod permission;
 mod platform;
 pub mod rollout;
+mod usage;
 
 use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer, startup_error};
 use omgui_rpc::rpc::{Framing, Inbound, RpcError, StdioRpc};
 use omgui_rpc::jsonrpc::JsonRpc2;
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
-use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig, refuse_sandbox_launch};
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig, refuse_sandbox_launch, usage_report::UsageReporter};
 use omgui_harness_api::{Answer, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
@@ -371,6 +372,8 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
     (method, params)
 }
 
+const CONFIG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl CodexSession {
     async fn open(adapter: &CodexAdapter, mut config: SessionConfig, sink: Arc<dyn PatchSink>, open: Open<'_>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch("Codex", &config)?;
@@ -409,6 +412,15 @@ impl CodexSession {
             });
             rpc.request("initialize", client).await.map_err(|error| startup_error("Codex", "initialize", error))?;
             rpc.send(&json!({"method": "initialized"})).map_err(|error| startup_error("Codex", "initialized", error))?;
+            let reporter = match UsageReporter::for_config(&config, HARNESS) {
+                Some(reporter) => {
+                    let read = tokio::time::timeout(CONFIG_READ_TIMEOUT, rpc.request("config/read", json!({ "includeLayers": false }))).await;
+                    let native = read.ok().and_then(std::result::Result::ok);
+                    if native.is_none() { tracing::warn!("Codex didn't share its provider settings, so its usage isn't reported to TokenMunchers"); }
+                    native.map(|native| (reporter, native))
+                }
+                None => None,
+            };
             let id = rpc.next_id();
             shared.approval.locked().open_id = Some(id.to_string());
             let opened = rpc.request_as(id.into(), method, params).await.map_err(|error| startup_error("Codex", method, error))?;
@@ -424,6 +436,7 @@ impl CodexSession {
                 return Err(error);
             }
             let Some(thread_id) = approval.thread_id.clone() else { return fail(Errc::Protocol, format!("{method} returned no thread id")) };
+            let meter = reporter.and_then(|(reporter, native)| usage::Meter::new(reporter, str_at(&opened, "modelProvider")?, &thread_id, &native));
             let w = &DomWriter::new(&*shared.sink);
             let effective = str_at(&opened, "model");
             let mut mapper = match open {
@@ -440,6 +453,7 @@ impl CodexSession {
                     Mapper::attach(dom, w)?
                 }
             };
+            mapper.set_meter(meter);
             if shared.delegated.is_some() { mapper.require_once_approvals(); }
             let settings = Mutex::new(TurnSettings { model: mapper.model.clone(), effort: config.effort, mode: config.mode });
             omgui_harness_runtime::publish_state(&shared.state, mapper.ledger.state());

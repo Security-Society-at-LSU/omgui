@@ -1,3 +1,4 @@
+use crate::usage::Meter;
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr, sync_todos, update_attr};
 use omgui_base_api::delegation::AccessLevel;
@@ -237,6 +238,7 @@ pub struct Mapper {
     children: HashMap<String, Option<ActiveChild>>,
     model: Option<String>,
     delegated: Option<AccessLevel>,
+    meter: Option<Meter>,
 }
 
 fn model_at(v: &Json, provider: &str, model: &str) -> Option<String> {
@@ -267,7 +269,7 @@ impl Mapper {
     fn new(root: NodeId, model: Option<String>, native_id: String, session_oc: String, title: Option<String>, revert: Option<String>) -> Self {
         let (turns, messages, parts, calls, children) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let (current, turn_seq, requests, waiting, ledger) = (TurnState::default(), Vec::new(), HashMap::new(), HashMap::new(), TurnLedger::new(root));
-        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, children, model, delegated: None }
+        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, children, model, delegated: None, meter: None }
     }
 
     pub fn start(w: &DomWriter, config: &SessionConfig, native: Json) -> Result<Self> {
@@ -306,6 +308,14 @@ impl Mapper {
 
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    pub(crate) fn set_meter(&mut self, meter: Meter) {
+        self.meter = Some(meter);
+    }
+
+    fn sub_agent(&self, session: &str) -> bool {
+        self.children.contains_key(session) || self.meter.as_ref().is_some_and(|meter| meter.adopted(session))
     }
 
     pub fn set_model(&mut self, w: &DomWriter, model: &str) -> Result<()> {
@@ -370,6 +380,12 @@ impl Mapper {
         let new_request = |session: &str, id: &str| accepts(session) && !self.requests.contains_key(id);
         match known {
             Known::SessionCreated { info } => {
+                if let Some((id, parent)) = str_at(&info, "/id").zip(str_at(&info, "/parentID"))
+                    && (parent == self.native_id || self.sub_agent(parent))
+                    && let Some(meter) = &mut self.meter
+                {
+                    meter.adopt(id);
+                }
                 if let Some(id) = str_at(&info, "/id").filter(|id| !id.is_empty() && !primary(id))
                     && str_at(&info, "/parentID") == Some(self.native_id.as_str())
                 {
@@ -398,8 +414,23 @@ impl Mapper {
             Known::SessionIdle(at) if primary(&at.session) => self.close_active(w, None),
             Known::SessionError { at, error } if primary(&at.session) => self.session_error(w, error),
             Known::MessageUpdated { at, info } if primary(&at.session) => self.message_updated(w, info),
+            Known::MessageUpdated { at, info } if self.sub_agent(&at.session) => {
+                if let Some(meter) = &mut self.meter {
+                    meter.remember_child_message(&at.session, &info);
+                }
+                Ok(())
+            }
             Known::MessageRemoved(at) if primary(&at.session) => self.message_removed(w, &at.message),
             Known::PartUpdated { at, part } if primary(&at.session) => self.part_updated(w, part),
+            Known::PartUpdated { at, part } if self.sub_agent(&at.session) => {
+                if part["type"] == "step-finish" && let Some(meter) = &mut self.meter {
+                    let report_session = str_at(&part, "/sessionID").filter(|s| !s.is_empty()).unwrap_or(&at.session);
+                    if let (Some(id), Some(message)) = (str_at(&part, "/id"), str_at(&part, "/messageID")) {
+                        meter.record_step(&at.session, report_session, id, message, &part, None);
+                    }
+                }
+                Ok(())
+            }
             Known::PartDelta { at, field, delta } if primary(&at.session) && field == "text" => {
                 if let Some(Part { node, kind: PartKind::Text { text, .. }, .. }) = self.parts.get_mut(&at.part) {
                     text.push_str(&delta);
@@ -469,6 +500,9 @@ impl Mapper {
         let model = model_at(info, "/providerID", "/modelID");
         if model.is_some() {
             self.model.clone_from(&model);
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.remember_message(&self.native_id, id, info);
         }
         let text = residual_text(info);
         let msg = if let Some(msg) = self.messages.get_mut(id) {
@@ -549,11 +583,17 @@ impl Mapper {
     pub(super) fn part_updated(&mut self, w: &DomWriter, mut part: Json) -> Result<()> {
         let protocol = |what: String| omgui_util_api::error::err(Errc::Protocol, what);
         let id = take_string(&mut part, "id").ok_or_else(|| protocol("part without id".into()))?;
-        remove(&mut part, "sessionID");
+        let session = take_string(&mut part, "sessionID").filter(|s| !s.is_empty());
         let message = take_string(&mut part, "messageID").ok_or_else(|| protocol(format!("part {id} has no message")))?;
         let msg = self.messages.get(&message).ok_or_else(|| protocol(format!("part {id} of unknown message {message}")))?;
         let turn = msg.turn;
         let user = msg.ext.is_none();
+        if part["type"] == "step-finish" && self.ledger.active() == Some(turn)
+            && let Some(meter) = &mut self.meter
+        {
+            let report_session = session.as_deref().unwrap_or(&self.native_id);
+            meter.record_step(&self.native_id, report_session, &id, &message, &part, msg.model.as_deref());
+        }
         match str_at(&part, "/type") {
             Some("text") if part["synthetic"] != true => self.text_part(w, id, message, part, (turn, user), false),
             Some("reasoning") => self.text_part(w, id, message, part, (turn, user), true),

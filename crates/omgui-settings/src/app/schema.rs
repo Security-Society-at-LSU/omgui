@@ -132,6 +132,8 @@ pub struct Config {
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expand_chat_activity: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_usage: bool,
     #[serde(default = "yes", skip_serializing_if = "yes_value")]
     pub prompt_predictions: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

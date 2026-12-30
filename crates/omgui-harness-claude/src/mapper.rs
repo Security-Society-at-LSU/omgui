@@ -290,6 +290,7 @@ pub struct Mapper {
     app_capabilities: apps::Capabilities,
     endpoint: Option<String>,
     version_warning: bool,
+    meter: Option<crate::usage::Meter>,
 }
 
 #[derive(Clone)]
@@ -469,12 +470,16 @@ impl Mapper {
         Self { activity: Activity::default(), sink, ledger, open_messages: HashSet::new(), open_calls: HashMap::new(),
             session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
             caller: Default::default(), delegated_mode: None,
-            mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, context: None, context_window: None, compact_window: None, compact_percent: None }
+            mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, meter: None, context: None, context_window: None, compact_window: None, compact_percent: None }
     }
 
-    pub(super) async fn with_endpoint(mut self, config: &SessionConfig) -> Self {
-        self.endpoint = super::version::custom_endpoint(config).await;
+    pub(super) fn with_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.endpoint = endpoint;
         self
+    }
+
+    pub(super) fn attach_meter(&mut self, meter: crate::usage::Meter) {
+        self.meter = Some(meter);
     }
 
     pub(super) fn lock_delegated_mode(mut self, mode: &'static str) -> Self {
@@ -769,6 +774,9 @@ impl Mapper {
         self.settle_steers((!retain_steers).then(|| unconsumed_status(status)))?;
         self.pending.clear();
         self.stream = None;
+        if let Some(meter) = &mut self.meter {
+            meter.clear_current();
+        }
         Ok(())
     }
 
@@ -875,6 +883,9 @@ impl Mapper {
         self.context = None;
         self.context_window = None;
         self.session.resume_at = None;
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
     }
 
     pub(super) fn restore_effort(&self, config: &mut SessionConfig) {
@@ -1141,7 +1152,7 @@ impl Mapper {
                 }
                 result
             }
-            "stream_event" if raw["parent_tool_use_id"].is_null() => self.on_stream(&raw["event"]),
+            "stream_event" if raw["parent_tool_use_id"].is_null() => self.on_stream(&raw["event"], raw["session_id"].as_str()),
             "assistant" => self.on_assistant(raw),
             "user" => return self.on_user(raw),
             "result" => self.on_result(&raw),
@@ -1478,20 +1489,32 @@ impl Mapper {
         Ok(())
     }
 
-    fn on_stream(&mut self, event: &Value) -> Result<()> {
+    fn on_stream(&mut self, event: &Value, session_id: Option<&str>) -> Result<()> {
         let index = event["index"].as_u64().and_then(|i| usize::try_from(i).ok());
         match (event["type"].as_str().unwrap_or_default(), index) {
             ("message_start", _) => {
                 self.current_turn()?;
+                if let Some(meter) = &mut self.meter {
+                    meter.on_message_start(&event["message"]);
+                }
                 let (message_id, model) = (event["message"]["id"].as_str().unwrap_or_default().to_owned(), event["message"]["model"].as_str().map(str::to_owned));
                 let stream = self.stream.insert(Streaming { message_id, model, ..Default::default() });
                 stream.merge_usage(&event["message"]["usage"]);
                 self.publish_context()?;
             }
             ("message_delta", _) if event["usage"].is_object() => {
+                if let Some(meter) = &mut self.meter {
+                    meter.on_message_delta(&event["usage"]);
+                }
                 let Some(stream) = &mut self.stream else { return Ok(()) };
                 stream.merge_usage(&event["usage"]);
                 self.publish_context()?;
+            }
+            ("message_stop", _) => {
+                if let Some(meter) = &mut self.meter {
+                    let session = self.native.native_id.as_deref().or(session_id).unwrap_or("default");
+                    meter.on_message_stop(session);
+                }
             }
             ("content_block_start", Some(index)) if event.get("content_block").is_some() => {
                 let (Some(turn), Some(_)) = (self.turn(), &self.stream) else { return Ok(()) };
@@ -1823,6 +1846,10 @@ impl Mapper {
             && (!self.active_prompts.is_empty() || echoed.clone().any(|id| self.native.cursors.contains_key(id))) {
                 return Ok(());
             }
+        if let Some(meter) = &mut self.meter {
+            let session = self.native.native_id.as_deref().or_else(|| raw["session_id"].as_str()).unwrap_or("default");
+            meter.on_result(session, raw);
+        }
         for uuid in echoed {
             self.finish_steer(uuid, MessageStatus::Done)?;
         }

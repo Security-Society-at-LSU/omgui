@@ -38,6 +38,7 @@ export interface PreferencesSettings {
   chatTextSize: number;
   composerGlow: ComposerGlowSettings;
   busyMessageMode: BusySendMode;
+  reportUsage: boolean;
   interopEnabled: boolean;
   interopLimits: InteropLimits;
   harnesses: {
@@ -62,6 +63,7 @@ export type SettingEdit =
   | {kind: 'chatTextSize'; value: number}
   | {kind: 'composerGlow'; value: ComposerGlowSettings}
   | {kind: 'busyMessageMode'; value: BusySendMode}
+  | {kind: 'reportUsage'; value: boolean}
   | {kind: 'interopEnabled'; value: boolean}
   | {kind: 'interopHarness'; harness: string; injection: boolean; value: boolean}
   | {kind: 'interopUnverified'; harness: string; value: boolean}
@@ -214,6 +216,7 @@ function settingEdit(raw: unknown): SettingEdit {
     case 'busyMessageMode':
       if (value === 'queue' || value === 'steer') return {kind, value};
       break;
+    case 'reportUsage':
     case 'interopEnabled':
       if (typeof value === 'boolean') return {kind, value};
       break;

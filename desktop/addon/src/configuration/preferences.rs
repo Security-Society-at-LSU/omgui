@@ -346,6 +346,7 @@ struct Settings<'a> {
     chat_text_size: u16,
     composer_glow: &'a ComposerGlowSettings,
     busy_message_mode: BusySendMode,
+    report_usage: bool,
     interop_enabled: bool,
     interop_limits: Limits,
     harnesses: Vec<HarnessSetting>,
@@ -383,6 +384,7 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
         chat_text_size: config.chat_text_size,
         composer_glow: &config.composer_glow,
         busy_message_mode: config.busy_message_mode,
+        report_usage: config.report_usage,
         interop_enabled: config.interop.enabled,
         interop_limits: Limits {
             depth: config.interop.max_depth.to_string(),
@@ -421,6 +423,7 @@ enum Setting {
     ChatTextSize { value: u16 },
     ComposerGlow { #[serde(with = "GlowEdit")] value: ComposerGlowSettings },
     BusyMessageMode { value: BusySendMode },
+    ReportUsage { value: bool },
     InteropEnabled { value: bool },
     InteropHarness { harness: String, injection: bool, value: bool },
     InteropUnverified { harness: String, value: bool },
@@ -511,6 +514,7 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
             ].into_iter().flatten())?;
         }
         Setting::BusyMessageMode { value } => save(change(&["busy_message_mode"], &mut config.busy_message_mode, value, Some(BusySendMode::Queue)))?,
+        Setting::ReportUsage { value } => save(change(&["report_usage"], &mut config.report_usage, value, Some(false)))?,
         Setting::InteropEnabled { value } => save(change(&["interop", "enabled"], &mut config.interop.enabled, value, Some(true)))?,
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
