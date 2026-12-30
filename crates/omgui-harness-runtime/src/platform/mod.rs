@@ -20,6 +20,18 @@ pub fn private_dir() -> std::fs::DirBuilder {
     std::fs::DirBuilder::new()
 }
 
+#[cfg(unix)]
+pub(crate) fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    (meta.len(), modified)
+}
+
 const BASE_ENV: &[&str] = &[
     "HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC",

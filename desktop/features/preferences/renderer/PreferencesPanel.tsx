@@ -735,6 +735,10 @@ function GeneralOrInteropSettings({tab}: {tab: 'General' | 'Interop'}) {
             <SegmentedControlItem value="steer" label="Steer" />
           </SegmentedControl>}
         </SettingRow>
+        <SettingGroup title="Usage reporting">
+          {toggle('Report usage to TokenMunchers', value.reportUsage, busy, next => save({kind: 'reportUsage', value: next}),
+            {description: 'Sends token counts and model names from Claude Code, Codex and OpenCode chats you open after turning this on. Needs the TokenMunchers plugin for OMP. Chats already routed through munch are skipped.'})}
+        </SettingGroup>
         <FastRefreshSettings busy={busy} />
       </> : <InteropControls value={value} busy={busy} save={save} />}
     </VStack>

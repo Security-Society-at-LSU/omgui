@@ -222,3 +222,148 @@ fn duplicate_tool_starts_keep_one_call_and_mixed_results_retain_metadata() {
     assert_eq!(dom.iter().filter(|node| node.kind == E::Call).count(), 1);
     assert_eq!(dom.iter().find(|node| node.kind == E::Result).unwrap().text, r#"[{"text":"one"},{"a":2,"z":1}]"#);
 }
+
+fn metered_fixture<'a>(w: DomWriter<'a>, dir: &std::path::Path, provider: &str, config_read: Option<Json>) -> (DomWriter<'a>, Mapper) {
+    std::fs::create_dir_all(dir.join("tokenmunchers")).unwrap();
+    let (w, mut mapper) = Mapper::fixture(w, "session");
+    let reporter = omgui_harness_runtime::usage_report::UsageReporter::at(dir.to_owned(), HARNESS, None);
+    mapper.set_meter(Meter::new(reporter, provider, "thread", &config_read.unwrap_or_default()));
+    (w, mapper)
+}
+
+fn recorded_usage(dir: &std::path::Path) -> Vec<Json> {
+    let Ok(text) = std::fs::read_to_string(dir.join("tokenmunchers").join("external-usage.jsonl")) else { return Vec::new() };
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn usage_event(thread: &str, turn: &str, input: u64, cached: u64, cache_write: u64, output: u64, total: u64) -> Json {
+    json!({
+        "threadId": thread,
+        "turnId": turn,
+        "tokenUsage": {
+            "last": {
+                "inputTokens": input,
+                "cachedInputTokens": cached,
+                "cacheWriteInputTokens": cache_write,
+                "outputTokens": output,
+                "reasoningOutputTokens": 10,
+                "totalTokens": input + output,
+            },
+            "total": { "totalTokens": total },
+        },
+    })
+}
+
+#[test]
+fn usage_splits_cached_and_cache_write_from_input_and_follows_rerouted_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "openai", None);
+    mapper.set_model("gpt-5", &w).unwrap();
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "t1"}}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "t1", 1000, 600, 150, 80, 1080));
+    mapper.notify(&w, "model/rerouted", json!({"toModel": "gpt-5-mini"}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "t1", 50, 40, 20, 10, 1140));
+    let rows = recorded_usage(dir.path());
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["session_id"].as_str(), rows[0]["id"].as_str(), rows[0]["provider"].as_str(), rows[0]["model"].as_str()),
+        (Some("codex:thread"), Some("codex:thread:1080"), Some("openai"), Some("gpt-5")));
+    assert_eq!((rows[0]["input_tokens"].as_u64(), rows[0]["output_tokens"].as_u64(), rows[0]["cache_read_tokens"].as_u64(), rows[0]["cache_write_tokens"].as_u64()),
+        (Some(250), Some(80), Some(600), Some(150)));
+    assert_eq!((rows[1]["id"].as_str(), rows[1]["model"].as_str(), rows[1]["input_tokens"].as_u64(), rows[1]["output_tokens"].as_u64(), rows[1]["cache_read_tokens"].as_u64(), rows[1]["cache_write_tokens"].as_u64()),
+        (Some("codex:thread:1140"), Some("gpt-5-mini"), Some(0), Some(10), Some(40), Some(20)));
+}
+
+#[test]
+fn replayed_usage_for_old_turn_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "openai", None);
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "old", 100, 0, 0, 20, 120));
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "t1"}}));
+    mapper.notify(&w, "turn/completed", json!({"threadId": "thread", "turn": {"id": "t1", "status": "completed"}}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "t1", 100, 0, 0, 20, 240));
+    assert!(recorded_usage(dir.path()).is_empty());
+}
+
+#[test]
+fn sub_agent_usage_records_own_model_and_id_without_changing_parent_aggregation() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "openai", None);
+    mapper.set_model("gpt-5", &w).unwrap();
+    mapper.notify(&w, "turn/started", json!({"threadId": "sub", "turn": {"id": "s1"}}));
+    mapper.notify(&w, "item/started", json!({"threadId": "thread", "turnId": "p1", "item": {"id": "sa", "type": "subAgentActivity", "model": "gpt-5-mini", "agentThreadId": "sub"}}));
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "p1"}}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "p1", 100, 0, 0, 20, 120));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("sub", "s1", 200, 50, 0, 30, 230));
+    mapper.notify(&w, "turn/completed", json!({"threadId": "thread", "turn": {"id": "p1", "status": "completed"}}));
+    mapper.notify(&w, "turn/completed", json!({"threadId": "sub", "turn": {"id": "s1", "status": "completed"}}));
+    let rows = recorded_usage(dir.path());
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["session_id"].as_str(), rows[0]["id"].as_str(), rows[0]["model"].as_str(), rows[0]["input_tokens"].as_u64(), rows[0]["output_tokens"].as_u64()),
+        (Some("codex:thread"), Some("codex:thread:120"), Some("gpt-5"), Some(100), Some(20)));
+    assert_eq!((rows[1]["session_id"].as_str(), rows[1]["id"].as_str(), rows[1]["model"].as_str(), rows[1]["input_tokens"].as_u64(), rows[1]["output_tokens"].as_u64(), rows[1]["cache_read_tokens"].as_u64()),
+        (Some("codex:sub"), Some("codex:sub:230"), Some("gpt-5-mini"), Some(150), Some(30), Some(50)));
+    let dom = sink.dom();
+    let parent = dom.turns().find(|t| t.str_attr(attr::ID) == Some("p1")).unwrap();
+    let usage = dom.children_of_kind(parent.id, E::Usage).next().unwrap();
+    assert_eq!((usage.int_attr(attr::INPUT_TOKENS), usage.int_attr(attr::OUTPUT_TOKENS), usage.int_attr(attr::TOTAL_TOKENS)),
+        (Some(100), Some(20), Some(120)));
+}
+
+#[test]
+fn a_refused_turn_that_repeats_the_last_reading_is_not_reported_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "openai", None);
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "before-resume", 100, 0, 0, 20, 120));
+    for (turn, total) in [("limited", 120), ("next", 300), ("limited-again", 300)] {
+        mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": turn}}));
+        mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", turn, 100, 0, 0, 20, total));
+        mapper.notify(&w, "turn/completed", json!({"threadId": "thread", "turn": {"id": turn, "status": "completed"}}));
+    }
+    let rows = recorded_usage(dir.path());
+    assert_eq!(rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(), ["codex:thread:300"]);
+}
+
+#[test]
+fn duplicate_usage_update_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "openai", None);
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "t1"}}));
+    let event = usage_event("thread", "t1", 100, 0, 0, 20, 120);
+    mapper.notify(&w, "thread/tokenUsage/updated", event.clone());
+    mapper.notify(&w, "thread/tokenUsage/updated", event);
+    assert_eq!(recorded_usage(dir.path()).len(), 1);
+}
+
+#[test]
+fn no_meter_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tokenmunchers")).unwrap();
+    let sink = MemorySink::new();
+    let (w, mut mapper) = Mapper::fixture(DomWriter::new(&sink), "session");
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "t1"}}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "t1", 100, 0, 0, 20, 120));
+    assert!(recorded_usage(dir.path()).is_empty());
+}
+
+#[test]
+fn munch_provider_and_proxied_urls_give_no_meter() {
+    let dir = tempfile::tempdir().unwrap();
+    let reporter = || omgui_harness_runtime::usage_report::UsageReporter::at(dir.path().to_owned(), HARNESS, None);
+    assert!(Meter::new(reporter(), "munch_chatgpt", "thread", &Json::Null).is_none());
+    let openai_proxied = json!({"config": {"openai_base_url": "http://127.0.0.1:1/_tm/openai"}});
+    assert!(Meter::new(reporter(), "openai", "thread", &openai_proxied).is_none());
+    let custom_proxied = json!({"config": {"model_providers": {"custom": {"base_url": "http://127.0.0.1:1/_tm/custom"}}}});
+    assert!(Meter::new(reporter(), "custom", "thread", &custom_proxied).is_none());
+    let direct = json!({"config": {"openai_base_url": "https://api.openai.com/v1"}});
+    assert!(Meter::new(reporter(), "openai", "thread", &direct).is_some());
+    let sink = MemorySink::new();
+    let (w, mut mapper) = metered_fixture(DomWriter::new(&sink), dir.path(), "munch_chatgpt", None);
+    mapper.notify(&w, "turn/started", json!({"threadId": "thread", "turn": {"id": "t1"}}));
+    mapper.notify(&w, "thread/tokenUsage/updated", usage_event("thread", "t1", 100, 0, 0, 20, 120));
+    assert!(recorded_usage(dir.path()).is_empty());
+}

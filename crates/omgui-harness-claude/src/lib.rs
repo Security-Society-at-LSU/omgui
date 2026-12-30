@@ -12,6 +12,7 @@ mod workflow;
 pub mod native;
 mod resume;
 mod target;
+mod usage;
 mod version;
 pub use driver::{ClaudeAdapter, HOST_SERVER};
 use omgui_core_api::attr;

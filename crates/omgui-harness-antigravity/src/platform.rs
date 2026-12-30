@@ -84,15 +84,3 @@ pub(crate) fn links(path: &Path, _: &std::fs::Metadata) -> u64 {
     }
     u64::from(info.nNumberOfLinks)
 }
-
-#[cfg(unix)]
-pub(crate) fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
-    let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |elapsed| elapsed.as_nanos() as u64);
-    (meta.len(), modified)
-}

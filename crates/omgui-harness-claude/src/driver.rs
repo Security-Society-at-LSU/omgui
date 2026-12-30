@@ -18,7 +18,9 @@ use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use omgui_workload::{Owner, track_tokio};
+use omgui_harness_runtime::usage_report::{UsageReporter, routed_through_munch};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -158,7 +160,24 @@ impl ClaudeAdapter {
             command.env("CLAUDE_CODE_RESUME_REASON", "user_resume");
             command.env_remove("CLAUDE_CODE_RESUME_INTERRUPTED_TURN");
         }
-        let mut mapper = if let Some(grant) = grant { mapper.lock_delegated_mode(target::mode(grant)) } else { mapper.with_endpoint(&config).await };
+        let (mut mapper, proxied) = if let Some(grant) = grant {
+            (mapper.lock_delegated_mode(target::mode(grant)), false)
+        } else {
+            let base_url = super::version::base_url(&config).await;
+            let proxied = base_url.as_deref().is_some_and(routed_through_munch);
+            (mapper.with_endpoint(super::version::custom_endpoint(base_url.as_deref())), proxied)
+        };
+        if let Some(reporter) = (!proxied).then(|| UsageReporter::for_config(&config, HARNESS)).flatten() {
+            let baseline = match crate::usage::resume_source(resume) {
+                None => Some(BTreeMap::new()),
+                Some(Some(source)) => match resume::native_path(&config, source, resume::Artifact::Transcript).await {
+                    Some(path) => tokio::task::spawn_blocking(move || crate::usage::read_baseline(&path)).await.ok().flatten(),
+                    None => None,
+                },
+                Some(None) => None,
+            };
+            mapper.attach_meter(crate::usage::Meter::with_baseline(reporter, baseline));
+        }
         mapper.caller.launch(&config, requested.as_deref());
         mapper.configure_context(&config);
         let command = track_tokio(command, Owner::Session(config.session_id.clone()))

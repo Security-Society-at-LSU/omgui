@@ -1312,6 +1312,7 @@ async fn start_child(handle: &crate::Application, spawn: Spawn) -> Result<Arc<dy
     let library = handle.library();
     let creation = library.stage(&config.session_id).map_err(|error| error.to_string())?;
     handle.stage_turn_hooks(adapter.harness(), &mut config);
+    config.report_usage = handle.reports_usage();
     let caveat = config.delegated_caveat.clone();
     let harness = adapter.start(config, creation.writer.clone()).await.map_err(|error| error.to_string())?;
     let publish = record_lineage_with(&creation.writer, &parent, call, &title, access, caveat.as_deref())

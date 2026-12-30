@@ -1,4 +1,4 @@
-use crate::external_usage::{self as usage, Call};
+use omgui_harness_runtime::usage_report::{self, CallTokens, ReportedCall};
 use omgui_harness_api::quota::{LiveUsageError, QuotaLimit};
 use omgui_harness_runtime::SessionConfig;
 use omgui_harness_api::UsageParent;
@@ -56,7 +56,7 @@ impl Recorder {
             Some(_) => {
                 let private = config.private_dir.as_ref()?;
                 let conversations = private.join("gemini").join(super::SETTINGS_FOLDER).join("conversations");
-                return Some(Self::at(conversations, private.join(CURSOR_FILE), usage::agent_dir(), config.usage_parent.clone())
+                return Some(Self::at(conversations, private.join(CURSOR_FILE), usage_report::agent_dir(), config.usage_parent.clone())
                     .with_pending(private.join(PENDING_FILE)));
             }
             None => (
@@ -65,7 +65,7 @@ impl Recorder {
                 None,
             ),
         };
-        Some(Self::at(app_data.join("conversations"), cursor, usage::agent_dir(), parent))
+        Some(Self::at(app_data.join("conversations"), cursor, usage_report::agent_dir(), parent))
     }
 
     pub(crate) fn at(conversations: PathBuf, cursor: PathBuf, agent_dir: Option<PathBuf>, parent: Option<UsageParent>) -> Self {
@@ -257,7 +257,7 @@ fn valid_conversation(id: &str) -> bool {
 }
 
 pub fn sweep_delegated(root: &Path) {
-    let Some(agent_dir) = usage::agent_dir() else { return };
+    let Some(agent_dir) = usage_report::agent_dir() else { return };
     sweep_delegated_into(root, &agent_dir);
 }
 
@@ -356,14 +356,18 @@ impl State {
             let ts = step.completed.unwrap_or(turn.ts);
             if let Some(tokens) = counters.filter(|tokens| !tokens.empty())
                 && self.earliest.is_none_or(|earliest| ts >= earliest) {
-                let call = Call {
+                let call = ReportedCall {
+                    source: "agy",
+                    harness: None,
                     id: format!("{conversation}:{}", step.idx),
+                    provider: "google-antigravity",
                     model: &turn.model,
                     ts,
-                    tokens,
+                    tokens: CallTokens { input: tokens.input, output: tokens.output, cache_read: tokens.cache_read, cache_write: 0 },
+                    session_id: None,
                     parent: self.parent.as_ref(),
                 };
-                if usage::append(&self.agent_dir, &call).is_err() {
+                if usage_report::append(&self.agent_dir, &call).is_err() {
                     self.warn(conversation, "its usage couldn't be written to TokenMunchers' external usage file");
                     break;
                 }

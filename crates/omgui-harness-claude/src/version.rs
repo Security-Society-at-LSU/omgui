@@ -15,7 +15,10 @@ static VERSION_REQUIREMENT: LazyLock<Regex> = LazyLock::new(|| {
     ), version, version)).expect("Claude version requirement pattern")
 });
 
-pub(super) async fn custom_endpoint(config: &SessionConfig) -> Option<String> {
+pub(super) async fn base_url(config: &SessionConfig) -> Option<String> {
+    if config.delegated_access.is_some() {
+        return None;
+    }
     let env = |key: &str| {
         config
             .env
@@ -50,6 +53,10 @@ pub(super) async fn custom_endpoint(config: &SessionConfig) -> Option<String> {
             base_url = Some(url.to_owned());
         }
     }
+    base_url
+}
+
+pub(super) fn custom_endpoint(base_url: Option<&str>) -> Option<String> {
     let endpoint = Url::parse(base_url?.trim()).ok()?;
     let host = endpoint.host_str()?;
     if matches!(endpoint.scheme(), "http" | "https")

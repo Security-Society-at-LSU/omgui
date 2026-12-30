@@ -50,6 +50,7 @@ impl Application {
             if config.executable.is_none() { config.executable = prefs.executables.get(harness).cloned(); }
         }
 
+        config.report_usage = self.reports_usage();
         if delegated {
             config.approval_mode = None;
             config.approval_selection = None;
@@ -95,6 +96,8 @@ impl Application {
             }
         }
     }
+
+    pub fn reports_usage(&self) -> bool { self.config().load_shared().is_ok_and(|saved| saved.report_usage) }
 
     fn usage_parent(&self, id: &str) -> Option<UsageParent> {
         crate::read_journal(self.library(), id, |dom| {
