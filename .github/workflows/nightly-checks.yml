@@ -15,6 +15,7 @@ jobs:
   mutation:
     if: github.repository == 'Security-Society-at-LSU/omgui' && github.ref == 'refs/heads/main'
     permissions:
+      actions: read
       contents: read
       issues: write
     runs-on: ubuntu-24.04
@@ -32,10 +33,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select the last day of main
-        run: |
-          base=$(git rev-list -1 --before='24 hours ago' origin/main)
-          echo "BASE=${base:-HEAD~1}" >> "$GITHUB_ENV"
       - uses: ./.github/actions/toolchains
         id: pins
       - uses: ./.github/actions/runtime
@@ -46,6 +43,15 @@ jobs:
       - run: npm ci --ignore-scripts
         timeout-minutes: 10
         working-directory: desktop
+      - name: Start from the last checked commit
+        timeout-minutes: 5
+        working-directory: desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(npx --no-install tsx --tsconfig ../tooling/tsconfig.json ../tooling/mutation/base.ts)
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          echo "Checking changes since $base" >> "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/runtime
         timeout-minutes: 10
         with:
@@ -102,6 +108,20 @@ jobs:
         if: always()
         with:
           name: mutation-report
+          path: ${{ runner.temp }}/mutation.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Decide whether this commit was checked
+        if: always()
+        id: checked
+        run: |
+          if jq -e .checked "$RUNNER_TEMP/mutation.json" >/dev/null; then
+            echo 'value=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.checked.outputs.value == 'true'
+        with:
+          name: mutation-checked
           path: ${{ runner.temp }}/mutation.json
           if-no-files-found: error
           overwrite: true

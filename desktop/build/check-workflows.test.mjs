@@ -43,7 +43,7 @@ function checkWorkflow(path, workflow) {
     assert.deepEqual(events.sort(), ['schedule', 'workflow_dispatch']);
     assert.equal(workflow.jobs.windows.uses, './.github/workflows/ci.yml');
     assert.equal(workflow.jobs.mutation.if, "github.repository == 'Security-Society-at-LSU/omgui' && github.ref == 'refs/heads/main'");
-    assert.deepEqual(workflow.jobs.mutation.permissions, { contents: 'read', issues: 'write' });
+    assert.deepEqual(workflow.jobs.mutation.permissions, { actions: 'read', contents: 'read', issues: 'write' });
   }
   if (path === release) {
     assert.deepEqual(events.sort(), ['push', 'workflow_dispatch']);

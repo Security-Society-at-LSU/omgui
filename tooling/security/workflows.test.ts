@@ -138,7 +138,7 @@ jobs:
 test('limits nightly mutation issue reporting to the canonical main branch and nightly triggers', () => {
   const path = '.github/workflows/nightly-checks.yml';
   const gate = "github.repository == 'Security-Society-at-LSU/omgui' && github.ref == 'refs/heads/main'";
-  const job = {if: gate, permissions: {contents: 'read', issues: 'write'}};
+  const job = {if: gate, permissions: {actions: 'read', contents: 'read', issues: 'write'}};
   const workflow = {on: ['schedule', 'workflow_dispatch'], permissions: {contents: 'read'}, jobs: {mutation: job}};
   const documents = new Map();
   assert.deepEqual(checkWorkflow(path, workflow, documents), []);
@@ -146,6 +146,7 @@ test('limits nightly mutation issue reporting to the canonical main branch and n
     {...workflow, on: [...workflow.on, 'pull_request']},
     {...workflow, jobs: {mutation: {...job, if: `${gate} || true`}}},
     {...workflow, jobs: {mutation: {...job, permissions: {...job.permissions, contents: 'write'}}}},
+    {...workflow, jobs: {mutation: {...job, permissions: {...job.permissions, actions: 'write'}}}},
     {...workflow, jobs: {other: job}},
   ]) {
     assert.ok(checkWorkflow(path, modified, documents).some(item => item.id === 'workflow:write-permission'));

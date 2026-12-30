@@ -134,7 +134,7 @@ export async function mutate(root: string, base: string, budget: Budget = limits
     const viable = files.reduce((sum, file) => sum + file.viable, 0);
     if (total && !viable) violations.push('No mutation evidence');
     const status = violations.length ? 'failed' : total ? 'passed' : 'no mutable changed lines';
-    return {ok: !violations.length, status, base, mergeBase, total, sampled, truncated, inactive, viable, survivors, justified,
+    return {ok: !violations.length, status, checked: viable > 0 || (!total && !violations.length), base, mergeBase, total, sampled, truncated, inactive, viable, survivors, justified,
       evidence: viable ? 'exercised' : 'none', timeout, unsampled: total - sampled, pendingEquivalents: [...reasons.keys()],
       files, results, violations, budget, durationMs: Date.now() - started};
   } finally {
