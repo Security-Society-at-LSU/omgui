@@ -19,7 +19,6 @@
     "features/tiling/renderer/model.ts",
     "features/tiling/renderer/ompEditorDestination.ts",
     "features/tiling/renderer/profileLayout.ts",
-    "features/tiling/renderer/shortcut.ts",
     "features/tiling/renderer/slots.ts",
     "features/tiling/renderer/useLayout.ts",
     "features/tiling/renderer/wiring.ts",

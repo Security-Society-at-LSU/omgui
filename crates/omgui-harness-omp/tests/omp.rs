@@ -2442,15 +2442,52 @@ async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() 
 
 #[tokio::test]
 async fn a_launch_missing_some_built_in_tools_retries_with_the_rest_and_never_prompts() {
-    let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(NATIVE));
-    let fake = FakeProcess::scripted(&script);
-    let config = SessionConfig { disabled_tools: vec!["web_search".into()], ..fake.config("app-retry") };
-    let error = adapter_for(&fake, "owner").start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    let persistent = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(NATIVE));
+    let failing = FakeProcess::scripted(&persistent);
+    let failing_config = SessionConfig { disabled_tools: vec!["web_search".into()], ..failing.config("app-retry") };
+    let error = adapter_for(&failing, "owner").start(failing_config, Arc::new(WatchSink::default())).await.err().unwrap();
     assert_eq!(error.code, Errc::Closed);
-    let tools = fake.args().iter().find_map(|arg| arg.strip_prefix("--tools=").map(str::to_owned)).unwrap();
+    let tools = failing.args().iter().find_map(|arg| arg.strip_prefix("--tools=").map(str::to_owned)).unwrap();
     assert!(tools.split(',').any(|tool| tool == "read"), "{tools}");
     assert!(!tools.split(',').any(|tool| tool == "wait" || tool == "todo"), "{tools}");
+    assert!(!failing.received().iter().any(|frame| frame["type"] == "prompt"));
+
+    let script = format!("{}{}> {}\n", session_script(NATIVE), accepted_prompt(), prompt_result("{{prompt}}", "completed"));
+    let fake = FakeProcess::scripted(&script);
+    let sh_quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\\', "/").replace('\'', "'\\''"));
+    let wrapper_body = format!(
+        "#!/bin/sh\nreal={}\ndir={}\ncase \"$1\" in\n  --version|--help|config) exec \"$real\" \"$@\" ;;\nesac\nn=1\nwhile [ -e \"$dir/launch-$n.args\" ]; do n=$((n + 1)); done\nprintf '%s\\n' \"$@\" > \"$dir/launch-$n.args\"\nprintf 'x\\n' >> \"$dir/launch-count\"\nif [ ! -e \"$dir/retried\" ]; then\n  : > \"$dir/retried\"\n  printf '%s\\n' 'Built-in tool wait is unavailable in this session: wait, todo.' >&2\n  exit 3\nfi\nexec \"$real\" \"$@\"\n",
+        sh_quote(fake.executable()),
+        sh_quote(fake.dir()),
+    );
+    let wrapper_path = fake.dir().join("omp-retry-wrapper");
+    omgui_exec::exec::write_executable(&wrapper_path, wrapper_body).unwrap();
+    let wrapper = omgui_exec::program::resolve(&wrapper_path);
+    let adapter = OmpAdapter::new(OmpAdapterConfig { executable: wrapper, ..OmpAdapterConfig::new("owner", fake.dir().join("state")) });
+    let config = SessionConfig { disabled_tools: vec!["web_search".into()], ..fake.config("app-retry-ok") };
+    let sink = Arc::new(WatchSink::default());
+    let session = adapter.start(config, sink.clone()).await.unwrap();
     assert!(!fake.received().iter().any(|frame| frame["type"] == "prompt"));
+    let tools_in = |name: &str| {
+        std::fs::read_to_string(fake.dir().join(name)).unwrap().lines()
+            .find_map(|arg| arg.strip_prefix("--tools=").map(str::to_owned))
+            .unwrap()
+    };
+    let count = std::fs::read_to_string(fake.dir().join("launch-count")).unwrap().lines().count();
+    assert_eq!(count, 2);
+    let first = tools_in("launch-1.args");
+    let second = tools_in("launch-2.args");
+    assert!(first.split(',').any(|tool| tool == "wait") && first.split(',').any(|tool| tool == "todo"), "{first}");
+    assert!(!first.split(',').any(|tool| tool == "web_search"), "{first}");
+    assert!(second.split(',').any(|tool| tool == "read"), "{second}");
+    assert!(!second.split(',').any(|tool| tool == "wait" || tool == "todo" || tool == "web_search"), "{second}");
+    let expected_second: Vec<_> = first.split(',').filter(|tool| !matches!(*tool, "wait" | "todo")).collect();
+    assert_eq!(second.split(',').collect::<Vec<_>>(), expected_second);
+    session.send(prompt("hello", "owner")).await.unwrap();
+    sink.until("prompt to complete", turn_done).await;
+    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
+    session.shutdown().await.unwrap();
+    assert!(fake.received().iter().any(|frame| frame["type"] == "prompt" && frame["message"] == "hello"));
 }
 
 #[test]

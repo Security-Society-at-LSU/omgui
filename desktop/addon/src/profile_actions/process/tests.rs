@@ -14,41 +14,98 @@ fn output_tail_keeps_the_final_meaningful_line() {
     assert_eq!(line.strip_prefix('…').unwrap().len(), LINE_LIMIT);
 }
 
-async fn assert_stopped(
-    dir: tempfile::TempDir, reason: &str,
-    run: impl AsyncFnOnce(PathBuf, String) -> Result<Option<String>, String>,
-) {
-    let script = if cfg!(windows) {
-        "cmd /d /c \"ping -n 3 127.0.0.1 >nul & echo x> marker\""
-    } else {
-        "(sleep 1; touch marker) & wait"
-    };
-    let started = std::time::Instant::now();
-    let result = run(dir.path().to_path_buf(), script.into()).await;
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(1), "process was not stopped: {elapsed:?}");
-    let error = result.expect_err("expected process termination");
-    assert!(error.contains(reason), "{error}");
-    assert!(error.contains(script), "{error}");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!dir.path().join("marker").exists(), "grandchild survived: {reason}");
+const DESCENDANT_ADDR: &str = "OMGUI_BUTTON_TEST_DESCENDANT_ADDR";
+const READY_LIMIT: Duration = Duration::from_secs(40);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+#[test]
+#[ignore = "launched by the process stop tests"]
+fn stop_test_descendant() {
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let addr = std::env::var(DESCENDANT_ADDR).unwrap().parse().unwrap();
+    let mut connection = TcpStream::connect_timeout(&addr, READY_LIMIT).expect("connect to stop test");
+    connection.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _ = connection.read(&mut [0]);
+}
+
+struct Descendant {
+    dir: tempfile::TempDir,
+    listener: tokio::net::TcpListener,
+    script: String,
+}
+
+impl Descendant {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind descendant listener");
+        let addr = listener.local_addr().unwrap();
+        let exe = std::env::current_exe().expect("test executable");
+        let exe = exe.to_str().expect("UTF-8 test executable path");
+        let args = "--ignored --exact profile_actions::process::stop_test_descendant";
+        #[cfg(windows)]
+        let script = format!(r#"set "{DESCENDANT_ADDR}={addr}" && "{exe}" {args}"#);
+        #[cfg(not(windows))]
+        let script = format!("{DESCENDANT_ADDR}={addr} {} {args} & wait", omgui_exec::exec::shell_quote(exe));
+        Self { dir, listener, script }
+    }
+
+    async fn assert_stopped(
+        &self,
+        run: impl Future<Output = Result<Option<String>, String>>,
+        when_ready: impl FnOnce(),
+        result_limit: Duration,
+        expected: &str,
+    ) -> bool {
+        use std::io::ErrorKind;
+        use tokio::time::timeout;
+
+        tokio::pin!(run);
+        let connected = timeout(READY_LIMIT, async {
+            tokio::select! {
+                biased;
+                accepted = self.listener.accept() => Ok(accepted.expect("accept descendant connection").0),
+                result = &mut run => Err(result),
+            }
+        }).await.expect("descendant did not connect before the readiness deadline");
+        let mut connection = match connected {
+            Ok(connection) => connection,
+            Err(Err(error)) if error.contains(expected) => return false,
+            Err(result) => panic!("script exited before its descendant connected: {result:?}"),
+        };
+
+        when_ready();
+        let error = timeout(result_limit, run).await.expect("script did not stop promptly").expect_err("script did not report being stopped");
+        assert!(error.contains(expected), "expected {expected:?}, got {error}");
+        assert!(error.contains(&self.script), "error omitted the script: {error}");
+
+        let closed = timeout(STOP_GRACE, connection.read(&mut [0])).await
+            .unwrap_or_else(|_| panic!("descendant survived after {error}"));
+        match closed {
+            Ok(0) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
+            other => panic!("expected the descendant connection to close after {error}, got {other:?}"),
+        }
+        true
+    }
 }
 
 #[tokio::test]
 async fn timeout_stops_long_running_process_and_reports_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    assert_stopped(dir, "timeout after 150 milliseconds", async |cwd, script| {
-        run_with_timeout(cwd, script, Duration::from_millis(150), std::future::pending()).await
-    }).await;
+    for seconds in [2, 8, 32] {
+        let descendant = Descendant::new().await;
+        let limit = Duration::from_secs(seconds);
+        let run = run_with_timeout(descendant.dir.path().to_path_buf(), descendant.script.clone(), limit, std::future::pending());
+        if descendant.assert_stopped(run, || {}, limit + STOP_GRACE, &format!("timeout after {seconds} seconds")).await { return; }
+    }
+    panic!("the descendant never connected before a timeout");
 }
 
 #[tokio::test]
 async fn cancellation_stops_the_process_without_waiting_for_the_timeout() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (stop, cancelled) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        stop.send_replace(true);
-    });
-    assert_stopped(dir, "was stopped", async |cwd, script| run_cancellable(cwd, script, cancelled).await).await;
+    let descendant = Descendant::new().await;
+    let (stop, cancelled) = watch::channel(false);
+    let run = run_cancellable(descendant.dir.path().to_path_buf(), descendant.script.clone(), cancelled);
+    assert!(descendant.assert_stopped(run, || { stop.send_replace(true); }, STOP_GRACE, "was stopped").await);
 }

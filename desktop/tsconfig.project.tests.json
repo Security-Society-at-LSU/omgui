@@ -119,7 +119,6 @@
     "features/tiling/host/layoutFile.test.ts",
     "features/tiling/renderer/model.test.ts",
     "features/tiling/renderer/ompEditorDestination.test.ts",
-    "features/tiling/renderer/shortcut.test.ts",
     "features/tiling/renderer/tileChoices.test.ts",
     "features/tiling/shared/detachedGesture.test.ts",
     "features/tiling/shared/detachedView.test.ts",

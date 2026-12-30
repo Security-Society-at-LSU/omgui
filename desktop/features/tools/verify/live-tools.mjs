@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {catalog, model} from '../../../../tooling/driver/fixtures/omp.mjs';
-import {expectPage, press, ready, typeMessage} from '../../../../tooling/driver/ui.mjs';
+import {expectPage, press, ready, typeMessage, waitFor} from '../../../../tooling/driver/ui.mjs';
 
 const commandPrompt = 'Check the orchard irrigation lines';
 const filePrompt = 'Write the orchard checklist and add a pressure check';
@@ -27,6 +29,7 @@ const commandTail = ['East beds: 24 PSI', 'West beds: 23 PSI', 'All valves passe
 const commandChunks = [commandStart, commandAppend,
   ...rowChunks(zones.map((zone, i) => `Zone ${zone}: ${23 + i % 3} PSI, valve open`), 3),
   `\n${commandLong}`, ...rowChunks(commandTail, 2)];
+const middleChunk = commandChunks.findIndex(chunk => chunk.includes('Zone 09'));
 
 const writeStart = 'export function';
 const writeAppend = ' checkIrrigation(zone: string) {';
@@ -55,18 +58,25 @@ const diffChunks = [` 1 ${writeStart}${writeAppend}\n 2 ${writeStep}\n${removedS
   ...rowChunks(editSteps.map((line, i) => `+${i + 4} ${line}`), 7),
   `\n${diffLong}`, `\n${diffTail}\n ${diffContext}`];
 
-async function stream(chunks, send) {
+async function stream(chunks, send, gate) {
   let snapshot = '';
-  for (const chunk of chunks) {
+  for (const [index, chunk] of chunks.entries()) {
     snapshot += chunk;
     send(snapshot, chunk);
-    await delay(850);
+    if (gate) await gate(index);
   }
   return snapshot;
 }
 
 async function serve() {
   if (!process.argv.includes('rpc-ui') || process.argv.includes('--no-session')) return catalog();
+  const root = process.env.OMGUI_SMOKE_ROOT;
+  let disconnected = false;
+  process.stdin.once('close', () => { disconnected = true; });
+  const checkpoint = name => waitFor(() => {
+    assert.ok(!disconnected, `App disconnected before live-tools checkpoint: ${name}`);
+    return existsSync(join(root, name));
+  }, () => `Timed out waiting for live-tools checkpoint: ${name}`, 30_000);
   const emit = frame => console.log(JSON.stringify(frame));
   const text = value => ({content: [{type: 'text', text: value}]});
   const tool = (type, toolName, fields) => emit({type, toolName, toolCallId: toolName, ...fields});
@@ -79,19 +89,20 @@ async function serve() {
     const input = await stream(chunks, (_, chunk) => {
       update({type: 'toolcall_delta', delta: prefix + JSON.stringify(chunk).slice(1, -1)});
       prefix = '';
-    });
+    }, index => index < 2 ? checkpoint(`${name}-input-${index}`) : undefined);
     update({type: 'toolcall_delta', delta: '"}'});
     const args = isWrite ? {path: orchardPath, content: input} : {input};
     const result = text(`Updated ${orchardPath}`);
     if (renderedDiff) {
+      await checkpoint(`${name}-output-ready`);
       const diff = await stream(renderedDiff, diff => tool('tool_stream_update', name, {
         update: {streaming: true, files: [{path: orchardPath, diff}]},
-      }));
+      }), index => index < 2 ? checkpoint(`${name}-output-${index}`) : undefined);
       result.details = {diff};
     }
     update({type: 'toolcall_end', toolCall: {...block, arguments: args}});
     tool('tool_execution_start', name, {args});
-    await delay(600);
+    await checkpoint(`${name}-finish`);
     tool('tool_execution_end', name, {result});
   }
   emit({type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576});
@@ -107,9 +118,11 @@ async function serve() {
       emit({type: 'message_start', message: {role: 'user', content: message}});
       if (message === commandPrompt) {
         tool('tool_execution_start', 'bash', {args: {command: './check-irrigation --beds east,west'}});
-        await delay(450);
+        await checkpoint('command-start');
         const output = await stream(commandChunks, snapshot =>
-          tool('tool_execution_update', 'bash', {partialResult: text(snapshot)}));
+          tool('tool_execution_update', 'bash', {partialResult: text(snapshot)}),
+        index => index < 2 || index === middleChunk ? checkpoint(`command-${index}`) : undefined);
+        await checkpoint('command-finish');
         tool('tool_execution_end', 'bash', {result: text(output)});
       } else {
         assert.equal(message, filePrompt);
@@ -252,12 +265,15 @@ export async function exerciseLiveTools({window, root, electron: {dialog}}, mode
       }
       return true;
     }, kind, part, fullLine, following, scheme);
+  const advance = name => writeFile(join(root, name), '');
   if (mode === 'command') {
     const [[kind, part, start, end]] = streams;
     await previewLine(kind, 'input', './check-irrigation --beds east,west', []);
+    await advance('command-start');
     await previewLine(kind, part, start, []);
     const initial = await expectPage(contents, 'the running command duration', ({transcript}) =>
       transcript?.querySelector('[data-preview-kind="command"][data-status="running"] .transcript-activity-duration')?.textContent);
+    await advance('command-0');
     await previewLine(kind, part, end);
     await expectPage(contents, 'elapsed time advancing with the command still running', ({transcript}, first) => {
       const row = transcript?.querySelector('[data-preview-kind="command"][data-status="running"]');
@@ -268,29 +284,37 @@ export async function exerciseLiveTools({window, root, electron: {dialog}}, mode
       const edge = frame.getBoundingClientRect().bottom;
       return top < edge && bottom > edge && clock.textContent !== first;
     }, initial);
+    await advance('command-1');
     await previewLine(kind, part, 'Zone 09: 25 PSI, valve open');
+    await advance(`command-${middleChunk}`);
     await previewLine(kind, part, 'Zone 18: 25 PSI, valve open');
     await clippedLine(kind, part, commandLong, commandTail);
   } else {
     const [[write, input, writeStart, writeEnd], [edit, , editStart, editEnd], [, output, diffStart, diffEnd]] = streams;
     await previewLine(write, input, writeStart);
     await fileHeader(write, 1);
+    await advance('write-input-0');
     await previewLine(write, input, writeEnd, [['keyword', 'export'], ['function', 'checkIrrigation']]);
+    await advance('write-input-1');
     await previewLine(write, input, 'inspectValve("zone 10");', [['function', 'inspectValve'], ['string', '"zone 10"']]);
     await previewLine(write, input, 'inspectValve("zone 21");');
     await clippedLine(write, input, writeLong, [writeTail]);
     await previewLine(write, input, writeTail, [['keyword', 'return'], ['type', 'Checklist'], ['operator', '<']]);
     await fileHeader(write, zones.length + 4);
+    await advance('write-finish');
     await previewLine(edit, input, editStart);
     await fileHeader(edit, 1, 1);
     await previewLine(edit, input, `[${orchardPath}#A204]`, []);
     await previewLine(edit, input, 'PUT >2:', []);
     await previewLine(edit, input, 'CUT 3.=3', []);
+    await advance('edit-input-0');
     await previewLine(edit, input, editEnd, [['keyword', 'const'], ['function', 'measurePressure'], ['string', '"manifold"']]);
+    await advance('edit-input-1');
     await previewLine(edit, input, `+${editSteps[9]}`);
     await previewLine(edit, input, `+${editSteps[20]}`);
     await clippedLine(edit, input, `+${editLong}`, [`+${editTail}`, patchEnd]);
     await fileHeader(edit, editSteps.length + 3, 1);
+    await advance('edit-output-ready');
     await previewLine(edit, output, diffStart);
     await expectPage(contents, 'red deletions and green additions with distinct line highlights', ({transcript}, removed, added) => {
       const edit = transcript?.querySelector('[data-preview-kind="edit"]');
@@ -305,6 +329,7 @@ export async function exerciseLiveTools({window, root, electron: {dialog}}, mode
           : r > g && r > b && br > bg && br > bb;
       });
     }, removedStep, diffStart);
+    await advance('edit-output-0');
     await previewLine(edit, output, diffEnd, [['keyword', 'const'], ['function', 'Pressure'], ['string', '"manifold"']]);
     await expectPage(contents, 'only the changed parts of the two replacement lines have stronger diff paint', ({transcript}, removed, added) => {
       const lines = [...(transcript?.querySelectorAll('[data-preview-kind="edit"] .transcript-activity-preview-output > code') ?? [])];
@@ -315,12 +340,14 @@ export async function exerciseLiveTools({window, root, electron: {dialog}}, mode
           changes.every(fragment => getComputedStyle(fragment).backgroundColor !== 'rgba(0, 0, 0, 0)');
       });
     }, removedStep, diffEnd);
+    await advance('edit-output-1');
     await previewLine(edit, output, `+17 ${editSteps[13]}`);
     await clippedLine(edit, output, diffLong, [diffTail, diffContext]);
     await expectPage(contents, 'the previous write collapsed', ({transcript}) => !!transcript?.querySelector('[data-preview-kind="write"] [aria-expanded="false"]'));
   }
   await expectPage(contents, 'renderer-only tokens within the streamed lines', (_, streams) =>
     streams.every(([kind, part]) => window.liveToolSmokeReveals.has(`${kind}:${part}`)), streams);
+  await advance(mode === 'command' ? 'command-finish' : 'edit-finish');
   await expectPage(contents, 'the completed latest preview', ({transcript}, kind) => !!transcript?.querySelector(`[data-preview-kind="${kind}"][data-status="done"] [aria-expanded="true"]`), mode === 'command' ? 'command' : 'edit');
   if (mode === 'command') {
     await clippedLine('command', 'output', commandLong, commandTail);

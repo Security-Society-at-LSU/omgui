@@ -92,13 +92,15 @@ test('an imported command is rejected before any local side effect', () => {
   assert.match(analysis.reason, /not allowed for imported/);
 });
 
-test('every step maps to the existing renderer control it dispatches', async () => {
-  const cases: [ButtonAction, string[]][] = [
+test('every action maps to its renderer control and keeps its plan index for shell steps', async () => {
+  const cases: [ButtonAction, string[], number?][] = [
     [{kind: 'open', value: 'files'}, ['open:files']],
     [{kind: 'open', value: 'screen.decisions'}, ['open:session']],
     [{kind: 'open', value: 'bar.review'}, ['workspace:buttons']],
     [{kind: 'close', value: 'notes'}, ['close:session']],
     [{kind: 'focus', value: 'chat'}, ['focus:chat']],
+    [{kind: 'prompt', value: 'hello'}, ['prompt:hello']],
+    [{kind: 'prompt', value: '  '}, []],
     [{kind: 'insert', value: 'hello'}, ['insert:hello']],
     [{kind: 'theme', value: 'dark'}, ['theme:dark']],
     [{kind: 'profile', value: 'work'}, ['profile:work']],
@@ -128,11 +130,13 @@ test('every step maps to the existing renderer control it dispatches', async () 
     [{kind: 'command', value: 'tab.bar.review'}, ['workspace:buttons']],
     [{kind: 'command', value: 'tile.split.left'}, ['layout:tile.split.left']],
     [{kind: 'shell', value: 'echo hi'}, ['shell:0', 'notify:output 0']],
+    [{kind: 'shell', value: 'echo hi'}, ['shell:4', 'notify:output 4'], 4],
     [{kind: 'shell', value: ''}, []],
+    [{kind: 'shell', value: ' '}, []],
   ];
-  for (const [step, expected] of cases) {
+  for (const [step, expected, index = 0] of cases) {
     const {host, calls} = recorder();
-    await bind(step)(host);
+    await bind(step, index)(host);
     assert.deepEqual(calls, expected, JSON.stringify(step));
   }
 });
@@ -156,32 +160,6 @@ test('steps Electron cannot run stay deferred with a reason', () => {
     assert.ok('reason' in result, JSON.stringify(step));
     assert.match(result.reason, reason, JSON.stringify(step));
   }
-});
-
-test('native actions map to renderer controls and keep their plan index for shell steps', async () => {
-  const cases: [ButtonAction, number, string[]][] = [
-    [{kind: 'command', value: 'session.new'}, 0, ['session.new']],
-    [{kind: 'command', value: 'session.interrupt'}, 0, ['interrupt']],
-    [{kind: 'open', value: 'bar.review'}, 0, ['workspace:buttons']],
-    [{kind: 'close', value: 'notes'}, 0, ['close:session']],
-    [{kind: 'focus', value: 'chat'}, 0, ['focus:chat']],
-    [{kind: 'theme', value: 'dark'}, 0, ['theme:dark']],
-    [{kind: 'profile', value: 'work'}, 0, ['profile:work']],
-    [{kind: 'set', key: 'color.accent', value: '#fff'}, 0, ['override:color.accent=#fff']],
-    [{kind: 'prompt', value: 'hello'}, 0, ['prompt:hello']],
-    [{kind: 'prompt', value: '  '}, 0, []],
-    [{kind: 'insert', value: 'note'}, 0, ['insert:note']],
-    [{kind: 'notify', value: 'done'}, 0, ['notify:done']],
-    [{kind: 'copy', value: 'text'}, 0, ['copy:text']],
-    [{kind: 'shell', value: 'echo hi'}, 4, ['shell:4', 'notify:output 4']],
-    [{kind: 'shell', value: ' '}, 0, []],
-  ];
-  for (const [action, index, expected] of cases) {
-    const {host, calls} = recorder();
-    await bind(action, index)(host);
-    assert.deepEqual(calls, expected, JSON.stringify(action));
-  }
-  assert.ok('reason' in mapButtonStep({kind: 'open', value: 'future.view'}, 0, 'local'));
 });
 
 test('a prepared button is preflighted before any action runs', async () => {

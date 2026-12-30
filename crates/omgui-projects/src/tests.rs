@@ -205,21 +205,46 @@ async fn tools_search_and_read_the_callers_project() {
     seen.dedup();
     assert_eq!(seen.len(), 4);
 
-    let t = turn(&a, "héllo wörld ✓ ".repeat(40).as_str(), "ok", 120);
+    let t = turn(&a, "héllo wörld ✓\n界😀 ok", "ok", 120);
     let whole = crate::tools::render_subtree(&a.with_dom(Dom::clone), t);
+    let head_prefix = format!("session a node {} (bytes ", t.0);
+    let head_suffix = format!(" of {})", whole.len());
     for max_bytes in [1, 7, 64, 0, 100_000] {
-        let (mut text, mut offset) = (String::new(), Some(0));
+        let (mut text, mut offset, mut ranges) = (String::new(), Some(0), Vec::new());
         while let Some(at) = offset {
             let out = tool(&env, "z", PROJECT_READ, json!({"session": "a", "node": t.0, "offset": at, "max_bytes": max_bytes})).await.unwrap();
             let (head, rest) = out.split_once('\n').unwrap();
-            assert!(head.ends_with(&format!(" of {})", whole.len())), "{head}");
+            let (start_str, end_str) = head
+                .strip_prefix(&head_prefix).unwrap_or_else(|| panic!("{head}"))
+                .strip_suffix(&head_suffix).unwrap_or_else(|| panic!("{head}"))
+                .split_once("..").unwrap_or_else(|| panic!("{head}"));
+            let (start, end) = (start_str.parse::<usize>().unwrap(), end_str.parse::<usize>().unwrap());
             let (page, next) = match rest.split_once("\n[more: call project_read with offset=") {
                 Some((page, more)) => (page, Some(more.trim_end_matches("]\n").parse::<usize>().unwrap())),
                 None => (rest, None),
             };
-            assert!(!page.is_empty() && page.len() <= crate::tools::page_size(max_bytes).max(4));
+            assert_eq!(start, at, "max_bytes {max_bytes}");
+            assert!(start < end && end <= whole.len(), "max_bytes {max_bytes}: {start}..{end}");
+            assert_eq!(page, &whole[start..end], "max_bytes {max_bytes}: {start}..{end}");
+            assert!(page.len() <= crate::tools::page_size(max_bytes).max(4), "max_bytes {max_bytes}: {}", page.len());
+            assert_eq!(next, (end < whole.len()).then_some(end), "max_bytes {max_bytes}: {start}..{end}");
+            ranges.push((start, end));
             text += page;
             offset = next;
+        }
+        match max_bytes {
+            1 => {
+                let lens: Vec<_> = ranges.iter().map(|(s, e)| e - s).collect();
+                assert!(lens.contains(&2) && lens.contains(&3) && lens.contains(&4), "{lens:?}");
+            }
+            64 => {
+                assert!(ranges.len() >= 2, "{ranges:?}");
+                for (s, e) in &ranges[..ranges.len() - 1] {
+                    assert!(whole[*s..*e].ends_with('\n'), "{s}..{e}");
+                }
+            }
+            0 | 100_000 => assert_eq!(ranges, [(0, whole.len())]),
+            _ => {}
         }
         assert_eq!(text, whole, "max_bytes {max_bytes}");
     }

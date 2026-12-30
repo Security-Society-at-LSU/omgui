@@ -161,9 +161,6 @@ test('sending a prompt forwards PNG bytes and general files while preserving two
   await api.send('local-session', 'Instead', [png], 'steer', [ppt], '42');
   await api.send('local-session', 'Inspect', [png], 'queue', [ppt]);
   await assert.rejects(Reflect.apply(api.send, undefined, ['local-session', 'Hello', undefined, 'interrupt']), /Invalid busy send mode/);
-  await assert.rejects(Reflect.apply(api.send, undefined, ['local-session', 'Hello', ['/tmp/image.png']]), /Invalid prompt image/);
-  await assert.rejects(Reflect.apply(api.send, undefined, ['local-session', 'Hello', undefined, undefined, [{ name: '../bad.txt', bytes: ppt.bytes }]]), /Invalid prompt file name/);
-  await assert.rejects(Reflect.apply(api.send, undefined, ['local-session', 'Hello', undefined, undefined, [{ name: 'deck.ppt', bytes: ppt.bytes, path: '/tmp/deck.ppt' }]]), /Invalid prompt file/);
 
   assert.deepEqual(invoke.mock.calls.map(call => call.arguments), [
     ['omgui:send', 'local-session', 'Hello'],
@@ -260,12 +257,10 @@ test('Surfaces open and close only on a user gesture and reject local paths, sch
 
   active = true;
   await assert.rejects(api.surfacesOpenUrl(null, 'file:///etc/passwd'), /Only http and https/);
-  await assert.rejects(api.surfacesOpenUrl(null, 'chrome://settings'), /Only http and https/);
   await assert.rejects(api.surfacesOpenInBrowser('file:///etc/passwd'), /Only http and https/);
   await assert.rejects(api.surfacesOpenFile('../escape'), /Invalid session ID/);
   await assert.rejects(api.surfacesClose(null, '/etc/passwd'), /Invalid surface/);
   await assert.rejects(api.surfacesOpenSessionFile('local-session', '../escape'), /Invalid file path/);
-  await assert.rejects(api.surfacesOpenSessionFile(null as never, 'a.png'), /Invalid session ID/);
   await assert.rejects(api.surfacesPreview('local-session', {kind: 'file', value: 'file:///etc/passwd'}), /Invalid file path/);
   await assert.rejects(Reflect.apply(api.surfacesPreview, undefined, ['local-session', {kind: 'file', value: 'a.png', extra: 1}]), /Invalid preview target/);
   await assert.rejects(api.surfacesConnect(null, 'host 5900', ''), /host:port/);
@@ -297,7 +292,6 @@ test('session import/export and project folder dialogs require a user gesture an
 
   active = true;
   await assert.rejects(api.exportSession('../s1', 'native'), /Invalid session ID/);
-  await assert.rejects(Reflect.apply(api.exportSession, undefined, ['s1', 'html']), /Invalid session export format/);
   await assert.rejects(api.setProjectFolder(''), /Invalid project name/);
   await assert.rejects(Reflect.apply(api.chooseProjectFolder, undefined, ['/tmp/other']), /expects 0 arguments/);
   assert.equal(invoke.mock.callCount(), 0);

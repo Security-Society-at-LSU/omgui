@@ -12,6 +12,8 @@ use tempfile::TempDir;
 
 use super::Application;
 
+pub const PAST_EVENT_BUFFER: usize = 300;
+
 pub type Feed = tokio::sync::broadcast::Receiver<AppEvent>;
 
 pub fn scripted(key: u8, adapter: ScriptedAdapter) -> (TempDir, Application, ScriptedAdapter) {

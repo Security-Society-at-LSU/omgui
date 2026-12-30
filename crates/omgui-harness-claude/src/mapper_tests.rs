@@ -77,24 +77,29 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
     };
     poll_once(&mut mapper);
     let before = sink.patches().len();
-    let line = "y".repeat(128);
-    for _ in 0..2049 {
-        file.write_all(line.as_bytes()).unwrap();
+    let half = limit / 2;
+    let step = 128;
+    let y = "y".repeat(half);
+    let chunks = [step, half - step, step, step, half - step];
+    for size in chunks {
+        file.write_all(&y.as_bytes()[..size]).unwrap();
         poll_once(&mut mapper);
     }
     poll_once(&mut mapper);
     let patches = sink.patches();
-    let mut appends = 0;
+    let mut appended = Vec::new();
     let mut replacements = 0;
     for patch in &patches[before..] {
         match &patch.op {
-            Op::Append { text } if text == &line => appends += 1,
-            Op::Set { name, value: Some(V::Str(text)) } if name == omgui_core_api::schema::TEXT && text.len() == limit / 2 => replacements += 1,
+            Op::Append { text } if text.bytes().all(|byte| byte == b'y') => appended.push(text.len()),
+            Op::Set { name, value: Some(V::Str(text)) } if name == omgui_core_api::schema::TEXT && text.len() == half => replacements += 1,
             other => panic!("unexpected shell patch {other:?}"),
         }
     }
-    assert_eq!((appends, replacements), (2047, 2));
-    assert!(appends * line.len() + replacements * (limit / 2) <= 2 * 2049 * line.len());
+    assert_eq!((appended.as_slice(), replacements), (&[half - step, step, half - step][..], 2));
+    let written: usize = chunks.iter().sum();
+    let appended_bytes: usize = appended.iter().sum();
+    assert!(appended_bytes + replacements * half <= 2 * written);
 }
 
 #[test]

@@ -104,6 +104,7 @@ func startTestServerTokens(t *testing.T, onControl func(*Peer), tokens *Tokens) 
 				t.Errorf("serve exited with error: %v", err)
 			}
 		case <-time.After(3 * time.Second):
+			t.Error("serve did not stop after its context was cancelled")
 		}
 	})
 	return ts

@@ -262,11 +262,18 @@ fn import_rejects_archives_over_the_limits() {
     entries.extend(names.iter().map(|n| (n.as_str(), [].as_slice())));
     assert_eq!(rejected_archive(&tmp, &store, write_archive(&entries)), Errc::Rejected);
 
-    let big = write_archive(&[
-        ("profile.toml", b"name = \"Big\"\nversion = 1\n"),
-        ("scripts/big.rhai", &vec![0u8; 60 * 1024 * 1024]),
-    ]);
-    assert_eq!(rejected_archive(&tmp, &store, big), Errc::Rejected);
+    let profile = b"name = \"Big\"\nversion = 1\n";
+    let advertising = |total: usize| {
+        let mut bytes = write_archive(&[("profile.toml", profile), ("scripts/big.rhai", b"small")]);
+        let entry = bytes.windows(4).rposition(|window| window == b"PK\x01\x02").unwrap();
+        let size = u32::try_from(total - profile.len()).unwrap();
+        bytes[entry + 24..entry + 28].copy_from_slice(&size.to_le_bytes());
+        bytes
+    };
+    let limit = 50 * 1024 * 1024;
+    assert_eq!(rejected_archive(&tmp, &store, advertising(limit + 1)), Errc::Rejected);
+    let at_limit = fixture_file(tmp.path().join("limit.omgui-profile"), advertising(limit));
+    assert_ne!(store.import(&at_limit).err().map(|error| error.code), Some(Errc::Rejected));
 }
 
 #[test]

@@ -351,24 +351,28 @@ test('read and display failures retry from no revision until the tile stops', as
     async generation => {
       attempts.push(generation);
       if (attempts.length === 2) throw new Error('offline');
-      return 0;
+      if (attempts.length === 5) throw new Error('offline again');
+      return 1;
     },
     async next => {
-      if (attempts.length > 2) throw new Error('decode failed');
+      if (attempts.length === 4) throw new Error('decode failed');
       return next ?? undefined;
     },
     error => errors.push(error),
   );
   await settled();
-  assert.deepEqual(attempts, [null, 0]);
+  assert.deepEqual(attempts, [null, 1]);
   t.mock.timers.tick(2_000);
   await settled();
-  assert.deepEqual(attempts, [null, 0, null]);
-  assert.deepEqual(errors.map(String), ['Error: offline', 'Error: decode failed']);
+  assert.deepEqual(attempts, [null, 1, null, 1]);
+  t.mock.timers.tick(2_000);
+  await settled();
+  assert.deepEqual(attempts, [null, 1, null, 1, null]);
+  assert.deepEqual(errors.map(String), ['Error: offline', 'Error: decode failed', 'Error: offline again']);
   stop();
   t.mock.timers.tick(2_000);
   await settled();
-  assert.equal(attempts.length, 3);
+  assert.equal(attempts.length, 5);
 });
 
 test('a pending frame blocks only its own reader and a stopped decode leaves the canvas untouched', async t => {
