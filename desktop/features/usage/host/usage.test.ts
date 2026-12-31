@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import {USAGE_REFRESH_MS} from '../shared/usage';
 import {usageRequests, type UsageReport} from '../shared/api';
-import type {DesktopHandle} from '../../../app/host/api';
+import {browserActions, type DesktopHandle} from '../../../app/host/api';
 import {registerUsage, type UsageNative} from './usage';
 
 const dataDir = '/fixture';
@@ -138,6 +138,22 @@ test('saved session usage reads the selected journal without probing account quo
     {cost: {value: null, partial: true}, tokens: {value: 0, partial: false}});
   assert.equal(reads, 1);
   await assert.rejects(invoke(1, usageRequests.sessionUsage.channel, '../outside'), /Invalid session ID/);
+});
+
+test('a browser reads usage but cannot redeem a reset', async () => {
+  const unexpected = () => assert.fail('usage reads have no desktop effect');
+  const actions = browserActions(() => ({}) as BrowserWindow, unexpected, unexpected);
+  const session = {cost: {value: null, partial: true}, tokens: {value: 5, partial: false}};
+  registerUsage(actions.share, {
+    usageReport: async () => JSON.stringify(redeemable),
+    sessionUsage: async () => JSON.stringify(session),
+    usageRedeemReset: async () => assert.fail('a browser must not redeem'),
+  }, dataDir);
+  assert.deepEqual(await actions.invoke({}, usageRequests.sessionUsage.channel, ['session-1']), session);
+  const report = await actions.invoke({}, usageRequests.usageReport.channel, ['live', true]) as UsageReport;
+  const ticket = report.providers[0].accounts[0].resetTarget;
+  assert.ok(ticket);
+  await assert.rejects(actions.invoke({}, usageRequests.usageRedeemReset.channel, [ticket]), /requires the desktop app/);
 });
 
 test('a stale or invalid credential report has no ticket; an expired ticket cannot spend', async () => {

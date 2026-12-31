@@ -67,11 +67,13 @@ function resume(path: string) {
   return {paths, mutants, files: new Map<string, Buffer>(), state};
 }
 
-try {
+async function run() {
   const path = join(scratch, 'resume.json');
   const {paths, mutants, files, state} = existsSync(path) ? resume(path) : prepare();
-  exercise(root, join(scratch, 'repo'), paths, files, mutants, state, budget, Number(deadline));
+  await exercise(root, join(scratch, 'repo'), paths, files, mutants, state, budget, Number(deadline));
   process.send!({...state, done: true});
-} catch (error) {
-  process.send!({error: error instanceof Error ? error.message : String(error)});
 }
+
+void run().catch((error: unknown) => {
+  process.send!({error: error instanceof Error ? error.message : String(error)});
+});

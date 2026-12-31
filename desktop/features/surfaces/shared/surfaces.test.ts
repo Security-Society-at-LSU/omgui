@@ -50,7 +50,10 @@ test('frames carry a picture with its type, or only a problem', () => {
     {generation: 4, width: 2, height: 1, mime: 'image/png', data, problem: null});
   assert.deepEqual(parseSurfaceFrame({generation: 5, width: 0, height: 0, mime: '', data: null, problem: 'The surface closed'}),
     {generation: 5, width: 0, height: 0, mime: '', data: null, problem: 'The surface closed'});
+  assert.deepEqual(parseSurfaceFrame({generation: 5, width: 0, height: 0, mime: '', problem: null}),
+    {generation: 5, width: 0, height: 0, mime: '', data: null, problem: null});
   assert.equal(parseSurfaceFrame(null), null);
+  assert.throws(() => parseSurfaceFrame({generation: 1, width: 0, height: 0, mime: '', data: 'text', problem: null}));
   assert.throws(() => parseSurfaceFrame({generation: 1, width: 1, height: 1, mime: 'image/svg+xml', data, problem: null}));
   assert.throws(() => parseSurfaceFrame({generation: 1, width: 1, height: 1, mime: 'image/png', data: null, problem: null}));
   assert.throws(() => parseSurfaceFrame({generation: 1, width: 1, height: 1, mime: '', data, problem: null}));

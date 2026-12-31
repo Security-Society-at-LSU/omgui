@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseTranscript} from './api';
+import {isLatestNotice, parseTranscript} from './api';
 
 test('transcript files retain safe display metadata without exposing host paths or raw bytes', () => {
   const safe = { name: 'deck.ppt', kind: 'Legacy PowerPoint (.ppt)', bytes: 128 };
@@ -14,6 +14,16 @@ test('transcript files retain safe display metadata without exposing host paths 
     ...transcript,
     messages: [{ id: '1', role: 'user', text: '', files: [{ name: '../escape.txt', kind: 'Text file', bytes: 10 }] }],
   })), /Invalid transcript file/);
+});
+
+test('only a trailing IRC message is the latest notice', () => {
+  const {messages} = parseTranscript(JSON.stringify({
+    status: '', working: false, decisions: [],
+    messages: ['irc', 'assistant', 'irc'].map((role, index) => ({id: String(index), role, text: ''})),
+  }));
+  assert.equal(isLatestNotice(messages, 2), true);
+  assert.equal(isLatestNotice(messages, 0), false);
+  assert.equal(isLatestNotice(messages.slice(0, 2), 1), false);
 });
 
 test('projects transcript data and rejects malformed messages or status', () => {

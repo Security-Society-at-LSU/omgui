@@ -13,7 +13,7 @@ import type {Mutant} from './discover.ts';
 import {mutate} from './index.ts';
 import type {Progress} from './index.ts';
 import {goPrewarmFiles, precompile, precompilePlan, runtimeArchive} from './precompile.ts';
-import {canReuse, fitsBaseline, orderMutants, parseDepInfo, rustDocPackages} from './run.ts';
+import {canReuse, exercise, fitsBaseline, orderMutants, parseDepInfo, rustDocPackages} from './run.ts';
 
 const input = 'desktop/app/compare.ts';
 const unit = 'desktop/app/compare.test.ts';
@@ -265,6 +265,35 @@ test('a stuck baseline is bounded', async t => {
   assert.equal(bounded.results[0].status, 'timeout');
   assert.match(bounded.violations[0], /Baseline timed out \(infrastructure failure\)/);
   assert.ok(bounded.durationMs < 5000);
+});
+
+test('each progress report is delivered before the worker blocks on the next step', async t => {
+  const names = ['a', 'b', 'c'].map(name => `desktop/app/${name}.ts`);
+  const {root} = repository(t, Object.fromEntries(names.map(file => [file, 'export const flag = true;'])));
+  const mutants = names.map((file): Mutant => ({key: file, file, line: 1, start: 20, end: 24, replacement: 'false'}));
+  const state: Progress = {mergeBase: '', total: 3, reasons: [], violations: [], results: [], files: [], baselines: []};
+  const delivered: number[] = [];
+  const {send} = process;
+  let pending = 0;
+  let overlapping = 0;
+  process.send = (message, _handle, _options, callback) => {
+    if (pending++) overlapping++;
+    const {results} = message as Progress;
+    const settled = results.length;
+    setImmediate(() => {
+      pending--;
+      delivered.push(settled);
+      callback?.(null);
+    });
+    return true;
+  };
+  t.after(() => {process.send = send;});
+  await exercise(root, join(root, 'work'), names, new Map(names.map(file => [file, readFileSync(join(root, file))])), mutants,
+    state, {prCount: 3, fileCount: 1, prMs: 60000, fileMs: 30000}, Date.now() + 60000);
+  assert.deepEqual(state.results.map(row => row.status), ['unexercised', 'unexercised', 'unexercised']);
+  assert.equal(overlapping, 0);
+  assert.equal(pending, 0);
+  assert.equal(delivered.at(-1), 3);
 });
 
 test('a hanging mutant counts as killed only at its own limit and the next sample reuses the clean sandbox and target', async t => {

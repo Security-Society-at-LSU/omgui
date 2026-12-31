@@ -36,7 +36,7 @@ test('theme IPC accepts IDs and scoped token edits, never paths or invalid actio
   assert.throws(() => parse([{target, command: {kind:'override',key:'color',value:'red'}}]));
   assert.throws(() => themeRequests.themeRead.parse(['/tmp/data']));
   const command = {kind: 'override', key: 'style.tile.tab.hover.bg', value: null};
-  assert.throws(() => parse([{command}]));
+  assert.throws(() => parse([{command}]), /Invalid theme target/);
   assert.throws(() => parse([{target: {...target, profileSlug: '../other'}, command}]));
   assert.throws(() => parse([{target: {...target, revision: ''}, command}]));
   assert.deepEqual(parse([{target, command}]), [{target, command}]);

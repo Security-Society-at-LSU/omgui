@@ -18,6 +18,16 @@ test('a host key answer names one live question and exactly trust or reject', ()
   }
 });
 
+test('an incomplete host form reaches the host, which names the missing field', () => {
+  const add = (form: unknown) => toolsRequests.toolsAddHost.parse([form]);
+  const blank = {alias: '', hostname: '', user: '', port: ''};
+  assert.deepEqual(add(blank), [blank]);
+  for (const field of ['alias', 'hostname', 'user', 'port']) {
+    assert.throws(() => add({...blank, [field]: 22}), TypeError);
+    assert.throws(() => add({...blank, [field]: 'a\0b'}), TypeError);
+  }
+});
+
 test('host limits reject invalid grants before a confirmation and count UTF-8 bytes', () => {
   const save = (allowedPaths: unknown[]) => toolsRequests.toolsSaveLimits.parse(['build', {
     readOnly: true, commands: false, autoApprove: false, allowedPaths,
