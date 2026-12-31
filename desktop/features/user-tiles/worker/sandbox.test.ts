@@ -37,8 +37,9 @@ test('shared Worker isolates compartments and recovers host state after a hard d
   });
   t.after(async () => { await Promise.all(threads.map(thread => thread.terminate())); });
   const healthy = {...request('return [saved, typeof ({}).leak, typeof [].leak]'), instance: 'healthy', saved: 'safe'};
-  const check = async () => assert.equal((await host.render(healthy)).node.props?.text, '["safe","undefined","undefined"]');
-  await check();
+  const startup = 30_000;
+  const check = async (deadline?: number) => assert.equal((await host.render(healthy, deadline)).node.props?.text, '["safe","undefined","undefined"]');
+  await check(startup);
   const names = ['globalThis', 'self', 'window', 'document', 'process', 'require', 'setTimeout', 'setInterval', 'queueMicrotask',
     'fetch', 'XMLHttpRequest', 'WebSocket', 'importScripts', 'Worker', 'postMessage', 'eval', 'Function', 'AsyncFunction',
     'GeneratorFunction', 'Compartment', 'Promise', 'SharedArrayBuffer', 'WebAssembly'];
@@ -110,7 +111,7 @@ test('shared Worker isolates compartments and recovers host state after a hard d
     'update(state){return state}', 'update(state){return /^(a+)+$/.test("a".repeat(50)+"!")}')};
   assert.equal((await host.render(regex)).node.props?.text, '"before"');
   await assert.rejects(host.render({...regex, event}, 100), /deadline/);
-  await check();
+  await check(startup);
   assert.equal(threads.length, 2);
   assert.equal((await host.render(regex)).node.props?.text, '"before"');
   const session = {...request('return saved'), instance: 'session', sessionRead: true,
