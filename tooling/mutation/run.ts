@@ -443,7 +443,7 @@ export async function exercise(root: string, work: string, paths: string[], file
     for (const mutant of mutants) reports.get(mutant.file)!.total++;
     state.files = [...reports.values()];
   }
-  void send(state);
+  await send(state);
   if (!mutants.length) return;
   if (fresh) sandbox(root, work, paths);
   const completed = new Set(state.results.map(row => row.key));
@@ -476,7 +476,7 @@ export async function exercise(root: string, work: string, paths: string[], file
     for (const suite of stages) {
       if (suite.compiledFile) attempt.check = suite.checks[0];
       state.active = {attempt, since, deadline: until, phase: 'baseline'};
-      void send(state);
+      await send(state);
       if (!status && suite.compiledFile?.() === false) continue;
       for (const check of suite.checks) if (!report.checks.includes(check)) report.checks.push(check);
       const id = JSON.stringify([language(file), language(file) === 'go' ? file : suite.docKey, ...suite.checks]);
@@ -506,7 +506,7 @@ export async function exercise(root: string, work: string, paths: string[], file
         }
         state.active.phase = limit < until ? 'mutant' : 'tail';
         state.active.deadline = Math.min(limit, until);
-        void send(state);
+        await send(state);
         outcome = suite.run(false);
         const elapsed = Date.now() - before;
         runMs += elapsed;
@@ -521,7 +521,7 @@ export async function exercise(root: string, work: string, paths: string[], file
     if (!status) {
       if (!report.checks.length) state.results.push({file, key, line, status: 'inactive', durationMs: 0});
       state.active = undefined;
-      void send(state);
+      await send(state);
       continue;
     }
     const durationMs = Date.now() - since;
@@ -537,6 +537,6 @@ export async function exercise(root: string, work: string, paths: string[], file
       if (next > index + 1) order.splice(index + 1, 0, ...order.splice(next, 1));
     }
     state.active = undefined;
-    void send(state);
+    await send(state);
   }
 }
