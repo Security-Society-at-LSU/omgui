@@ -757,4 +757,31 @@ mod tests {
         assert_closed("cancelled");
         app.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn an_open_child_is_live_during_its_turn_and_idle_after_it() {
+        use omgui_core_api::ElementKind;
+        use omgui_session_view::session_activity::AgentPresence;
+
+        let (_dir, app, _state) = mock_app();
+        for id in ["parent", "child"] { launch(&app, id).await.unwrap(); }
+        let [parent, child] = ["parent", "child"].map(|id| app.library().live(id).unwrap().writer);
+        let root = |writer: &omgui_bus::SessionWriter| writer.with_dom(|dom| dom.root().unwrap().id);
+        parent.commit(Draft::insert(root(&parent), ElementKind::Job, [
+            (attr::KIND, "subagent"), (attr::ID, "child"), (attr::SESSION, "child"),
+            (attr::DELEGATED_ACCESS, "ask"), (attr::STATUS, "done"),
+        ], "")).unwrap();
+        let agents = || app.session_activity("parent").unwrap().agents.iter()
+            .map(|agent| (agent.presence, agent.can_detach)).collect::<Vec<_>>();
+        assert_eq!(agents(), [(AgentPresence::Idle, false)]);
+        for (name, value) in [(attr::PARENT_SESSION, "parent"), (attr::DELEGATED_ACCESS, "ask")] {
+            child.commit(Draft::set(root(&child), name, value)).unwrap();
+        }
+        assert_eq!(agents(), [(AgentPresence::Idle, true)]);
+        let turn = child.commit(Draft::insert(root(&child), ElementKind::Turn, [(attr::STATUS, "running")], "")).unwrap().node;
+        assert_eq!(agents(), [(AgentPresence::Live, true)]);
+        child.commit(Draft::set(turn, attr::STATUS, "done")).unwrap();
+        assert_eq!(agents(), [(AgentPresence::Idle, true)]);
+        app.shutdown().await.unwrap();
+    }
 }

@@ -408,6 +408,7 @@ impl<'a> Fixture<'a> {
         let text = field(line, "content").or_else(|| field(line, "text")).unwrap_or_default();
         match text {
             "/clear" => {
+                self.native_id = "99999999-2222-4333-8444-555555555555";
                 emit(r#"{"type":"system","subtype":"init","session_id":"99999999-2222-4333-8444-555555555555","model":"reset-init-model","permissionMode":"plan"}"#);
                 emit(format_args!(r#"{{"type":"result","subtype":"success","is_error":false,"local_command":"clear","session_id":"99999999-2222-4333-8444-555555555555","user_message_uuid":"{uuid}"}}"#));
             }
@@ -417,6 +418,13 @@ impl<'a> Fixture<'a> {
                 self.native_init();
             }
             text if text.starts_with("rollback fixture") => self.rollback(line, uuid)?,
+            "report usage" => {
+                let id = setting("USAGE_MESSAGE");
+                emit(CC_INIT);
+                emit(format_args!(r#"{{"type":"stream_event","parent_tool_use_id":null,"session_id":"cc-fake","event":{{"type":"message_start","message":{{"id":"{id}","model":"fake-model","usage":{{"input_tokens":11,"output_tokens":7}}}}}}}}"#));
+                emit(r#"{"type":"stream_event","parent_tool_use_id":null,"session_id":"cc-fake","event":{"type":"message_stop"}}"#);
+                emit(CC_SUCCESS);
+            }
             "native title fixture" => {
                 emit(CC_INIT);
                 emit(r#"{"type":"system","subtype":"session_title_changed","session_id":"cc-fake","title":"Claude title"}"#);

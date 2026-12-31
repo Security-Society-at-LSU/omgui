@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow} from 'electron';
 import type {Request} from '../../../app/shared/request';
-import type {DesktopHandle} from '../../../app/host/api';
+import {browserActions, type DesktopHandle} from '../../../app/host/api';
+import {projectsRequests} from '../shared/api';
 import {registerProjects, type ProjectsNative} from './projects';
 
 function createHarness(chooseFolder: (window: BrowserWindow) => Promise<string | null>) {
@@ -68,4 +69,34 @@ test('registerProjects keeps chosen dialog folder and redeems one-use window-bou
     async () => harness.call('omgui:createProject', windowA, {name: 'Orchard2', folder: '/etc', instructions: ''}),
     /Invalid new project input/,
   );
+});
+
+test('a browser reads and edits projects but cannot choose host folders', async () => {
+  const unexpected = () => assert.fail('no desktop effect or host folder access is expected');
+  const actions = browserActions(() => ({}) as BrowserWindow, unexpected, unexpected);
+  const summary = {name: 'Orchard', cwd: '/work/orchard', sessions: 1, lastActive: 5};
+  const revision = 'a'.repeat(64);
+  const overview = {name: 'Orchard', cwd: '/work/orchard', revision, instructions: '', pinned: [], digestModel: null, sessions: []};
+  registerProjects(actions.share, {
+    listProjects: async () => JSON.stringify([summary]),
+    projectSessionFolder: async () => ({folder: '/work/orchard', available: true}),
+    projectOverview: async () => JSON.stringify(overview),
+    createProject: unexpected,
+    setProjectFolder: unexpected,
+    saveProjectSettings: async (_dataDir, _project, input) => JSON.stringify({...overview, ...JSON.parse(input)}),
+    setProjectSessionIncluded: async (_dataDir, _sessionId, included) => included,
+  }, '/data', unexpected);
+  const invoke = (request: {channel: string}, ...args: unknown[]) => actions.invoke({}, request.channel, args);
+
+  assert.deepEqual(await invoke(projectsRequests.listProjects), [summary]);
+  assert.deepEqual(await invoke(projectsRequests.projectWorkspace, 'Orchard'), {folder: '/work/orchard', available: true});
+  assert.deepEqual(await invoke(projectsRequests.projectOverview, 'Orchard'), overview);
+  const edit = {revision, instructions: 'Keep clean', pinned: [], digestModel: null};
+  assert.deepEqual(await invoke(projectsRequests.saveProjectSettings, 'Orchard', edit), {...overview, ...edit});
+  assert.equal(await invoke(projectsRequests.setProjectSessionIncluded, 's-1', true), true);
+
+  const project = {name: 'Orchard', token: '0'.repeat(32), instructions: ''};
+  await assert.rejects(invoke(projectsRequests.chooseProjectFolder), /requires the desktop app/);
+  await assert.rejects(invoke(projectsRequests.createProject, project), /requires the desktop app/);
+  await assert.rejects(invoke(projectsRequests.setProjectFolder, 'Orchard'), /requires the desktop app/);
 });

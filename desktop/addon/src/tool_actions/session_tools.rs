@@ -254,6 +254,26 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_tool_runtime_closes_every_sessions_tools() {
+        use crate::tool_actions::tools::Runtime;
+        use omgui_bus_api::NodeKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([6; 32]), "node".into()).unwrap());
+        let runtime = Runtime::default();
+        let scopes = ["one", "two"].map(|session| ToolScope {
+            app: app.clone(), session: session.into(), harness: "omp".into(), project: None,
+            policy: ProjectTools::default(), closed: runtime.session_tools.child_token(),
+        });
+        let allowed = || scopes.each_ref().map(|scope| {
+            scope.allows(Some(&CallCtx { session_id: scope.session.clone(), ..CallCtx::default() }))
+        });
+        assert_eq!(allowed(), [true, true]);
+        drop(runtime);
+        assert_eq!(allowed(), [false, false]);
+    }
+
+    #[test]
     fn disabled_names_remove_host_tools_by_their_harness_name() {
         let mut tools = vec![spec("remote_bash"), spec("remote_file"), spec("git__push")];
         retain_allowed(&mut tools, &["remote_bash".to_owned()]);

@@ -173,6 +173,15 @@ mod tests {
         assert!(delegated.approval_mode.is_none() && delegated.approval_selection.is_none());
     }
 
+    #[test]
+    fn launches_report_usage_only_while_the_setting_is_on() {
+        let (_dir, app) = app();
+        for on in [true, false] {
+            app.config().edit(|saved| saved.report_usage = on).unwrap();
+            assert_eq!(app.session_config(OMP, SessionConfig::default(), None).report_usage, on);
+        }
+    }
+
     #[tokio::test]
     async fn project_context_reads_current_settings_without_replacing_caller_context_or_sharing_with_children() {
         let (dir, app) = app();
