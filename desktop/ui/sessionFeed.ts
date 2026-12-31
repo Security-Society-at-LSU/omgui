@@ -1,4 +1,4 @@
-import {createContext, useCallback, useContext, useSyncExternalStore} from 'react';
+import {createContext, useContext, useMemo, useSyncExternalStore} from 'react';
 import {type SessionChanges} from '../app/shared/api';
 
 export type SessionInvalidation = Pick<SessionChanges, 'resync' | 'changed' | 'removed' | 'deltas'>;
@@ -15,10 +15,18 @@ interface SessionReads {
 export const SessionFeed = createContext<SessionReads | null>(null);
 export const useSessionChanges = () => useContext(SessionFeed)!.subscribe;
 
+export function revisionSource(feed: SessionReads | null, id: string | null) {
+  if (!id || !feed) return {subscribe: () => () => {}, read: () => undefined};
+  const {operations} = feed;
+  return {
+    subscribe: (notify: () => void) => operations.subscribe(id, notify),
+    read: () => operations.get(id)?.revision,
+  };
+}
+
 export function useSessionRevision(id: string | null) {
   const feed = useContext(SessionFeed);
-  const subscribe = useCallback((notify: () => void) => id && feed ? feed.operations.subscribe(id, notify) : () => {}, [feed, id]);
-  const read = () => id && feed ? feed.operations.get(id)?.revision : undefined;
+  const {subscribe, read} = useMemo(() => revisionSource(feed, id), [feed, id]);
   return useSyncExternalStore(subscribe, read, read);
 }
 

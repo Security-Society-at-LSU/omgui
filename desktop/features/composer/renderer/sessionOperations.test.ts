@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {SessionFeed, useSessionRevision} from '../../../ui/sessionFeed';
+import {revisionSource, SessionFeed, useSessionRevision} from '../../../ui/sessionFeed';
 import type {DeliveryOutcome, SendOutcome} from '../../../app/shared/api';
 import {emptyDraft} from './promptDraft';
 import {createSessionOperations} from './sessionOperations';
@@ -262,11 +262,16 @@ test('session revision readers follow their own session and skip an inactive sel
   const render = (id: string | null) => renderToStaticMarkup(createElement(SessionFeed, {value: feed}, createElement(Revision, {id})));
   store.invalidate('a');
   assert.equal(render(null), '0');
+  assert.equal(renderToStaticMarkup(createElement(Revision, {id: 'a'})), '0');
   assert.deepEqual(reads, []);
   assert.equal(render('b'), '0');
   assert.equal(render('a'), '1');
   const revisions: (number | undefined)[] = [];
-  const stop = store.subscribe('a', () => revisions.push(store.get('a')?.revision));
+  const {subscribe, read} = revisionSource(feed, 'a');
+  const stop = subscribe(() => revisions.push(read()));
+  for (const inactive of [revisionSource(feed, null), revisionSource(null, 'a')]) {
+    inactive.subscribe(() => assert.fail('an inactive reader has nothing to follow'));
+  }
   store.invalidate('b');
   store.invalidate('a');
   stop();

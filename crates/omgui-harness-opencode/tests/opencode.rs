@@ -1,4 +1,5 @@
 use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +21,10 @@ struct Fake {
 }
 
 async fn serve() -> (String, tokio::task::JoinHandle<()>, mpsc::Sender<String>, mpsc::UnboundedReceiver<(String, Value)>) {
+    serve_with(StatusCode::OK).await
+}
+
+async fn serve_with(providers_status: StatusCode) -> (String, tokio::task::JoinHandle<()>, mpsc::Sender<String>, mpsc::UnboundedReceiver<(String, Value)>) {
     async fn events(State(fake): State<Fake>) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>> {
         let stream = fake.events.lock().unwrap().take();
         Sse::new(futures::stream::unfold(stream, |mut stream| async move {
@@ -40,7 +45,7 @@ async fn serve() -> (String, tokio::task::JoinHandle<()>, mpsc::Sender<String>, 
     let (requests_tx, requests) = mpsc::unbounded_channel();
     let router = Router::new()
         .route("/global/health", get(|| async { Json(json!({"healthy": true, "version": "1.4.2"})) }))
-        .route("/config/providers", get(move || async move { Json(providers) }))
+        .route("/config/providers", get(move || async move { (providers_status, Json(providers)) }))
         .route("/event", get(events))
         .route("/session/ses_1", get(|| async { Json(json!({"id": "ses_1"})) }))
         .route("/{*path}", post(record))
@@ -178,6 +183,53 @@ async fn a_session_prompts_answers_and_aborts_against_a_fake_server() {
     assert_eq!(session.state(), SessionState::Closed);
     session.shutdown().await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn usage_is_reported_only_when_the_server_shares_its_provider_settings() {
+    const TEST: &str = "usage_is_reported_only_when_the_server_shares_its_provider_settings";
+    const AGENT: &str = "OMGUI_OPENCODE_USAGE_TEST_AGENT";
+    let Some(agent) = std::env::var_os(AGENT) else {
+        let agent = tempfile::tempdir().unwrap();
+        std::fs::create_dir(agent.path().join("tokenmunchers")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(AGENT, agent.path()).env("PI_CODING_AGENT_DIR", agent.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let log = std::fs::read_to_string(agent.path().join("tokenmunchers/external-usage.jsonl")).unwrap();
+        let reported: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let calls: Vec<_> = reported.iter().map(|line| (&line["id"], &line["model"], &line["input_tokens"])).collect();
+        assert_eq!(calls, [(&json!("opencode:shared"), &json!("claude-haiku"), &json!(10))]);
+        return;
+    };
+    let log = std::path::PathBuf::from(agent).join("tokenmunchers/external-usage.jsonl");
+    for (step, status) in [("refused", StatusCode::INTERNAL_SERVER_ERROR), ("shared", StatusCode::OK)] {
+        let (base, server, events, mut requests) = serve_with(status).await;
+        let config = SessionConfig { session_id: "app_1".into(), cwd: "/work".into(), report_usage: true, ..SessionConfig::default() };
+        let session = OpenCodeAdapter::new(base).start(config, Arc::new(MemorySink::new())).await.unwrap();
+        session.send(Prompt { text: "hello".into(), ..Prompt::default() }).await.unwrap();
+        let sent = loop {
+            let (path, body) = requests.recv().await.unwrap();
+            if path.ends_with("prompt_async") { break body; }
+        };
+        for event in [
+            json!({"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"msg_a","sessionID":"ses_1","role":"assistant",
+                "parentID":sent["messageID"],"providerID":"anthropic","modelID":"claude-haiku","time":{"created":101}}}}),
+            json!({"type":"message.part.updated","properties":{"sessionID":"ses_1","part":{"id":step,"sessionID":"ses_1","messageID":"msg_a",
+                "type":"step-finish","tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}}),
+            json!({"type":"session.idle","properties":{"sessionID":"ses_1"}}),
+        ] {
+            events.send(event.to_string()).await.unwrap();
+        }
+        session.wait_idle().await.unwrap();
+        session.shutdown().await.unwrap();
+        server.abort();
+    }
+    let lines = || std::fs::read_to_string(&log).unwrap_or_default();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !lines().ends_with('\n') { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.expect("usage is reported");
 }
 
 mod owned_server {

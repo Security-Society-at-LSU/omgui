@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {mock, test} from 'node:test';
 import type {BrowserWindow, MessageBoxOptions, MessageBoxReturnValue} from 'electron';
-import {watchMainRenderer} from '../../../app/host/api';
+import {browserActions, watchMainRenderer, type DesktopHandle} from '../../../app/host/api';
 import type {Request} from '../../../app/shared/request';
-import type {ProfileButton} from '../shared/api';
+import {profilesRequests, type ProfileButton} from '../shared/api';
 import {registerProfiles, shownShellCommand, type ButtonPlanOptions, type ProfileDialogs, type ProfilesNative} from './profiles';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -35,6 +35,7 @@ function setup(
   dialogs: Partial<ProfileDialogs> = {},
   openPath = async (_folder: string) => '',
   plans: ButtonPlanOptions = {},
+  share?: DesktopHandle,
 ) {
   const handlers = new Map<string, Handler>();
   const complete: ProfilesNative = {
@@ -55,9 +56,9 @@ function setup(
     profilesFinishButton: async () => {},
     ...native,
   };
-  const profiles = registerProfiles(<Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
+  const profiles = registerProfiles(share ?? (<Args extends unknown[]>(request: Request<Args>, run: (window: BrowserWindow, ...args: Args) => Promise<unknown>) => {
     handlers.set(request.channel, async (sender, ...args) => run(sender, ...request.parse(args)));
-  }, complete, '/data', openPath, {
+  }), complete, '/data', openPath, {
     showSaveDialog: async () => ({canceled: true, filePath: ''}),
     showOpenDialog: async () => ({canceled: true, filePaths: []}),
     showMessageBox: async () => ({response: 0, checkboxChecked: false}),
@@ -498,4 +499,25 @@ test('shell confirmation shows hidden characters and refuses commands too long t
   assert.equal(shownShellCommand('a\u200Bb\u2028c'), 'a\\u{200B}b\\u{2028}c');
   assert.equal(shownShellCommand('x'.repeat(2001)), null);
   assert.equal(shownShellCommand(Array(21).fill('ls').join('\n')), null);
+});
+
+test('a browser reads profiles but cannot switch them, run buttons or reach profile files', async () => {
+  const changes: unknown[] = [];
+  const actions = browserActions(() => window, () => assert.fail('a browser must not switch profiles'),
+    (change, result) => {changes.push([change, result]);});
+  const unexpected = () => assert.fail('a browser must not reach desktop-only profile actions');
+  setup({
+    profilesSwitch: unexpected, profilesDelete: unexpected, profilesSaveButton: unexpected,
+    profilesPrepareButton: unexpected, profilesRunButtonShell: unexpected, profilesImport: unexpected,
+  }, {}, unexpected, {}, actions.share);
+  assert.deepEqual(await actions.invoke({}, profilesRequests.profilesSnapshot.channel, []), snapshot);
+  assert.deepEqual(changes, [['snapshotProfile', snapshot]]);
+  for (const [request, ...args] of [
+    [profilesRequests.profilesSwitch, 'work'], [profilesRequests.profilesDelete, 'work'],
+    [profilesRequests.profilesSaveButton, {previousId: null, button, bars: []}],
+    [profilesRequests.profilesPrepareButton, 'work', 'run', {}], [profilesRequests.profilesRunButtonShell, 'plan-1', 0],
+    [profilesRequests.profilesOpenFolder], [profilesRequests.profilesImport],
+  ] as const) {
+    await assert.rejects(actions.invoke({}, request.channel, args), /requires the desktop app/, request.channel);
+  }
 });

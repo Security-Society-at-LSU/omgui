@@ -618,6 +618,50 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
 }
 
 #[tokio::test]
+async fn claude_rewound_to_the_start_answers_the_next_prompt_in_its_fresh_session() {
+    let (files, sink, session) = rollback_fixture(&[]).await;
+    let source = sink.inner.dom();
+    let first = source.iter().find(|node| node.is_user_message()).unwrap();
+    confirm_rewind(&*session, &sink, &source, 0, first).await;
+    tokio::time::timeout(Duration::from_secs(10), send_and_wait(&*session, "rollback fixture again")).await
+        .expect("the fresh session finishes its turn");
+    assert_eq!(messages(&sink.inner.dom()).last(), Some(&"Said."));
+    let sent = files.finish(&*session).await;
+    assert_eq!(sent.iter().rfind(|frame| frame["type"] == "user").unwrap()["session_id"], "99999999-2222-4333-8444-555555555555");
+}
+
+#[tokio::test]
+async fn claude_reports_usage_unless_tokenmunchers_already_routes_the_session() {
+    const TEST: &str = "claude_reports_usage_unless_tokenmunchers_already_routes_the_session";
+    const AGENT: &str = "OMGUI_CLAUDE_USAGE_TEST_AGENT";
+    let Some(agent) = std::env::var_os(AGENT) else {
+        let agent = tempfile::tempdir().unwrap();
+        std::fs::create_dir(agent.path().join("tokenmunchers")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(AGENT, agent.path()).env("PI_CODING_AGENT_DIR", agent.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let log = std::fs::read_to_string(agent.path().join("tokenmunchers/external-usage.jsonl")).unwrap();
+        let reported: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let calls: Vec<_> = reported.iter().map(|line| (&line["id"], &line["input_tokens"], &line["output_tokens"])).collect();
+        assert_eq!(calls, [(&json!("claude-code:direct"), &json!(11), &json!(7))]);
+        return;
+    };
+    let log = std::path::PathBuf::from(agent).join("tokenmunchers/external-usage.jsonl");
+    for (message, url) in [("routed", "http://127.0.0.1:1/_tm/anthropic"), ("direct", "http://127.0.0.1:1")] {
+        let env = [("USAGE_MESSAGE", message), ("ANTHROPIC_BASE_URL", url), ("CLAUDE_CONFIG_DIR", "fixture-config")];
+        let (_files, mut config) = Files::setup(&env);
+        config.report_usage = true;
+        let (_sink, session) = start(config).await;
+        send_and_wait(&*session, "report usage").await;
+        session.shutdown().await.unwrap();
+    }
+    let lines = || std::fs::read_to_string(&log).unwrap_or_default();
+    tokio::time::timeout(Duration::from_secs(10), poll_until(10, || lines().ends_with('\n'))).await.expect("usage is reported");
+}
+
+#[tokio::test]
 async fn claude_records_only_a_correlated_ack_and_keeps_projection_writes_after_the_receipt() {
     for outcome in ["declined", "wrong-target", "lost", "journal-failed"] {
         let (_files, sink, session) = rollback_fixture(&[("REWIND_ACK", outcome)]).await;
