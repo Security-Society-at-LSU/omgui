@@ -22,7 +22,7 @@ export interface Progress {
   results: Result[];
   files: FileReport[];
   baselines: [string, Outcome, number][];
-  active?: {attempt: Attempt; since: number; deadline: number; phase: 'baseline' | 'mutant' | 'tail'};
+  active?: {attempt: Attempt; since: number; deadline: number; phase: 'setup' | 'baseline' | 'mutant' | 'tail'};
   done?: boolean;
   error?: string;
 }
@@ -95,6 +95,12 @@ export async function mutate(root: string, base: string, budget: Budget = limits
         break;
       }
       const {attempt, since, phase} = active;
+      if (phase === 'setup') {
+        violations.push('Shared Rust baseline timed out (infrastructure failure)');
+        delete state.active;
+        writeFileSync(join(scratch, 'resume.json'), JSON.stringify(state));
+        continue;
+      }
       const durationMs = Date.now() - since;
       const file = files.find(row => row.file === attempt.file)!;
       const status = phase === 'mutant' ? 'killed' : phase === 'tail' ? 'truncated' : 'timeout';

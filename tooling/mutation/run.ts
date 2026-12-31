@@ -1,5 +1,5 @@
 import {execFileSync, spawnSync} from 'node:child_process';
-import {constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
+import {constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {basename, dirname, extname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {discover, select} from '../verification/catalog.ts';
@@ -21,6 +21,7 @@ interface Suite {
   costMs: number;
   unmeasuredMutant?: boolean;
   docKey?: string;
+  alone?: Suite;
   compiledFile?(): boolean;
   run(baseline: boolean): Outcome;
 }
@@ -40,6 +41,13 @@ export function parseDepInfo(text: string, normalize: (path: string) => string |
   }
 }
 
+const shared = 'shared';
+
+export interface PrecompiledBuild {
+  featureSets: Record<string, string[]>;
+  packages: string[];
+}
+
 export interface RustTarget {
   packages: string[] | 'all';
   netd?: boolean;
@@ -52,18 +60,25 @@ export interface CargoDocInfo {
 }
 
 const libraryKinds = new Set(['lib', 'rlib', 'cdylib', 'dylib', 'staticlib', 'proc-macro']);
+const docComment = /(?:^|[{}()\[\],;])[^\S\n]*(?:\/\/[/!]|\/\*[*!])|#!?\[[^\]]*\bdoc\s*=/m;
+
+function documented(manifest: string) {
+  const dir = dirname(manifest);
+  return readdirSync(dir, {recursive: true, encoding: 'utf8'})
+    .some(path => path.endsWith('.rs') && docComment.test(readFileSync(join(dir, path), 'utf8')));
+}
 
 export function cargoDocInfo(root: string): CargoDocInfo {
   const raw = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps', '--offline', '--locked', '--manifest-path', join(root, 'Cargo.toml')], {
     cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
   });
-  const meta: {workspace_members: string[]; packages: {id: string; name: string; targets: {kind: string[]; doctest?: boolean}[]}[]} = JSON.parse(raw);
+  const meta: {workspace_members: string[]; packages: {id: string; name: string; manifest_path: string; targets: {kind: string[]; doctest?: boolean}[]}[]} = JSON.parse(raw);
   const members = new Set(meta.workspace_members);
   const doctest = new Set<string>();
   const library = new Set<string>();
   for (const pkg of meta.packages) {
     if (!members.has(pkg.id)) continue;
-    if (pkg.targets.some(t => t.doctest)) doctest.add(pkg.name);
+    if (pkg.targets.some(t => t.doctest) && documented(pkg.manifest_path)) doctest.add(pkg.name);
     if (pkg.targets.some(t => t.kind.some(k => libraryKinds.has(k)))) library.add(pkg.name);
   }
   return {doctest, library};
@@ -228,11 +243,12 @@ export async function exercise(root: string, work: string, paths: string[], file
   const previous = timings(root);
   const precompiled = process.env.OMGUI_MUTATION_TARGET;
   const target = precompiled ? resolve(root, precompiled) : join(work, 'target');
-  const featureFile = join(target, 'mutation-features.json');
-  const featureSets: Record<string, string[]> = precompiled && existsSync(featureFile) ? JSON.parse(readFileSync(featureFile, 'utf8')) : {};
+  const buildFile = join(target, 'mutation-build.json');
+  const build: PrecompiledBuild = precompiled && existsSync(buildFile) ? JSON.parse(readFileSync(buildFile, 'utf8')) : {featureSets: {}, packages: []};
+  const sharedPackages = build.packages.filter(arg => arg !== '-p');
   const env: NodeJS.ProcessEnv = {...process.env, NODE_TEST_CONTEXT: undefined, CARGO_TARGET_DIR: target, CARGO_BUILD_BUILD_DIR: target, CARGO_TERM_COLOR: 'never'};
   const options = {cwd: work, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024} as const;
-  let cargo: Workspace | undefined;
+  let rust: ReturnType<typeof rustRunner> | undefined;
   let catalog: Catalog | undefined;
   let nextest: boolean | undefined;
   let docInfo: CargoDocInfo | undefined;
@@ -337,6 +353,95 @@ export async function exercise(root: string, work: string, paths: string[], file
     }
     throw new Error(`${cmd} ${args.join(' ')} failed: ${(stdout + stderr).slice(-4000)}`);
   }
+  function rustRunner() {
+    const cargo = cargoWorkspace(root, paths);
+    const profile = /^\[profile.ci\]/m.test(readFileSync(join(root, 'Cargo.toml'), 'utf8')) ? ['--profile', 'ci'] : [];
+    const exe = process.platform === 'win32' ? '.exe' : '';
+    const stub = 'omgui-sandbox-stub';
+    const targetStub = join(target, profile.length ? 'ci' : 'debug', `${stub}${exe}`);
+    const targetNetd = join(target, 'backend-runtime', `omgui-netd${exe}`);
+    const originalStub = join(work, `original-stub${exe}`);
+    const mutantStub = join(work, `mutant-stub${exe}`);
+    const archive = process.env.OMGUI_MUTATION_RUNTIME;
+    const manifest = archive && join(archive, 'plan.json');
+    const archivedPlan = manifest && existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) as RustTarget : undefined;
+    const archivedNetd = Boolean(archivedPlan?.netd) && existsSync(join(archive!, `omgui-netd${exe}`));
+    const archivedStub = Boolean(archivedPlan?.stub) && existsSync(join(archive!, `${stub}${exe}`));
+    function prepare(job: RustTarget, affectsStub: boolean, baseline: boolean) {
+      delete env.OMGUI_NETD;
+      delete env.OMGUI_SANDBOX_STUB;
+      delete env.NEXTEST_EXPERIMENTAL_LIBTEST_JSON;
+      if (job.netd) {
+        env.OMGUI_NETD = archivedNetd ? join(archive!, `omgui-netd${exe}`)
+          : precompiled && existsSync(targetNetd) ? targetNetd
+          : join(work, `omgui-netd${exe}`);
+        if (!existsSync(env.OMGUI_NETD)) execFileSync('go', ['build', '-C', 'netd', '-buildvcs=false', '-tags', 'omgui_netd_test', '-o', env.OMGUI_NETD, './cmd/omgui-netd'], options);
+      }
+      if (job.stub) {
+        const rebuild = !baseline && affectsStub;
+        if (rebuild && !archivedStub && !existsSync(originalStub) && precompiled && existsSync(targetStub)) {
+          copyFileSync(targetStub, originalStub);
+        }
+        env.OMGUI_SANDBOX_STUB = !rebuild && archivedStub ? join(archive!, `${stub}${exe}`) : rebuild ? mutantStub : originalStub;
+        if (rebuild || !existsSync(env.OMGUI_SANDBOX_STUB)) {
+          if (!rebuild && precompiled && existsSync(targetStub)) {
+            copyFileSync(targetStub, env.OMGUI_SANDBOX_STUB);
+          } else {
+            const built = spawnSync('cargo', ['build', '--locked', ...profile, '-p', stub], options);
+            if (built.error) throw built.error;
+            if (built.status !== 0) {
+              if (!baseline && cargoBuildError.test(built.stderr)) return 'unviable';
+              throw new Error(`Stub build failed: ${built.stderr.slice(-4000)}`);
+            }
+            copyFileSync(targetStub, env.OMGUI_SANDBOX_STUB);
+          }
+        }
+      }
+    }
+    function nextestArgs(...args: string[]) {
+      env.NEXTEST_EXPERIMENTAL_LIBTEST_JSON = '1';
+      return ['nextest', 'run', '--locked', ...profile.length ? ['--cargo-profile', 'ci'] : [], '--no-tests', 'warn', '--message-format', 'libtest-json-plus', ...args];
+    }
+    return {cargo, profile, prepare, nextestArgs, archived: archivedPlan && {...archivedPlan, netd: archivedNetd, stub: archivedStub}};
+  }
+  function measureTogether() {
+    const {cargo, prepare, nextestArgs} = (rust ??= rustRunner());
+    prepare(requirements(cargo, sharedPackages), false, true);
+    const {error, stdout, stderr} = spawnSync('cargo', nextestArgs('--no-fail-fast', ...build.packages), options);
+    if (error) throw error;
+    if (!/^\s*Summary \[[^\]]*\]\s+\d+ tests? run:/m.test(stderr)) {
+      console.error(`Shared Rust baseline did not finish: ${stderr.slice(-2000)}`);
+      return;
+    }
+    const passed = new Map<string, boolean>();
+    for (const line of stdout.split('\n')) {
+      if (!line.startsWith('{')) continue;
+      const row: {type: string; event: string; passed: number; nextest?: {crate: string}} = JSON.parse(line);
+      if (row.type !== 'suite' || row.event === 'started' || !row.nextest) continue;
+      const name = row.nextest.crate;
+      if (row.event !== 'ok') passed.set(name, false);
+      else if (row.passed && !passed.has(name)) passed.set(name, true);
+    }
+    for (const [name, ok] of passed) if (ok) record(sharedId(name), 'survived', 0);
+  }
+  function sharedId(name: string) {
+    return JSON.stringify(['rust', shared, name]);
+  }
+  function suiteId(file: string, suite: Suite) {
+    return JSON.stringify([language(file), language(file) === 'go' ? file : suite.docKey, ...suite.checks]);
+  }
+  function record(id: string, outcome: Outcome, ms: number) {
+    const baseline: [string, Outcome, number] = [id, outcome, ms];
+    measured.set(id, baseline);
+    state.baselines.push(baseline);
+    return baseline;
+  }
+  function measure(file: string, suite: Suite) {
+    const begun = Date.now();
+    const outcome = suite.checks.length ? suite.run(true) : 'unexercised';
+    if (outcome === 'killed' || outcome === 'unviable') throw new Error(`Unmodified tests failed for ${file}: ${outcome}`);
+    return record(suiteId(file, suite), outcome, suite.unmeasuredMutant ? 0 : Date.now() - begun);
+  }
   function plan(file: string): Suite[] {
     switch (language(file)) {
       case 'lint': {
@@ -354,82 +459,40 @@ export async function exercise(root: string, work: string, paths: string[], file
       }
       case 'go': return [{checks: ['netd'], costMs: 0, run: baseline => invoke(baseline, python, [daemon, 'mutation', file])}];
       case 'rust': {
-        cargo ??= cargoWorkspace(root, paths);
-        const profile = /^\[profile.ci\]/m.test(readFileSync(join(root, 'Cargo.toml'), 'utf8')) ? ['--profile', 'ci'] : [];
-        const exe = process.platform === 'win32' ? '.exe' : '';
+        const {cargo, profile, archived, prepare, nextestArgs} = (rust ??= rustRunner());
         const stub = 'omgui-sandbox-stub';
         const owner = cargo.owner(file);
         const affectsStub = owner !== undefined && cargo.packages.has(stub) && cargo.closure([stub], false).has(owner);
-        const profileDir = profile.length ? 'ci' : 'debug';
-        const targetStub = join(target, profileDir, `${stub}${exe}`);
-        const targetNetd = join(target, 'backend-runtime', `omgui-netd${exe}`);
-        const originalStub = join(work, `original-stub${exe}`);
-        const mutantStub = join(work, `mutant-stub${exe}`);
-        const archive = process.env.OMGUI_MUTATION_RUNTIME;
-        const manifest = archive && join(archive, 'plan.json');
-        const archivedPlan = manifest && existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) as RustTarget : undefined;
-        const archivedNetd = Boolean(archivedPlan?.netd) && existsSync(join(archive!, `omgui-netd${exe}`));
-        const archivedStub = Boolean(archivedPlan?.stub) && existsSync(join(archive!, `${stub}${exe}`));
         const useNextest = hasNextest();
-        const nextestProfile = profile.length ? ['--cargo-profile', 'ci'] : [];
         const features = cargo.packages.has('omgui-ci-features');
-        function prepare(job: RustTarget, baseline: boolean) {
-          delete env.OMGUI_NETD;
-          delete env.OMGUI_SANDBOX_STUB;
-          delete env.NEXTEST_EXPERIMENTAL_LIBTEST_JSON;
-          if (job.netd) {
-            env.OMGUI_NETD = archivedNetd ? join(archive!, `omgui-netd${exe}`)
-              : precompiled && existsSync(targetNetd) ? targetNetd
-              : join(work, `omgui-netd${exe}`);
-            if (!existsSync(env.OMGUI_NETD)) execFileSync('go', ['build', '-C', 'netd', '-buildvcs=false', '-tags', 'omgui_netd_test', '-o', env.OMGUI_NETD, './cmd/omgui-netd'], options);
-          }
-          if (job.stub) {
-            const rebuild = !baseline && affectsStub;
-            if (rebuild && !archivedStub && !existsSync(originalStub) && precompiled && existsSync(targetStub)) {
-              copyFileSync(targetStub, originalStub);
-            }
-            env.OMGUI_SANDBOX_STUB = !rebuild && archivedStub ? join(archive!, `${stub}${exe}`) : rebuild ? mutantStub : originalStub;
-            if (rebuild || !existsSync(env.OMGUI_SANDBOX_STUB)) {
-              if (!rebuild && precompiled && existsSync(targetStub)) {
-                copyFileSync(targetStub, env.OMGUI_SANDBOX_STUB);
-              } else {
-                const build = spawnSync('cargo', ['build', '--locked', ...profile, '-p', stub], options);
-                if (build.error) throw build.error;
-                if (build.status !== 0) {
-                  if (!baseline && cargoBuildError.test(build.stderr)) return 'unviable';
-                  throw new Error(`Stub build failed: ${build.stderr.slice(-4000)}`);
-                }
-                copyFileSync(targetStub, env.OMGUI_SANDBOX_STUB);
-              }
-            }
-          }
-        }
-        const workspace = cargo;
         return rustSuites(cargo, file).map(({job, checks, docs}): Suite => {
-          const {packages, filter, docFeatures} = rustScope(workspace, checks[0], featureSets, useNextest);
+          const [name] = checks;
+          const {packages, filter, docFeatures} = rustScope(cargo, name, build.featureSets, useNextest);
           const docPackages = rustDocPackages(docs, docInfo ??= cargoDocInfo(root), features);
           if (docPackages.length) docPackages.push(...docFeatures);
-          const reuse = canReuse(archivedPlan && {...archivedPlan, netd: archivedNetd, stub: archivedStub}, job);
-          const docKey = JSON.stringify(docPackages);
-          return {
-            checks, docKey, costMs: 0, unmeasuredMutant: reuse || Boolean(precompiled),
-            compiledFile: () => compiledRustFiles(packages, docPackages, profile, reuse, file).has(file),
-            run(baseline) {
-              if (prepare(job, baseline) === 'unviable') return 'unviable';
-              if (reuse && baseline) return 'survived';
-              if (useNextest) env.NEXTEST_EXPERIMENTAL_LIBTEST_JSON = '1';
-              const unitOutcome = invoke(baseline, 'cargo', useNextest ? [
-                'nextest', 'run', '--locked', ...(baseline && precompiled ? ['--cargo-verbose'] : []),
-                ...nextestProfile, '--no-tests', 'warn', '--message-format', 'libtest-json-plus', ...packages, ...filter,
-              ] : ['test', '--locked', '--tests', ...baseline && precompiled ? ['--verbose'] : [], ...profile, ...packages]);
-              if ((unitOutcome === 'survived' || unitOutcome === 'unexercised') && docPackages.length && doctestUsed.get(docKey) !== false) {
-                const docOutcome = invoke(baseline, 'cargo', ['test', '--locked', ...profile, '--doc', ...docPackages]);
-                doctestUsed.set(docKey, docOutcome !== 'unexercised');
-                if (docOutcome !== 'unexercised') return docOutcome;
-              }
-              return unitOutcome;
-            },
-          };
+          const reuse = canReuse(archived, job);
+          function suite(selection: string[], needs: RustTarget, docKey: string, alone?: Suite): Suite {
+            return {
+              checks, docKey, alone, costMs: 0, unmeasuredMutant: reuse || Boolean(precompiled),
+              compiledFile: () => compiledRustFiles(packages, docPackages, profile, reuse, file).has(file),
+              run(baseline) {
+                if (prepare(needs, affectsStub, baseline) === 'unviable') return 'unviable';
+                if (reuse && baseline) return 'survived';
+                const unitOutcome = invoke(baseline, 'cargo', useNextest
+                  ? nextestArgs(...(baseline && precompiled ? ['--cargo-verbose'] : []), ...selection)
+                  : ['test', '--locked', '--tests', ...baseline && precompiled ? ['--verbose'] : [], ...profile, ...packages]);
+                if ((unitOutcome === 'survived' || unitOutcome === 'unexercised') && docPackages.length && doctestUsed.get(docKey) !== false) {
+                  const docOutcome = invoke(baseline, 'cargo', ['test', '--locked', ...profile, '--doc', ...docPackages]);
+                  doctestUsed.set(docKey, docOutcome !== 'unexercised');
+                  if (docOutcome !== 'unexercised') return docOutcome;
+                }
+                return unitOutcome;
+              },
+            };
+          }
+          const alone = suite([...packages, ...filter], job, JSON.stringify(docPackages));
+          if (name === owner || docPackages.length || !measured.has(sharedId(name))) return alone;
+          return suite([...build.packages, '-E', `package(=${name})`], requirements(cargo, sharedPackages), shared, alone);
         });
       }
       default: throw new Error(`No mutation suite for ${file}`);
@@ -453,6 +516,35 @@ export async function exercise(root: string, work: string, paths: string[], file
     const cache = resolve(root, process.env.CARGO_TARGET_DIR, 'ci');
     if (existsSync(cache)) cpSync(cache, join(target, 'ci'), {recursive: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE});
   }
+  async function whileUnmodified({file, key, line}: Mutant, phase: 'setup' | 'baseline', step: () => void) {
+    const since = Date.now();
+    state.active = {attempt: {file, key, line}, since, deadline: Math.min(deadline, since + budget.fileMs), phase};
+    await send(state);
+    step();
+    state.active = undefined;
+    await send(state);
+  }
+  if (fresh && build.packages.length) {
+    const first = order.find(mutant => language(mutant.file) === 'rust');
+    if (first && hasNextest()) await whileUnmodified(first, 'setup', measureTogether);
+    for (const mutant of order) {
+      const {file} = mutant;
+      if (language(file) !== 'rust' || suites.has(file)) continue;
+      await whileUnmodified(mutant, 'baseline', () => {
+        const stages = plan(file);
+        suites.set(file, stages);
+        if (stages[0].compiledFile?.() === false) return;
+        for (const suite of hasNextest() ? stages : stages.slice(0, 1)) {
+          if (measured.has(suiteId(file, suite))) continue;
+          try {
+            measure(file, suite);
+          } catch (error) {
+            console.error(`Mutation baseline for ${suite.checks[0]} will be repeated: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      });
+    }
+  }
   let viable = state.files.reduce((sum, report) => sum + report.viable, 0);
   for (let index = 0; index < order.length; index++) {
     if (viable >= budget.prCount) break;
@@ -473,26 +565,21 @@ export async function exercise(root: string, work: string, paths: string[], file
     let status: Outcome | undefined;
     let runMs = 0;
     let original: Buffer | undefined;
-    for (const suite of stages) {
+    const queue = [...stages];
+    for (const suite of queue) {
       if (suite.compiledFile) attempt.check = suite.checks[0];
       state.active = {attempt, since, deadline: until, phase: 'baseline'};
       await send(state);
       if (!status && suite.compiledFile?.() === false) continue;
       for (const check of suite.checks) if (!report.checks.includes(check)) report.checks.push(check);
-      const id = JSON.stringify([language(file), language(file) === 'go' ? file : suite.docKey, ...suite.checks]);
-      let baseline = measured.get(id);
+      let baseline = measured.get(suiteId(file, suite));
       if (!baseline) {
         if (!status && !fitsBaseline(report, reports, state.results, until - since)) break;
         if (original) {
           replaceSource(path, original);
           original = undefined;
         }
-        const begun = Date.now();
-        const outcome = suite.checks.length ? suite.run(true) : 'unexercised';
-        if (outcome === 'killed' || outcome === 'unviable') throw new Error(`Unmodified tests failed for ${file}: ${outcome}`);
-        baseline = [id, outcome, suite.unmeasuredMutant ? 0 : Date.now() - begun];
-        measured.set(id, baseline);
-        state.baselines.push(baseline);
+        baseline = measure(file, suite);
       }
       let outcome = baseline[1];
       if (outcome === 'survived') {
@@ -510,8 +597,12 @@ export async function exercise(root: string, work: string, paths: string[], file
         outcome = suite.run(false);
         const elapsed = Date.now() - before;
         runMs += elapsed;
-        if (unmeasured && outcome === 'survived') baseline[2] = Math.max(1, elapsed);
+        if (unmeasured && !precompiled && outcome === 'survived') baseline[2] = Math.max(1, elapsed);
         report.costMs = Math.max(report.costMs, suite.costMs, runMs);
+      }
+      if (outcome === 'unviable' && suite.alone) {
+        queue.splice(queue.indexOf(suite) + 1, 0, suite.alone);
+        continue;
       }
       if (outcome === 'unexercised' && status === 'survived') continue;
       status = outcome;

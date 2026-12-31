@@ -13,7 +13,7 @@ import type {Mutant} from './discover.ts';
 import {mutate} from './index.ts';
 import type {Progress} from './index.ts';
 import {goPrewarmFiles, precompile, precompilePlan, runtimeArchive} from './precompile.ts';
-import {canReuse, exercise, fitsBaseline, orderMutants, parseDepInfo, rustDocPackages} from './run.ts';
+import {canReuse, cargoDocInfo, exercise, fitsBaseline, orderMutants, parseDepInfo, rustDocPackages} from './run.ts';
 
 const input = 'desktop/app/compare.ts';
 const unit = 'desktop/app/compare.test.ts';
@@ -654,6 +654,163 @@ test('scoped builds do not compile integration tests with doctest-only features'
   precompileFixture(t, root, base);
   const report = await mutate(root, base);
   assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'owner']]);
+});
+
+function crate(name: string, extra = '') {
+  return `[package]\nname="${name}"\nversion="0.1.0"\nedition="2021"\n${extra}`;
+}
+
+const hasNextest = spawnSync('cargo', ['nextest', '--version']).status === 0;
+
+test('every consumer of a surviving Rust mutant is tested from one rebuild', async t => {
+  const file = 'crates/library/src/lib.rs';
+  const consumers = ['first', 'second', 'third'];
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/library/Cargo.toml': crate('library'),
+    [file]: '',
+    ...Object.fromEntries(consumers.flatMap(name => [
+      [`crates/${name}/Cargo.toml`, crate(name, '[dependencies]\nlibrary={path="../library"}\n[build-dependencies]\nlibrary={path="../library"}\n')],
+      [`crates/${name}/build.rs`, `fn main() {
+    let _ = library::enabled();
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Some(log) = std::env::var_os("MUTATION_BUILD_LOG") {
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap(), "${name}").unwrap();
+    }
+}`],
+      [`crates/${name}/src/lib.rs`, '#[test] fn uses_library() { let _ = library::enabled(); }'],
+    ])),
+  }, '[profile.ci]\ninherits = "dev"\n');
+  const code = `pub fn enabled() -> bool { true }
+#[test] fn outlasts_the_source_timestamp() { std::thread::sleep(std::time::Duration::from_millis(1500)); }`;
+  commit({[file]: code});
+  precompileFixture(t, root, base);
+  const log = join(root, 'target/builds.log');
+  const original = process.env.MUTATION_BUILD_LOG;
+  t.after(() => {
+    if (original === undefined) delete process.env.MUTATION_BUILD_LOG;
+    else process.env.MUTATION_BUILD_LOG = original;
+  });
+  process.env.MUTATION_BUILD_LOG = log;
+  const survivor = await mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 90000});
+  assert.deepEqual(survivor.results.map(row => row.status), ['survived']);
+  assert.deepEqual(survivor.files[0].checks, ['library', ...consumers]);
+  if (hasNextest) assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').sort(), consumers);
+  writeFileSync(join(root, 'crates/second/src/lib.rs'), '#[test] fn uses_library() { assert!(library::enabled()); }');
+  writeFileSync(join(root, 'crates/third/src/lib.rs'), '#[test] fn uses_library() { assert!(library::enabled(), "must not run after a kill"); }');
+  writeFileSync(join(root, file), code);
+  precompile(root, base);
+  rmSync(log, {force: true});
+  const killed = await mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 90000});
+  assert.deepEqual(killed.results.map(row => [row.status, row.check]), [['killed', 'second']]);
+  assert.deepEqual(killed.files[0].checks, ['library', 'first', 'second']);
+  if (hasNextest) assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').sort(), consumers);
+});
+
+test('a consumer test that already fails in the mutated checkout is not a kill', async t => {
+  const file = 'crates/library/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\nlocal.txt\n',
+    'crates/library/Cargo.toml': crate('library'),
+    [file]: '',
+    'crates/consumer/Cargo.toml': crate('consumer', '[dependencies]\nlibrary={path="../library"}\n'),
+    'crates/consumer/src/lib.rs': `#[test] fn needs_an_untracked_file() {
+    let _ = library::enabled();
+    assert!(std::path::Path::new("local.txt").exists());
+}`,
+  }, '[profile.ci]\ninherits = "dev"\n');
+  commit({[file]: 'pub fn enabled() -> bool { true }'});
+  writeFileSync(join(root, 'crates/consumer/local.txt'), '');
+  precompileFixture(t, root, base);
+  await assert.rejects(mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 90000}), /Unmodified tests failed.*consumer/s);
+});
+
+test('a build failure in a farther consumer does not hide a nearer kill', async t => {
+  const file = 'crates/library/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/library/Cargo.toml': crate('library'),
+    [file]: '',
+    'crates/far/Cargo.toml': crate('far', '[build-dependencies]\nlibrary={path="../library"}\n'),
+    'crates/far/build.rs': 'const _: () = assert!(library::enabled());\nfn main() {}',
+    'crates/far/src/lib.rs': '#[test] fn passes() {}',
+    'crates/close/Cargo.toml': crate('close', '[dependencies]\nlibrary={path="../library"}\n'),
+    'crates/close/src/lib.rs': '#[test] fn uses_library() { assert!(library::enabled()); }',
+  }, '[profile.ci]\ninherits = "dev"\n');
+  commit({[file]: 'pub const fn enabled() -> bool { true }'});
+  precompileFixture(t, root, base);
+  const report = await mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 90000});
+  assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'close']]);
+});
+
+test('a shared baseline that times out does not discard the first changed file', async t => {
+  if (!hasNextest) return;
+  const file = 'crates/library/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/library/Cargo.toml': crate('library'),
+    [file]: '',
+    'crates/consumer/Cargo.toml': crate('consumer', '[dependencies]\nlibrary={path="../library"}\n'),
+    'crates/consumer/src/lib.rs': '#[test] fn stuck() { std::thread::sleep(std::time::Duration::from_secs(600)); }',
+  }, '[profile.ci]\ninherits = "dev"\n');
+  commit({[file]: 'pub fn enabled() -> bool { true }\n#[test] fn local() { assert!(enabled()); }'});
+  precompileFixture(t, root, base);
+  const report = await mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 12000});
+  assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'library']]);
+  assert.deepEqual(report.violations, ['Shared Rust baseline timed out (infrastructure failure)']);
+});
+
+test('a slow rebuild after a fast one is not mistaken for a hanging mutant', async t => {
+  const fast = 'crates/quick/src/lib.rs';
+  const slow = 'crates/base/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/quick/Cargo.toml': crate('quick'),
+    [fast]: '',
+    'crates/base/Cargo.toml': crate('base'),
+    [slow]: '',
+    'crates/consumer/Cargo.toml': crate('consumer', '[dependencies]\nquick={path="../quick"}\n[build-dependencies]\nbase={path="../base"}\n'),
+    'crates/consumer/build.rs': `fn main() {
+    let _ = base::enabled();
+    println!("cargo:rerun-if-changed=build.rs");
+    std::thread::sleep(std::time::Duration::from_secs(9));
+}`,
+    'crates/consumer/src/lib.rs': '#[test] fn uses_quick() { let _ = quick::enabled(); }',
+  }, '[profile.ci]\ninherits = "dev"\n');
+  commit({[fast]: 'pub fn enabled() -> bool { true }', [slow]: 'pub fn enabled() -> bool { true }'});
+  precompileFixture(t, root, base);
+  const report = await mutate(root, base, {prCount: 4, fileCount: 1, prMs: 180000, fileMs: 90000});
+  assert.deepEqual(report.results.map(row => [row.file, row.status]), [[fast, 'survived'], [slow, 'survived']]);
+});
+
+test('only packages with documentation run documentation tests, and those still kill', async t => {
+  const file = 'crates/library/src/lib.rs';
+  const {root, base, commit} = rustRepository(t, {
+    '.gitignore': '/target/\n',
+    'crates/library/Cargo.toml': crate('library'),
+    [file]: '',
+    'crates/consumer/Cargo.toml': crate('consumer', '[dependencies]\nlibrary={path="../library"}\n'),
+    'crates/consumer/src/lib.rs': '/// ```\n/// assert!(consumer::ready());\n/// ```\npub fn ready() -> bool { library::enabled() }',
+    ...Object.fromEntries(Object.entries({
+      plain: 'pub const GLOB: &str = "/**"; // https:///example\npub fn doc() { let doc = 1; let _ = doc; }',
+      block: '/** text */ pub fn a() {}',
+      inner: '//! text',
+      attribute: '#[cfg_attr(all(), doc = "text")] pub fn a() {}',
+      inline: 'pub struct A { pub a: u8, /// text\n pub b: u8 }',
+    }).flatMap(([name, code]) => [[`crates/${name}/Cargo.toml`, crate(name)], [`crates/${name}/src/lib.rs`, code]])),
+    'crates/nested/Cargo.toml': crate('nested'),
+    'crates/nested/src/lib.rs': 'mod deep;',
+    'crates/nested/src/deep/mod.rs': '/// text\npub fn a() {}',
+    'crates/outside/Cargo.toml': crate('outside'),
+    'crates/outside/src/lib.rs': '#[path = "../examples/shown.rs"] pub mod shown;',
+    'crates/outside/examples/shown.rs': '/// text\npub fn a() {}\nfn main() {}',
+  }, '[profile.ci]\ninherits = "dev"\n');
+  assert.deepEqual([...cargoDocInfo(root).doctest].sort(), ['attribute', 'block', 'consumer', 'inline', 'inner', 'nested', 'outside']);
+  commit({[file]: 'pub fn enabled() -> bool { true }'});
+  precompileFixture(t, root, base);
+  const report = await mutate(root, base, {prCount: 1, fileCount: 1, prMs: 120000, fileMs: 90000});
+  assert.deepEqual(report.results.map(row => [row.status, row.check]), [['killed', 'consumer']]);
 });
 
 test('precompilePlan batches all Rust suites in one Cargo invocation and tracks stub/netd/runtimeArchive', t => {

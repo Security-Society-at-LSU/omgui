@@ -8,6 +8,7 @@ import {git} from '../verification/discovery-git.ts';
 import {python} from '../verification/platforms.ts';
 import {language} from './discover.ts';
 import {cargoDocInfo, rustDocPackages, rustPackages, rustScope, rustSuites} from './run.ts';
+import type {PrecompiledBuild} from './run.ts';
 
 export interface RuntimeArchive {
   stub?: boolean;
@@ -121,7 +122,8 @@ export function precompile(root: string, baseRef: string) {
         ], {...options, stdio: ['ignore', 'ignore', 'inherit']});
       }
     }
-    writeFileSync(join(target, 'mutation-features.json'), JSON.stringify(featureSets));
+    const compiled: PrecompiledBuild = {featureSets, packages: plan.packages};
+    writeFileSync(join(target, 'mutation-build.json'), JSON.stringify(compiled));
   }
   if (plan.stub) execFileSync('cargo', ['build', '--locked', '--profile', 'ci', '-p', stubPackage], options);
   if (plan.netd) {
