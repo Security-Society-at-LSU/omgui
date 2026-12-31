@@ -18,7 +18,7 @@ test('a host key answer names one live question and exactly trust or reject', ()
   }
 });
 
-test('an incomplete host form reaches the host, which names the missing field', () => {
+test('a host form keeps blank fields for the host to check and refuses malformed ones', () => {
   const add = (form: unknown) => toolsRequests.toolsAddHost.parse([form]);
   const blank = {alias: '', hostname: '', user: '', port: ''};
   assert.deepEqual(add(blank), [blank]);

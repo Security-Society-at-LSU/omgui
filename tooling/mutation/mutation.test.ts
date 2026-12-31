@@ -269,31 +269,41 @@ test('a stuck baseline is bounded', async t => {
 
 test('each progress report is delivered before the worker blocks on the next step', async t => {
   const names = ['a', 'b', 'c'].map(name => `desktop/app/${name}.ts`);
-  const {root} = repository(t, Object.fromEntries(names.map(file => [file, 'export const flag = true;'])));
+  const suite = 'desktop/app/a.test.ts';
+  const {root} = repository(t, {
+    ...Object.fromEntries(names.map(file => [file, 'export const flag = true;'])),
+    [suite]: `import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {flag} from './a.ts';
+test('flag', () => assert.ok(flag));`,
+  });
+  symlinkSync(modules, join(root, 'desktop/node_modules'), 'junction');
   const mutants = names.map((file): Mutant => ({key: file, file, line: 1, start: 20, end: 24, replacement: 'false'}));
   const state: Progress = {mergeBase: '', total: 3, reasons: [], violations: [], results: [], files: [], baselines: []};
-  const delivered: number[] = [];
+  const delivered: string[] = [];
   const {send} = process;
   let pending = 0;
   let overlapping = 0;
   process.send = (message, _handle, _options, callback) => {
     if (pending++) overlapping++;
-    const {results} = message as Progress;
-    const settled = results.length;
+    const {active, results} = message as Progress;
+    const step = active ? `${active.phase} ${active.attempt.file}` : `settled ${results.length}`;
     setImmediate(() => {
       pending--;
-      delivered.push(settled);
+      delivered.push(step);
       callback?.(null);
     });
     return true;
   };
   t.after(() => {process.send = send;});
-  await exercise(root, join(root, 'work'), names, new Map(names.map(file => [file, readFileSync(join(root, file))])), mutants,
+  await exercise(root, join(root, 'work'), [...names, suite], new Map(names.map(file => [file, readFileSync(join(root, file))])), mutants,
     state, {prCount: 3, fileCount: 1, prMs: 60000, fileMs: 30000}, Date.now() + 60000);
-  assert.deepEqual(state.results.map(row => row.status), ['unexercised', 'unexercised', 'unexercised']);
   assert.equal(overlapping, 0);
   assert.equal(pending, 0);
-  assert.equal(delivered.at(-1), 3);
+  assert.deepEqual(delivered, ['settled 0', ...state.results.flatMap(({file, status}, index) => [
+    `baseline ${file}`, ...(status === 'killed' ? [`mutant ${file}`] : []), `settled ${index + 1}`,
+  ])]);
+  assert.deepEqual(state.results.map(row => row.status).sort(), ['killed', 'unexercised', 'unexercised']);
 });
 
 test('a hanging mutant counts as killed only at its own limit and the next sample reuses the clean sandbox and target', async t => {
