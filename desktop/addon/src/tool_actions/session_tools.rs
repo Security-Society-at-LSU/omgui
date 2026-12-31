@@ -222,6 +222,7 @@ mod tests {
     async fn any_single_change_refuses_workspace_tools() {
         use omgui_bus_api::NodeKey;
         use omgui_harness::testing::ScriptedAdapter;
+        type Change = fn(&mut ToolScope);
 
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([5; 32]), "node".into()).unwrap());
@@ -231,7 +232,7 @@ mod tests {
         };
         app.start_with_tools("scripted", config, None).await.unwrap();
         let ctx = CallCtx { session_id: "one".into(), ..CallCtx::default() };
-        let check = async |change: fn(&mut ToolScope)| {
+        let check = async |change: Change| {
             let mut scope = ToolScope {
                 app: app.clone(), session: "one".into(), harness: "scripted".into(), project: None,
                 policy: ProjectTools::default(), closed: CancellationToken::new(),
@@ -240,7 +241,7 @@ mod tests {
             Arc::new(scope).check(&ctx).await
         };
         check(|_| {}).await.unwrap();
-        let changes: [(&str, fn(&mut ToolScope)); 4] = [
+        let changes: [(&str, Change); 4] = [
             ("closed", |scope| scope.closed.cancel()),
             ("project", |scope| scope.project = Some("other".into())),
             ("tool settings", |scope| { scope.policy.disabled_tools.insert("remote_bash".into()); }),
