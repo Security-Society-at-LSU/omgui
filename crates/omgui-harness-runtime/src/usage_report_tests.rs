@@ -51,6 +51,24 @@ fn a_file_claimed_between_open_and_write_is_written_again() {
 }
 
 #[test]
+fn a_file_replaced_by_another_writer_still_receives_the_line() {
+    let dir = agent();
+    let plugin = dir.path().join("tokenmunchers");
+    let live = plugin.join("external-usage.jsonl");
+    let mut replaced = false;
+    append_with(dir.path(), &call(), || {
+        if !replaced {
+            replaced = true;
+            std::fs::rename(&live, plugin.join("external-usage.draining")).unwrap();
+            std::fs::write(&live, "{\"id\":\"other\"}\n").unwrap();
+        }
+    })
+    .unwrap();
+    let ids: Vec<_> = lines(dir.path()).into_iter().map(|line| line["id"].clone()).collect();
+    assert_eq!(ids, ["other", "conversation:1"]);
+}
+
+#[test]
 fn lines_append_and_carry_the_optional_session() {
     let dir = agent();
     append(dir.path(), &call()).unwrap();

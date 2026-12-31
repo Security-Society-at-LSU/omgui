@@ -218,6 +218,40 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn any_single_change_refuses_workspace_tools() {
+        use omgui_bus_api::NodeKey;
+        use omgui_harness::testing::ScriptedAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([5; 32]), "node".into()).unwrap());
+        app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &["always-ask"]);
+        let config = SessionConfig {
+            session_id: "one".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
+        };
+        app.start_with_tools("scripted", config, None).await.unwrap();
+        let ctx = CallCtx { session_id: "one".into(), ..CallCtx::default() };
+        let check = async |change: fn(&mut ToolScope)| {
+            let mut scope = ToolScope {
+                app: app.clone(), session: "one".into(), harness: "scripted".into(), project: None,
+                policy: ProjectTools::default(), closed: CancellationToken::new(),
+            };
+            change(&mut scope);
+            Arc::new(scope).check(&ctx).await
+        };
+        check(|_| {}).await.unwrap();
+        let changes: [(&str, fn(&mut ToolScope)); 4] = [
+            ("closed", |scope| scope.closed.cancel()),
+            ("project", |scope| scope.project = Some("other".into())),
+            ("tool settings", |scope| { scope.policy.disabled_tools.insert("remote_bash".into()); }),
+            ("harness", |scope| scope.harness = "other".into()),
+        ];
+        for (name, change) in changes {
+            assert_eq!(check(change).await.unwrap_err().code, Errc::PermissionDenied, "{name}");
+        }
+        app.shutdown().await.unwrap();
+    }
+
     #[test]
     fn disabled_names_remove_host_tools_by_their_harness_name() {
         let mut tools = vec![spec("remote_bash"), spec("remote_file"), spec("git__push")];
