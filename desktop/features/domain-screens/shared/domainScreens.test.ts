@@ -15,6 +15,15 @@ test('custom provider IPC accepts authentication choices and a separate keep-cre
   }
 });
 
+test('model overrides keep booleans, whole numbers and text, and refuse other values', () => {
+  const edit = (fields: Record<string, unknown>) => domainScreensRequests.modelsEdit.parse([
+    revision, {kind: 'override', value: {selector: 'team/model', fields}},
+  ]);
+  const fields = {reasoning: false, contextWindow: 200000, name: 'Local model'};
+  assert.deepEqual(edit(fields), [revision, {kind: 'override', value: {selector: 'team/model', fields}}]);
+  for (const value of [1.5, 2 ** 53, null, {}, ['text']]) assert.throws(() => edit({contextWindow: value}), TypeError);
+});
+
 test('model settings stamp accepts no project, null or a validated project name', () => {
   const request = domainScreensRequests.modelsSettingsStamp;
   assert.deepEqual(request.parse([]), [null]);

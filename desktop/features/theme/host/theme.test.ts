@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {BrowserWindow, Rectangle} from 'electron';
-import type {DesktopHandle} from '../../../app/host/api';
-import type {ThemeSnapshot} from '../shared/api';
+import {browserActions, type DesktopHandle} from '../../../app/host/api';
+import {themeRequests, type ThemeSnapshot} from '../shared/api';
 import {registerTheme, type ThemeNative, type ThemeScreen} from './theme';
 
 type Handler = (window: BrowserWindow, ...args: unknown[]) => Promise<unknown>;
@@ -82,6 +82,21 @@ function setupThemeHost(snapshot: ThemeSnapshot, workArea = {width: 1920, height
   const readTheme = (sender: BrowserWindow) => handlers.get('omgui:themeRead')!(sender, true);
   return {attach, readTheme};
 }
+
+test('a theme edit from a browser is saved and refreshes the workspace', async () => {
+  const saved: unknown[] = [];
+  const effects: unknown[] = [];
+  const actions = browserActions(() => ({}) as BrowserWindow, () => assert.fail('theme edits do not switch profiles'), change => {effects.push(change);});
+  registerTheme(actions.share, {
+    themeRead: async () => assert.fail('an edit must not read'),
+    themeEdit: async (dir, edit) => {saved.push(dir, JSON.parse(edit));},
+    themeWindowCaption: () => {},
+  }, '/data');
+  const edit = {target: {profileSlug: 'default', revision: '0123456789abcdef', systemDark: false}, command: {kind: 'plain', value: true}};
+  await actions.invoke({}, themeRequests.themeEdit.channel, [edit]);
+  assert.deepEqual(saved, ['/data', edit]);
+  assert.deepEqual(effects, ['workspace']);
+});
 
 test('applies first-run theme sizing when no saved placement exists', async () => {
   const snapshot = snapshotWithSizes(
