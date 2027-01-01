@@ -8,8 +8,10 @@ function violations(paths: string[], text: string) {
 
 test('desktop product layers reject platform branches outside their platform modules', () => {
   const paths = [
+    'crates/omgui-harness-omp/src/launch-admission.ts',
     'desktop/addon/build.mjs', 'desktop/app/renderer/index.tsx', 'desktop/features/chat/host/server.ts',
-    'desktop/features/chat/renderer/nested/Chat.tsx', 'desktop/features/chat/shared/state.ts', 'desktop/ui/keymap.ts',
+    'desktop/features/chat/renderer/nested/Chat.tsx', 'desktop/features/chat/shared/state.ts',
+    'desktop/features/chat/worker/index.ts', 'desktop/ui/keymap.ts',
   ];
   const problems = violations(paths, 'const name = process.platform;');
   assert.deepEqual(problems.map(([path]) => path), paths);
@@ -31,6 +33,7 @@ test('platform lint catches OS names, path flavors, and Node platform access', (
 test('platform modules, tooling, packaging, tests and verification scenarios are exempt', () => {
   assert.deepEqual(violations([
     'desktop/app/host/platform.ts', 'desktop/addon/platform.mjs', 'desktop/features/chat/shared/platform.ts',
+    'crates/omgui-harness-omp/src/platform.ts',
     'desktop/ui/keymap.test.ts', 'desktop/addon/test.mjs', 'desktop/features/chat/verify/chat.runtime.mjs',
     'desktop/build/build.mjs', 'tooling/driver/run.mjs',
   ], 'process.platform === "win32";'), []);

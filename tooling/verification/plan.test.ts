@@ -53,7 +53,7 @@ test('release staging follows the security probes and host, and reuse includes p
     const head = commit({[path]: ''});
     const result = plan(root, previous, head, pr);
     assert.deepEqual(result.desktop.filter(row => row.packaged).map(row => row.platform),
-      result.full ? ['linux', 'windows'] : ['linux']);
+      result.full || path.startsWith('desktop/build/') ? ['linux', 'windows'] : ['linux']);
     previous = head;
   }
   const host = commit({'desktop/app/host/main.ts': "import '../composition/ipc.js';"});
@@ -161,16 +161,40 @@ test('Windows follows platform-specific code in either revision, not its crate o
     }
     plain = removed;
   }
-  const addon = commit({'desktop/addon/build.mjs': 'export const platform = process.platform;'});
-  assert.deepEqual(plan(root, plain, addon, pr).desktop.map(row => row.os), Object.values(runners));
+  for (const scriptPlatform of [`${app}/renderer/platform.ts`, `${app}/host/platform.mjs`]) {
+    const addedPlatform = commit({[scriptPlatform]: 'export const value = 1;'});
+    const deletedPlatform = commit({[scriptPlatform]: null});
+    for (const [from, to] of [[plain, addedPlatform], [addedPlatform, deletedPlatform]]) {
+      assert.deepEqual(plan(root, from, to, pr).desktop.map(row => row.os), Object.values(runners), scriptPlatform);
+    }
+    plain = deletedPlatform;
+  }
+  const buildScript = commit({'desktop/build/build.mjs': 'export const step = 1;'});
+  assert.deepEqual(plan(root, plain, buildScript, pr).desktop.map(row => row.os), Object.values(runners));
+  const productWin = commit({[product]: "export const isWin = process.platform === 'win32';"});
+  assert.deepEqual(plan(root, buildScript, productWin, pr).desktop.map(row => row.os), [linux]);
+  const unitWin = commit({[unit]: "import './screen.js'; export const isWin = process.platform === 'win32';"});
+  assert.deepEqual(plan(root, productWin, unitWin, pr).desktop.map(row => row.os), [linux]);
+  const runtimeWin = commit({[runtime]: "import '../renderer/screen.ts'; export const platforms = ['linux', 'win32']; export async function run() { return process.platform === 'win32'; }"});
+  assert.deepEqual(plan(root, unitWin, runtimeWin, pr).desktop.map(row => row.os), [linux]);
+  const nativeWin = commit({[nativeInput]: "export const isWin = process.platform === 'win32';"});
+  assert.deepEqual(plan(root, runtimeWin, nativeWin, pr).desktop.map(row => row.os), [linux]);
   const target = commit({'crates/leaf/Cargo.toml': manifest('leaf') + `[target.'cfg(unix)'.dependencies]\n`});
-  assert.deepEqual(Object.keys(plan(root, addon, target, pr).rust), Object.values(runners));
+  assert.deepEqual(Object.keys(plan(root, nativeWin, target, pr).rust), Object.values(runners));
+  const plainCargo = commit({'crates/leaf/Cargo.toml': manifest('leaf')});
+  assert.deepEqual(Object.keys(plan(root, target, plainCargo, pr).rust), Object.values(runners));
+  const triple = commit({'crates/leaf/Cargo.toml': manifest('leaf') + `[target.x86_64-pc-windows-msvc.dependencies]\n`});
+  assert.deepEqual(Object.keys(plan(root, plainCargo, triple, pr).rust), Object.values(runners));
   const tagged = commit({'netd/main.go': '//go:build windows\npackage main'});
   const named = commit({'netd/main_unix.go': 'package main'});
-  assert.deepEqual(plan(root, target, tagged, pr).go, Object.values(runners));
+  assert.deepEqual(plan(root, triple, tagged, pr).go, Object.values(runners));
   assert.deepEqual(plan(root, tagged, named, pr).go, Object.values(runners));
+  const goos = commit({'netd/os.go': 'package main\nimport "runtime"\nvar osName = runtime.GOOS\n'});
+  const noGoos = commit({'netd/os.go': null});
+  assert.deepEqual(plan(root, named, goos, pr).go, Object.values(runners));
+  assert.deepEqual(plan(root, goos, noGoos, pr).go, Object.values(runners));
   const pin = commit({'netd/go.mod': 'module example.org/netd\ngo 1.22\n'});
-  assert.deepEqual(plan(root, named, pin, pr).go, Object.values(runners));
+  assert.deepEqual(plan(root, noGoos, pin, pr).go, Object.values(runners));
 });
 
 test('inferred Rust fixture paths and runtime binaries affect packages beyond their owners', t => {
@@ -269,7 +293,7 @@ test('product edits reach feature scenarios without imports and shared host edit
   const feature = commit({[product]: 'export const screen = 2;'});
   assert.deepEqual(plan(root, base, feature, pr).desktop.map(row => [row.platform, row.runtime_files]),
     [['linux', scenarios('linux')]]);
-  const shared = commit({'desktop/app/host/main.ts': 'export const host = process.platform;'});
+  const shared = commit({'desktop/app/host/platform.ts': 'export const host = 1;'});
   assert.deepEqual(plan(root, feature, shared, pr).desktop.map(row => [row.platform, row.runtime_files]),
     platforms.filter(({platform}) => scenarios(platform).length).map(({platform}) =>
       [platform, platform === 'windows' ? [other, runtime] : scenarios(platform)]));
