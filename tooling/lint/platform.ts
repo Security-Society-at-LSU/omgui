@@ -1,12 +1,13 @@
 import ts from '@typescript/typescript6';
+import {scriptPlatformPath} from '../verification/platform-sensitive.ts';
 import type {Problem} from './scan.ts';
 import {member, unwrap} from './syntax.ts';
 
-const product = /^desktop\/(?:(?:app|ui|features\/[^/]+\/(?:host|shared|renderer))\/.+\.(?:[cm]?[jt]s|[jt]sx)|addon\/[^/]+\.(?:mjs|ts))$/;
-const exempt = /\/(?:platform\.(?:ts|mjs)|(?:[^/]+\.)?test\.[^/]+)$/;
+const product = /^(?:desktop\/(?:(?:app|ui|features\/[^/]+\/(?:host|shared|renderer|worker))\/.+\.(?:[cm]?[jt]s|[jt]sx)|addon\/[^/]+\.(?:mjs|ts))|crates\/[^/]+\/src\/.+\.(?:mjs|ts))$/;
+const testFile = /\/(?:[^/]+\.)?test\.[^/]+$/;
 
 export function platformSource(path: string) {
-  return product.test(path) && !exempt.test(path);
+  return product.test(path) && !scriptPlatformPath(path) && !testFile.test(path);
 }
 
 export function checkPlatform(file: ts.SourceFile, problems: Problem[]) {

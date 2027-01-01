@@ -1,17 +1,20 @@
 import {spawnSync} from 'node:child_process';
 
 const platformInputs = [
-  [/\.(?:[cm]?[jt]s|[jt]sx)$/, String.raw`process\.platform|win32|os\.platform[[:space:]]*\(`],
-  [/\.go$/, '^[[:space:]]*//go:build'],
-  [/(?:^|\/)Cargo\.toml$/, String.raw`^[[:space:]]*\[[[:space:]]*target[[:space:]]*\.[[:space:]]*['"]cfg\(.*\)['"][[:space:]]*\.[[:space:]]*((build|dev)-)?dependencies([^[:alnum:]_]|$)`],
+  [/\.go$/, String.raw`^[[:space:]]*//go:build|runtime\.GOOS`],
+  [/(?:^|\/)Cargo\.toml$/, String.raw`^[[:space:]]*\[[[:space:]]*target[[:space:]]*\..*dependencies([^[:alnum:]_]|$)`],
 ] as const;
 
 export function rustPlatformPath(path: string) {
   return /(?:^|\/)(?:src\/platform(?:\/.+)?|[^/]+_(?:unix|windows|macos|linux))\.rs$/.test(path);
 }
 
+export function scriptPlatformPath(path: string) {
+  return /(?:^|\/)platform\.(?:ts|mjs)$/.test(path);
+}
+
 export function platformSensitive(root: string, paths: string[], base: string, head: string) {
-  if (paths.some(rustPlatformPath)) return true;
+  if (paths.some(path => rustPlatformPath(path) || scriptPlatformPath(path) || path.startsWith('desktop/build/'))) return true;
   if (paths.some(path => /(?:^|\/)(?:[^/]+\.lock|package-lock\.json|go\.(?:mod|work|(?:work\.)?sum)|rust-toolchain[^/]*)$|_(?:windows|unix)(?:_test)?\.go$/.test(path))) return true;
   for (const [file, pattern] of platformInputs) {
     const inputs = paths.filter(path => file.test(path));

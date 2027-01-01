@@ -102,7 +102,7 @@ test('unknown test conventions and orphan scenario helpers fail with their paths
 
 test('an import-reachable unit missing on one platform fails selection', t => {
   const {root, base, commit} = repository(t, desktop);
-  commit({[source]: 'export const input = process.platform;'});
+  commit({[source]: 'export const input = 2;', 'desktop/app/platform.ts': 'export const host = 1;'});
   const analysis = analyze(root, base, 'HEAD', pr);
   analysis.plan.desktop.find(row => row.os === windows)!.units = false;
   check(root, certificate(inventory(root), analysis, schedule(analysis.plan)), /Not selected: windows desktop\/app\/panel.test.ts/);
