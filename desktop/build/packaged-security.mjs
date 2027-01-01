@@ -19,7 +19,6 @@ import {
   listDescendantProcesses,
   nativeOutputPaths,
   parseDriverResult,
-  readLinuxProcessSandbox,
   redactText,
   removeIsolation,
   runProcess,
@@ -28,6 +27,7 @@ import {
   terminateProcessTree,
   validateDriverResult,
   validateExecutablePath,
+  waitForSandboxedRenderers,
 } from './packaged-security/core.mjs';
 import {
   DEFAULT_UPDATE_TIMEOUT_MS,
@@ -162,10 +162,9 @@ async function verifyPackagedLaunch(app, env, platform, onPass, setStage, names 
         if (renderers.length > 0) {
           for (const row of renderers) {
             if (row.cmdline.includes('--no-sandbox')) throw new Error('Packaged renderer was launched with --no-sandbox');
-            if (platform === 'linux') {
-              const sandbox = readLinuxProcessSandbox(row.pid);
-              if (!sandbox || sandbox.seccomp !== 2) throw new Error('Packaged renderer is not seccomp sandboxed');
-            }
+          }
+          if (platform === 'linux') {
+            await waitForSandboxedRenderers(renderers.map(row => row.pid), { timeoutMs: Math.min(5_000, deadline - Date.now()) });
           }
           rendererProcesses = renderers;
         }

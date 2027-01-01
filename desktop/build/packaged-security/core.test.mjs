@@ -21,6 +21,7 @@ import {
   runProcess,
   validateDriverResult,
   validateExecutablePath,
+  waitForSandboxedRenderers,
 } from './core.mjs';
 
 function temporary(t) {
@@ -287,4 +288,72 @@ test('inspection failures identify only the relative packaged file', async t => 
     () => inspectPackagedApp(fixture.executable),
     error => /dist\/preload\.cjs/.test(error.message) && !error.message.includes(fixture.root),
   );
+});
+
+test('waitForSandboxedRenderers polls until seccomp reaches 2', async () => {
+  const reads = new Map();
+  const result = await waitForSandboxedRenderers([10, 20], {
+    timeoutMs: 1_000,
+    read: pid => {
+      const count = (reads.get(pid) ?? 0) + 1;
+      reads.set(pid, count);
+      if (pid === 20) return { seccomp: 2, noNewPrivs: 1 };
+      return { seccomp: count === 1 ? 0 : 2, noNewPrivs: 1 };
+    },
+  });
+  assert.equal(result, undefined);
+  assert.equal(reads.get(10), 2);
+  assert.equal(reads.get(20), 1);
+});
+
+test('waitForSandboxedRenderers rejects pending seccomp values at timeout', async () => {
+  for (const seccomp of [0, 1, null]) {
+    const calls = [];
+    await assert.rejects(
+      () => waitForSandboxedRenderers([10, 20], {
+        timeoutMs: 0,
+        read: pid => {
+          calls.push(pid);
+          return pid === 10 ? { seccomp: 2, noNewPrivs: 1 } : { seccomp, noNewPrivs: 1 };
+        },
+      }),
+      { message: 'Packaged renderer is not seccomp sandboxed' },
+    );
+    assert.deepEqual(calls, [10, 20]);
+  }
+});
+
+test('waitForSandboxedRenderers rejects immediately on null reads', async () => {
+  for (const responses of [[null], [{ seccomp: 0, noNewPrivs: 1 }, null]]) {
+    const reads = new Map();
+    await assert.rejects(
+      () => waitForSandboxedRenderers([10, 20], {
+        timeoutMs: 1_000,
+        read: pid => {
+          const count = (reads.get(pid) ?? 0) + 1;
+          reads.set(pid, count);
+          if (pid === 20) return { seccomp: 2, noNewPrivs: 1 };
+          return responses[count - 1];
+        },
+      }),
+      { message: 'Packaged renderer is not seccomp sandboxed' },
+    );
+    assert.equal(reads.get(10), responses.length);
+    assert.equal(reads.get(20), 1);
+  }
+});
+
+test('waitForSandboxedRenderers polls a pending renderer until timeout', async () => {
+  let reads = 0;
+  await assert.rejects(
+    () => waitForSandboxedRenderers([10], {
+      timeoutMs: 30,
+      read: () => {
+        reads += 1;
+        return { seccomp: 0, noNewPrivs: 1 };
+      },
+    }),
+    { message: 'Packaged renderer is not seccomp sandboxed' },
+  );
+  assert.ok(reads > 1);
 });

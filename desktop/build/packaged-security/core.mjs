@@ -450,6 +450,20 @@ export function readLinuxProcessSandbox(pid) {
   }
 }
 
+export async function waitForSandboxedRenderers(pids, { read = readLinuxProcessSandbox, timeoutMs = 5_000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let pending = pids;
+  for (;;) {
+    const states = pending.map(pid => [pid, read(pid)]);
+    pending = states.filter(([, sandbox]) => sandbox?.seccomp !== 2).map(([pid]) => pid);
+    if (!pending.length) return;
+    if (states.some(([, sandbox]) => !sandbox) || Date.now() >= deadline) {
+      throw new Error('Packaged renderer is not seccomp sandboxed');
+    }
+    await delay(10);
+  }
+}
+
 export function redactText(value, replacements = []) {
   let text = String(value ?? '');
   const ordered = [...replacements].filter(([needle]) => typeof needle === 'string' && needle.length > 0)
