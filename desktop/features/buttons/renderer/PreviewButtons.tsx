@@ -34,11 +34,6 @@ export function PreviewButtons({place, controls, selected, onSelect, onChange, o
     nodes.current.get(id)?.focus();
   });
 
-  const select = (id: string) => {
-    pendingFocus.current = id;
-    onSelect(id);
-  };
-
   const move = (id: string, to: number) => {
     if (isDisabled) return;
     const from = ids.indexOf(id);
@@ -82,7 +77,7 @@ export function PreviewButtons({place, controls, selected, onSelect, onChange, o
                   event.dataTransfer.setData(MIME, button.id);
                 }}
                 onDragEnd={() => { dragged.current = null; }}
-                onClick={() => select(button.id)}
+                onClick={() => onSelect(button.id)}
                 onKeyDown={event => {
                   if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
                     event.preventDefault();
@@ -91,7 +86,7 @@ export function PreviewButtons({place, controls, selected, onSelect, onChange, o
                   }
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
-                    select(button.id);
+                    onSelect(button.id);
                   }
                 }} />
             </HStack>

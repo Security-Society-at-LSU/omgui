@@ -57,6 +57,9 @@ async function edit(contents) {
     [...paneFor('profiles').querySelectorAll('.profile-chat-composer button')].some(button => button.innerText.includes('Station')));
   await clickButton(contents, 'pin', scope);
   await clickButton(contents, 'Station', scope);
+  await clickButton(contents, 'Station', scope);
+  await typeIn(contents, 'Tooltip', 'Go');
+  await expectPage(contents, 'focus to stay in the field after typing', () => document.activeElement?.getAttribute('data-editor-field') === 'Tooltip');
   assert.equal(await evaluate(contents, () => document.querySelectorAll('.astryx-toast').length), 0, 'selecting never runs the button');
 }
 
