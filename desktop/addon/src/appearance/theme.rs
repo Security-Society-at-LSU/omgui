@@ -6,6 +6,7 @@ use crate::runtime::Lease;
 use omgui_napi::{blocking, config_edit, Operation};
 
 const EDIT_BYTES: usize = 8192;
+const DRAFT_BYTES: usize = 4 * 1024 * 1024;
 
 #[napi]
 pub(crate) async fn theme_read(data_dir: String, dark: bool, revision: Option<String>) -> Result<String> {
@@ -13,6 +14,25 @@ pub(crate) async fn theme_read(data_dir: String, dark: bool, revision: Option<St
     blocking(move || {
         let snapshot = ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).read(dark, revision.as_deref());
         serde_json::to_string(&snapshot).operation("Serialize theme")
+    }).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ThemeDraft {
+    pub(crate) target: ThemeTarget,
+    pub(crate) commands: Vec<ThemeCommand>,
+}
+
+#[napi]
+pub(crate) async fn theme_preview(data_dir: String, json: String) -> Result<String> {
+    if json.len() > DRAFT_BYTES { return Err(Error::from_reason("Theme preview request is too large")); }
+    let ThemeDraft { target, commands } = serde_json::from_str(&json).operation("Read theme preview")?;
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || {
+        let snapshot = ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).preview(&target, commands)
+            .map_err(|e| Error::from_reason(e.message))?;
+        serde_json::to_string(&snapshot).operation("Serialize theme preview")
     }).await
 }
 
@@ -37,6 +57,21 @@ mod tests {
 
     fn request(snapshot: &serde_json::Value, command: &str) -> String {
         format!(r#"{{"target":{},"command":{command}}}"#, snapshot["target"])
+    }
+
+    #[tokio::test]
+    async fn previewing_a_draft_resolves_it_without_changing_the_theme() {
+        with_workspace(async |dir| {
+            let before = response(theme_read(dir.into(), false, None).await);
+            let draft = |commands: &str| format!(r#"{{"target":{},"commands":{commands}}}"#, before["target"]);
+            let preview = response(theme_preview(dir.into(), draft(r##"[{"kind":"override","key":"color.accent","value":"#123456"}]"##)).await);
+            assert_eq!(preview["values"]["color.accent"], "#123456");
+            assert!(preview["target"].is_null());
+            expect_message(theme_preview(dir.into(), draft(r#"[{"kind":"delete","id":"paper"}]"#)).await, "can't be changed from a draft");
+            expect_message(theme_preview(dir.into(), " ".repeat(DRAFT_BYTES + 1)).await, "too large");
+            let revision = before["revision"].as_str().unwrap();
+            assert!(response(theme_read(dir.into(), false, Some(revision.into())).await).is_null());
+        }).await;
     }
 
     #[tokio::test]

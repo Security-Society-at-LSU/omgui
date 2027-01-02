@@ -20,6 +20,7 @@ pub use assets::Asset;
 
 const PROFILE_BYTES: u64 = 2 * 1024 * 1024;
 const DIAGNOSTICS: usize = 128;
+const MAX_DRAFT_EDITS: usize = 512;
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub struct ThemeService<'a, C> {
@@ -262,6 +263,27 @@ fn validate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+struct Opened<'a, C: ThemeCodec<toml::Table>> {
+    config_path: PathBuf,
+    raw: Option<Vec<u8>>,
+    config: Config,
+    preferred: Variant,
+    source: ProfileSource<'a, C>,
+    name: String,
+    before: Appearance,
+}
+
+impl<C: ThemeCodec<toml::Table>> Opened<'_, C> {
+    fn clears_color_scheme(&self, commands: &[ThemeCommand]) -> bool {
+        self.config.color_scheme.is_some()
+            && commands.iter().any(|command| matches!(command, ThemeCommand::Select { id } if id == ThemeRef::SYSTEM))
+    }
+
+    fn clear_color_scheme(&self) -> Result<()> {
+        self.raw.as_deref().map_or(Ok(()), |original| clear_legacy_color_scheme(&self.config_path, original))
+    }
+}
+
 impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
     pub fn new(data: &'a Path, codec: &'a C) -> Self { Self { data, codec } }
 
@@ -293,28 +315,35 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
             Err(e) => { notices.push(e.to_string()); (Appearance::default(), None) }
         };
         let target = editable.then(|| theme_target(&config, dark, &appearance, files));
-        let (catalog, warnings) = ThemeCatalog::scan(&themes);
+        let profile_fonts = source.ok().map(|profile| profile.path.with_file_name("fonts"));
+        Some(self.describe(&appearance, preferred, profile_fonts.as_deref(), notices, (revision, target, profile_name)))
+    }
+
+    fn describe(
+        &self, appearance: &Appearance, preferred: Variant, profile_fonts: Option<&Path>, mut notices: Vec<String>,
+        (revision, target, profile_name): (String, Option<ThemeTarget>, Option<String>),
+    ) -> ThemeSnapshot {
+        let (catalog, warnings) = self.catalog();
         notices.extend(warnings);
-        let (set, mut wire, errors) = wire::resolve(&catalog, &appearance, preferred);
+        let (set, mut wire, errors) = wire::resolve(&catalog, appearance, preferred);
         let mut choices: Vec<_> = THEMES.iter().map(|&(id, name, _)| ThemeChoice { id: id.into(), name: name.into(), extends: None }).collect();
         choices.extend(catalog.user_themes().iter().map(|t| ThemeChoice { id: t.id.clone(), name: t.name.clone(), extends: t.extends.clone() }));
-        let active = if choices.iter().any(|c| c.id == appearance.theme.as_str()) { appearance.theme.0 } else { ThemeRef::SYSTEM.into() };
+        let active = if choices.iter().any(|c| c.id == appearance.theme.as_str()) { appearance.theme.0.clone() } else { ThemeRef::SYSTEM.into() };
         notices.extend(errors.into_iter().map(|e| e.to_string()));
-        let profile_fonts = source.ok().map(|profile| profile.path.with_file_name("fonts"));
-        let assets = assets::collect(&set, profile_fonts.as_deref(), &mut wire, &mut notices);
+        let assets = assets::collect(&set, profile_fonts, &mut wire, &mut notices);
         notices.truncate(DIAGNOSTICS);
         for notice in &mut notices {
             if !notice.starts_with("Theme:") { notice.insert_str(0, "Theme: "); }
             notice.truncate(notice.floor_char_boundary(2048));
         }
-        Some(ThemeSnapshot {
+        ThemeSnapshot {
             schema_version: SCHEMA_VERSION,
             revision, target, active, profile_name, variant: set.variant.as_str(), choices, values: wire.values,
             overrides: wire.overrides, sources: wire.sources, recipes: wire.recipes, notices, assets,
-        })
+        }
     }
 
-    pub fn edit(&self, target: &ThemeTarget, command: ThemeCommand) -> Result<()> {
+    fn open(&self, target: &ThemeTarget) -> Result<Opened<'a, C>> {
         let path = self.codec.config_path(self.data);
         let raw = optional_document(&path).context("Read appearance preferences")?;
         let config = self.codec.config(raw.as_deref()).context("Read appearance preferences")?;
@@ -322,19 +351,18 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
             "The active profile changed. Review the profile before editing its theme.")?;
         let preferred = preferred(&config, target.system_dark);
         let source = ProfileSource::read(self.data, self.codec, &config).context("Read active profile")?;
-        let (_, before) = self.codec.appearance(source.profile()?.0);
-        let dir = self.data.join("themes");
-        let files = theme_files(&dir, Some(&source.path));
+        let (name, before) = self.codec.appearance(source.profile()?.0);
+        let files = theme_files(&self.data.join("themes"), Some(&source.path));
         Errc::Conflict.reject_if(theme_target(&config, target.system_dark, &before, files) != *target,
             "The theme changed. Review the current theme before trying again.")?;
-        let mut appearance = before.clone();
+        Ok(Opened { config_path: path, raw, config, preferred, source, name, before })
+    }
+
+    fn revise(&self, catalog: &ThemeCatalog, appearance: &mut Appearance, preferred: Variant, command: ThemeCommand) -> Result<()> {
         match command {
             ThemeCommand::Select { id } => {
-                Errc::InvalidArgument.reject_if(!builtin(&id) && ThemeCatalog::scan(&dir).0.user_theme(&id).is_none(), "Unknown theme")?;
+                Errc::InvalidArgument.reject_if(!builtin(&id) && catalog.user_theme(&id).is_none(), "Unknown theme")?;
                 appearance.theme = ThemeRef(id);
-                if appearance.theme.as_str() == ThemeRef::SYSTEM && config.color_scheme.is_some() && let Some(original) = raw.as_deref() {
-                    clear_legacy_color_scheme(&path, original)?;
-                }
             }
             ThemeCommand::Override { key, value } => {
                 if key.len() > 128 || !key.contains('.') || !key.split('.').all(|part| !part.is_empty()
@@ -347,11 +375,53 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
             ThemeCommand::Plain { value } => {
                 let base = if value { false } else {
                     let id = appearance.theme.as_str();
-                    let catalog = ThemeCatalog::scan(&dir).0;
                     ThemeCatalog::resolve_theme(id, &catalog.theme_chain(id), preferred, |_, _, _| {}).0.window.plain
                 };
                 crate::set_override(&mut appearance.overrides, "window.plain", (value || base).then_some(Value::Boolean(value)));
             }
+            ThemeCommand::Save { .. } | ThemeCommand::Export { .. } | ThemeCommand::Delete { .. } =>
+                return fail(Errc::InvalidArgument, "Theme files can't be changed from a draft"),
+        }
+        Ok(())
+    }
+
+    fn draft(&self, opened: &Opened<'a, C>, system_dark: bool, commands: Vec<ThemeCommand>) -> Result<(Appearance, Variant)> {
+        Errc::InvalidArgument.reject_if(commands.len() > MAX_DRAFT_EDITS, "Too many theme changes")?;
+        let follows_system = opened.clears_color_scheme(&commands);
+        let preferred = match follows_system {
+            true if system_dark => Variant::Dark,
+            true => Variant::Light,
+            false => opened.preferred,
+        };
+        let (catalog, _) = self.catalog();
+        let mut appearance = opened.before.clone();
+        for command in commands { self.revise(&catalog, &mut appearance, preferred, command)?; }
+        Ok((appearance, preferred))
+    }
+
+    pub fn preview(&self, target: &ThemeTarget, commands: Vec<ThemeCommand>) -> Result<ThemeSnapshot> {
+        let opened = self.open(target)?;
+        let (appearance, preferred) = self.draft(&opened, target.system_dark, commands)?;
+        let mut hash = DefaultHasher::new();
+        (&target.revision, preferred == Variant::Dark, appearance.theme.as_str(), appearance.overrides.to_string()).hash(&mut hash);
+        let fonts = opened.source.path.with_file_name("fonts");
+        Ok(self.describe(&appearance, preferred, Some(&fonts), Vec::new(), (format!("{:016x}", hash.finish()), None, Some(opened.name))))
+    }
+
+    pub fn save_with(&self, target: &ThemeTarget, commands: Vec<ThemeCommand>, save: impl FnOnce(Appearance) -> Result<()>) -> Result<()> {
+        let opened = self.open(target)?;
+        let clears = opened.clears_color_scheme(&commands);
+        save(self.draft(&opened, target.system_dark, commands)?.0)?;
+        if clears { opened.clear_color_scheme()?; }
+        Ok(())
+    }
+
+    pub fn edit(&self, target: &ThemeTarget, command: ThemeCommand) -> Result<()> {
+        let opened = self.open(target)?;
+        let preferred = opened.preferred;
+        let dir = self.data.join("themes");
+        let mut appearance = opened.before.clone();
+        match command {
             ThemeCommand::Save { id, name, include_sizing, extend } => {
                 validate_id(&id)?;
                 let options = crate::SaveOptions { variant: preferred, include_sizing, extend };
@@ -368,8 +438,13 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
                 crate::delete_theme(&dir, &id).context("Delete theme")?;
                 if appearance.theme.as_str() == id { appearance.theme = ThemeRef::default(); }
             }
+            command => {
+                let clears = opened.clears_color_scheme(std::slice::from_ref(&command));
+                self.revise(&self.catalog().0, &mut appearance, preferred, command)?;
+                if clears { opened.clear_color_scheme()?; }
+            }
         }
-        if appearance != before { source.write(&appearance)?; }
+        if appearance != opened.before { opened.source.write(&appearance)?; }
         Ok(())
     }
 }

@@ -19,9 +19,11 @@ use omgui_util_api::error::Errc;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
+use crate::appearance::ThemeDraft;
 use crate::configuration::load_config;
 use crate::configuration::preferences;
-use omgui_napi::{Operation, invalid as invalid_arg, invalid_if, operation_error};
+use omgui_theme::api::ThemeService;
+use omgui_napi::{Operation, config_edit, invalid as invalid_arg, invalid_if, operation_error};
 
 mod plans;
 use plans::{ButtonPlans, Plan, PlanSpec, Workspace};
@@ -165,6 +167,17 @@ struct CreateProfileInput {
     chat_first_preview: bool,
     #[serde(default)]
     layout: Option<LayoutDto>,
+    #[serde(default)]
+    controls: Option<ControlsInput>,
+    #[serde(default)]
+    appearance: Option<ThemeDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlsInput {
+    buttons: Vec<DesktopButton>,
+    bars: Vec<BarInput>,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +188,8 @@ struct SaveProfileInput {
     layout: Option<LayoutEdit>,
     #[serde(default)]
     controls: Option<ControlsEdit>,
+    #[serde(default)]
+    appearance: Option<ThemeDraft>,
 }
 
 #[derive(Deserialize)]
@@ -414,7 +429,7 @@ pub(crate) async fn profiles_switch(data_dir: String, slug: String) -> Result<St
 
 #[napi]
 pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<String> {
-    let input: CreateProfileInput = decode_json(&input, "create profile request")?;
+    let input: CreateProfileInput = decode_bounded(&input, MAX_SAVE_BYTES, "create profile request")?;
     let name = check_name(&input.name)?.to_owned();
     check_slug(&input.source_slug)?;
     let requested_layout = input.layout.map(convert_layout).transpose()?;
@@ -429,8 +444,15 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
         } else if let Some(layout) = requested_layout {
             source.layout = layout;
         }
-        let created_slug = store
-            .create_from(&name, &source, &input.source_slug).operation("Create profile")?;
+        if let Some(ControlsInput { buttons, bars }) = input.controls {
+            let (buttons, bars) = validate_controls_input(&source, buttons, bars)?;
+            source.replace_controls(buttons, bars);
+        }
+        let mut created_slug = String::new();
+        write_with_theme(data_dir, input.appearance, source, |source| {
+            created_slug = store.create_from(&name, source, &input.source_slug)?;
+            Ok(())
+        })?;
         let snapshot = snapshot_locked(data_dir, store)?;
         encode_json(&ProfileResult::Created { created_slug, snapshot }, "Serialize created profile")
     }).await
@@ -459,9 +481,9 @@ pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<St
 pub(crate) async fn profiles_save(data_dir: String, input: String) -> Result<String> {
     let input: SaveProfileInput = decode_bounded(&input, MAX_SAVE_BYTES, "profile changes")?;
     check_slug(&input.slug)?;
-    invalid_if(input.layout.is_none() && input.controls.is_none(), "Choose something to save")?;
+    invalid_if(input.layout.is_none() && input.controls.is_none() && input.appearance.is_none(), "Choose something to save")?;
     let layout = input.layout.map(|edit| Ok::<_, Error>((edit.revision, convert_layout(edit.value)?))).transpose()?;
-    change_profiles(data_dir, move |_, store, config| {
+    change_profiles(data_dir, move |data_dir, store, config| {
         invalid_if(input.slug != config.profile, "The active profile changed. Review it before saving.")?;
         let (mut profile, _, _) = load_profile_or_seed(store, config, &input.slug)?;
         let current = Revisions::of(&profile);
@@ -476,8 +498,20 @@ pub(crate) async fn profiles_save(data_dir: String, input: String) -> Result<Str
             let (buttons, bars) = validate_controls_input(&profile, edit.buttons, edit.bars)?;
             profile.replace_controls(buttons, bars);
         }
-        store.save(&input.slug, &profile).operation("Save profile")
+        write_with_theme(data_dir, input.appearance, profile, |profile| store.save(&input.slug, profile))
     }).await
+}
+
+fn write_with_theme(
+    data_dir: &Path, appearance: Option<ThemeDraft>, mut profile: Profile,
+    write: impl FnOnce(&Profile) -> omgui_util_api::error::Result<()>,
+) -> Result<()> {
+    let Some(ThemeDraft { target, commands }) = appearance else { return write(&profile).operation("Save profile") };
+    let _edit = config_edit();
+    ThemeService::new(data_dir, &omgui_settings::app::ThemePreferences).save_with(&target, commands, |appearance| {
+        profile.appearance = appearance;
+        write(&profile)
+    }).map_err(|e| Error::from_reason(e.message))
 }
 
 #[napi]
@@ -1035,6 +1069,40 @@ mod tests {
             expect_message(save(&third, &first).await, "The profile's buttons changed since they were loaded");
             assert_eq!(fs::read(&file).unwrap(), bytes);
             save(&third, &third).await.unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn an_appearance_draft_saves_with_the_rest_or_not_at_all() {
+        with_workspace(async |dir| {
+            let before = response(save_controls(dir, json!([files_button("a")]), json!([])).await);
+            let themes = omgui_theme::api::ThemeService::new(Path::new(dir), &omgui_settings::app::ThemePreferences);
+            let theme = || themes.read(false, None).unwrap();
+            let target = json!(theme().target);
+            let accent = |value: &str| json!({"target": target, "commands": [{"kind": "override", "key": "color.accent", "value": value}]});
+            let request = |appearance: serde_json::Value, slug: &str| json!({
+                "slug": slug, "appearance": appearance, "controls": controls_edit(&before, json!([files_button("b")]), json!([])),
+            });
+            let file = Path::new(dir).join("profiles/default/profile.toml");
+            let bytes = fs::read(&file).unwrap();
+            expect_message(profiles_save(dir.into(), request(accent("not a color"), "default").to_string()).await, "Invalid theme override");
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+
+            let copy = json!({"name": "Copy", "sourceSlug": "default", "chatFirstPreview": false, "appearance": accent("#654321"),
+                "controls": {"buttons": [files_button("c")], "bars": []}});
+            let created = response(profiles_create(dir.into(), copy.to_string()).await);
+            assert_eq!((created["createdSlug"].as_str(), fs::read(&file).unwrap()), (Some("copy"), bytes), "saving as leaves the source alone");
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let copied = store.load("copy").unwrap();
+            assert_eq!(copied.buttons, [open_button("c")]);
+            assert!(copied.appearance.overrides.to_string().contains("#654321"));
+
+            let saved = response(profiles_save(dir.into(), request(accent("#123456"), "default").to_string()).await);
+            assert_eq!(saved["active"]["buttons"][0]["id"], "b");
+            assert_eq!(theme().overrides["color.accent"], "#123456");
+            let stale = json!({"slug": "default", "appearance": accent("#abcdef")});
+            expect_message(profiles_save(dir.into(), stale.to_string()).await, "The theme changed");
+            assert_eq!(theme().overrides["color.accent"], "#123456");
         }).await;
     }
 
