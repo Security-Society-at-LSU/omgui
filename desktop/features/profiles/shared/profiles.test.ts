@@ -178,6 +178,26 @@ test('profile requests enforce their arity and payload shapes before IPC', () =>
     /Invalid create profile input/);
 });
 
+test('appearance drafts reach both saves whole and are refused when they are not aimed at one exact theme', () => {
+  const appearance = {
+    target: {profileSlug: 'work', revision: '0123456789abcdef', systemDark: true},
+    commands: [{kind: 'select', id: 'aurora'}, {kind: 'override', key: 'color.accent', value: null}],
+  };
+  const save = {slug: 'work', appearance};
+  const create = {name: 'Copy', sourceSlug: 'work', chatFirstPreview: false, controls: {buttons: [button], bars: []}, appearance};
+  assert.deepEqual(profilesRequests.profilesSave.parse([save]), [save]);
+  assert.deepEqual(profilesRequests.profilesCreate.parse([create]), [create]);
+  for (const bad of [
+    {...appearance, extra: 1}, {...appearance, commands: 'select'}, {...appearance, commands: [1]},
+    {...appearance, target: {...appearance.target, revision: 'latest'}},
+    {...appearance, target: {...appearance.target, profileSlug: '../work'}},
+    {...appearance, target: {...appearance.target, systemDark: 'yes'}},
+  ]) {
+    assert.throws(() => profilesRequests.profilesSave.parse([{slug: 'work', appearance: bad}]), TypeError);
+    assert.throws(() => profilesRequests.profilesCreate.parse([{...create, appearance: bad}]), TypeError);
+  }
+});
+
 test('create results wrap a parsed snapshot and reject malformed nests', () => {
   assert.deepEqual(parseProfileCreateResult({createdSlug: 'work', snapshot: clone(snapshot)}),
     {createdSlug: 'work', snapshot} satisfies ProfileCreateResult);

@@ -1,0 +1,88 @@
+.workspace-manager {
+  min-inline-size: 0;
+  container: workspace / size;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.workspace-manager > header {
+  flex: none;
+  max-block-size: 45%;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+.workspace-manager .workspace-editor {
+  flex: 1;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.workspace-manager .profile-stage,
+.workspace-manager .profile-inspector,
+.workspace-manager [data-workspace-field] {
+  min-inline-size: 0;
+}
+
+.workspace-manager .profile-stage {
+  flex: none;
+  padding-inline: var(--spacing-3);
+}
+
+.workspace-manager .profile-canvas-frame {
+  container: profile-canvas / inline-size;
+  overflow: auto;
+  scrollbar-width: thin;
+  border-radius: var(--radius-container);
+}
+
+.workspace-manager .theme-preview {
+  inline-size: 60rem;
+  block-size: 34rem;
+  zoom: clamp(0.45, tan(atan2(100cqi, 60rem)), 1);
+}
+
+.workspace-manager .profile-canvas {
+  inline-size: 100%;
+  block-size: 100%;
+  padding: var(--spacing-3);
+  background-color: var(--color-background-body);
+  color: var(--color-text-primary);
+}
+
+.workspace-manager .profile-chat-message {
+  flex: 1;
+  min-block-size: 0;
+  overflow: hidden;
+}
+
+.workspace-manager .profile-chat-composer {
+  flex: none;
+  border-radius: var(--radius-container);
+  background-color: var(--color-background-card);
+}
+
+@container workspace (block-size < 26rem) {
+  .workspace-manager > header,
+  .workspace-manager .workspace-editor {
+    flex: none;
+    max-block-size: none;
+    overflow: visible;
+  }
+}
+
+@container workspace (inline-size >= 48rem) {
+  .workspace-manager .workspace-editor {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(18rem, 1fr);
+    align-items: start;
+    align-content: start;
+  }
+
+  .workspace-manager .profile-stage {
+    position: sticky;
+    inset-block-start: 0;
+  }
+}

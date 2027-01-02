@@ -72,6 +72,7 @@ function setupThemeHost(snapshot: ThemeSnapshot, workArea = {width: 1920, height
   };
   const native: ThemeNative = {
     themeRead: async () => JSON.stringify(snapshot),
+    themePreview: async () => assert.fail('only a draft previews'),
     themeEdit: async () => {},
     themeWindowCaption: () => {},
   };
@@ -89,6 +90,7 @@ test('a theme edit from a browser is saved and refreshes the workspace', async (
   const actions = browserActions(() => ({}) as BrowserWindow, () => assert.fail('theme edits do not switch profiles'), change => {effects.push(change);});
   registerTheme(actions.share, {
     themeRead: async () => assert.fail('an edit must not read'),
+    themePreview: async () => assert.fail('an edit must not preview'),
     themeEdit: async (dir, edit) => {saved.push(dir, JSON.parse(edit));},
     themeWindowCaption: () => {},
   }, '/data');
@@ -96,6 +98,29 @@ test('a theme edit from a browser is saved and refreshes the workspace', async (
   await actions.invoke({}, themeRequests.themeEdit.channel, [edit]);
   assert.deepEqual(saved, ['/data', edit]);
   assert.deepEqual(effects, ['workspace']);
+});
+
+test('a draft preview never repaints the window, and only draft edits are accepted', async () => {
+  const snapshot = snapshotWithSizes({'window.opacity': '0.5'}, {'window.opacity': 'Custom'});
+  const handlers = new Map<string, Handler>();
+  const previewed: unknown[] = [];
+  registerTheme((request, run) => {
+    handlers.set(request.channel, async (sender, ...args) => run(sender, ...request.parse(args)));
+  }, {
+    themeRead: async () => assert.fail('a preview must not read'),
+    themeEdit: async () => assert.fail('a preview must not edit'),
+    themePreview: async (dir, draft) => { previewed.push(dir, JSON.parse(draft)); return JSON.stringify(snapshot); },
+    themeWindowCaption: () => assert.fail('a preview must not change the caption'),
+  }, '/data');
+  const main = fakeWindow({width: 1440, height: 900});
+  const preview = handlers.get(themeRequests.themePreview.channel)!;
+  const target = {profileSlug: 'default', revision: '0123456789abcdef', systemDark: false};
+  const draft = {target, commands: [{kind: 'select', id: 'dark'}, {kind: 'override', key: 'color.accent', value: null}]};
+  assert.deepEqual(await preview(main.window, draft), snapshot);
+  assert.deepEqual(previewed, ['/data', draft]);
+  assert.deepEqual(main.sizeCalls, []);
+  await assert.rejects(async () => preview(main.window, {target, commands: [{kind: 'delete', id: 'paper'}]}), /cannot be changed from a draft/);
+  await assert.rejects(async () => preview(main.window, {target, commands: 'all'}), /Invalid theme draft/);
 });
 
 test('applies first-run theme sizing when no saved placement exists', async () => {

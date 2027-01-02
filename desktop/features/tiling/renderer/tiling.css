@@ -458,3 +458,66 @@
   background: var(--color-background-body);
   border-radius: var(--radius-element);
 }
+
+.layout-preview {
+  display: flex;
+  inline-size: 100%;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+.layout-preview-split,
+.layout-preview-chunk {
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+.layout-preview-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
+}
+
+.layout-preview-pane[data-selected] {
+  outline: thin solid var(--color-accent);
+  outline-offset: -0.0625rem;
+}
+
+.layout-preview-strip {
+  flex: none;
+  padding: var(--spacing-1) var(--spacing-2);
+  background: var(--color-background-body);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.layout-preview-strip:focus-visible {
+  outline: thin solid var(--color-info);
+  outline-offset: -0.0625rem;
+}
+
+.layout-preview-pane[data-selected] > .layout-preview-strip {
+  color: var(--color-text-primary);
+  background: var(--color-accent-muted);
+}
+
+.layout-preview-strip [data-active] {
+  color: var(--color-text-primary);
+}
+
+.layout-preview-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}

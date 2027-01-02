@@ -108,6 +108,9 @@
       "path": "./tsconfig.project.feature.process-manager.contracts.json"
     },
     {
+      "path": "./tsconfig.project.feature.profile-editor.json"
+    },
+    {
       "path": "./tsconfig.project.feature.profiles.json"
     },
     {

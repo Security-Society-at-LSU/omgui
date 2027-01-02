@@ -1,9 +1,7 @@
-import type {ActiveProfile, CreateProfileInput, ProfileLayout, ProfilesSnapshot} from '../shared/api';
+import type {ActiveProfile, CreateProfileInput, ProfilesSnapshot} from '../shared/api';
 
 export interface ProfileLayoutCommands {
   readonly snapshot: {dirty: boolean} | undefined;
-  exportLayout(slug?: string, dirtyOnly?: boolean): ProfileLayout | undefined;
-  markSaved(): void;
   applyLayout(profile: ActiveProfile): void;
 }
 

@@ -8,7 +8,6 @@ import type {NotesApi} from '../../features/notes/shared/api';
 import {useDomainResource} from '../../ui/useDomainResource';
 import {rendererClient} from '../../ui/client';
 import {createPinStore} from './pins';
-import {WorkspaceManager, type WorkspaceTarget} from './WorkspaceManager';
 import {SessionTile, type SessionTab} from './SessionTile';
 import {TerminalTile} from './TerminalTile';
 import type {BuiltinInstance, LayoutRecovery} from '../../features/tiling/shared/api';
@@ -70,18 +69,24 @@ import {PeerMenu, PeersTile, providePeers} from '../../features/peers/renderer/w
 import {provideRemoteShell, RemoteShellPanel} from '../../features/remote-shell/renderer/wiring';
 import {
   TileWorkbench, manageTilesIcon, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, provideTiling, ompEditorDestination,
+  LayoutInspector, LayoutPreview, editableLayout, sameArrangement, electronLayoutToProfileLayout, profileLayoutToElectronLayout,
 } from '../../features/tiling/renderer/wiring';
-import type {ProfileButtonContext} from '../../features/profiles/shared/api';
+import type {ProfileButtonContext, ProfilesApi} from '../../features/profiles/shared/api';
 import {
-  ProfilesPanel, placedButtons, activateProfile, editProfile, getProfilesSnapshot, refreshProfiles, useProfilesSnapshot, useProfileEditor,
+  placedButtons, activateProfile, applyProfileChange, setProfiles, editProfile, getProfilesSnapshot, refreshProfiles, useProfilesSnapshot, useProfileEditor, ProfilesPanel,
 } from '../../features/profiles/renderer/wiring';
 import {
-  ButtonsPanel, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession, provideButtons,
+  LeaveProfileDialog, WorkspaceManager, createProfileDraft, provideProfileEditor, type WorkspaceTarget,
+} from '../../features/profile-editor/renderer/wiring';
+import {
+  ButtonEditor, PreviewButtons, buttonProblems, createButton, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession,
 } from '../../features/buttons/renderer/wiring';
 import {ModelsScreen, provideDomainScreens} from '../../features/domain-screens/renderer/wiring';
 import {UserTileBody, UserTileAuthor, useTileCatalog, provideUserTiles, UnavailableTile} from '../../features/user-tiles/renderer/wiring';
 import './workspace.css';
-import {ThemeAppearance, editTheme, duringProfileSwitch, attachTheme, useThoughtStream} from '../../features/theme/renderer/wiring';
+import {
+  ThemeAppearance, ThemePreview, useLiveTheme, editTheme, duringProfileSwitch, attachTheme, useThoughtStream, previewTheme, refreshThemeNow, getLiveTheme,
+} from '../../features/theme/renderer/wiring';
 
 import {AccountsPanel} from '../../features/accounts/renderer/wiring';
 import {DecisionCards, provideDecisions} from '../../features/decisions/renderer/wiring';
@@ -95,7 +100,7 @@ import type {SidebarPage} from '../../features/navigation/renderer/api';
 import type {SessionActionsApi} from '../../features/sessions/shared/api';
 
 const client = rendererClient<Pick<SessionActionsApi, 'listSessions' | 'moveSession'> & HostApi & WorkspaceApi & ComposerApi & TranscriptApi &
-  Pick<ProjectsApi, 'projectWorkspace' | 'chooseProjectFolder'> &
+  Pick<ProjectsApi, 'projectWorkspace' | 'chooseProjectFolder'> & Pick<ProfilesApi, 'profilesSave' | 'profilesCreate'> &
   Pick<NotesApi, 'listNoteProjects'>>;
 
 const bundledExtensions = [jamExtension];
@@ -110,13 +115,14 @@ const slots = {
   turnSurfaceReferences,
   applyModelChoice, invalidateModelCatalog, watchModelSettings,
   useDelegatedChildren,
-  useProfileEditor,
+  useProfileEditor, useProfilesSnapshot, useLiveTheme, buttonProblems, createButton,
   stepChatTextSize, useGlowSettings, useBusyMessageMode,
   useConversationStatus, useOutgoing, imageColor, imageTokens,
   AccountsPanel, HarnessesPanel, ChatImage, Composer, DecisionCards, DiffPanel, Elapsed, NewSessionControls, PendingMessage,
   FullOutputAction, ImageInspector, ExtensionSlot, LiveVoice, codeFences: mermaidFences, MessageContent,
   MobileChanges, MobileHost, MobileNav, ModelRoles, NotesPanel, PreviewScope, ProjectActionDialog, ProjectFileLink,
   SessionActionDialog, SessionControls, SheetTitle, SurfaceGallery, SurfaceReference, TerminalView,
+  ButtonEditor, LayoutInspector, LayoutPreview, PreviewButtons, ProfilesPanel, ThemePreview,
   ThemeAppearance, ToolPreview, ToolsPanel, UpdatesButton, UsageSummary, VoiceHistory, WebAppPanel, WebLink,
 };
 
@@ -128,7 +134,7 @@ const providers = [
   providePeers,
   provideVoice,
   provideTiling,
-  provideButtons,
+  provideProfileEditor,
   provideChat, provideComposer, provideDomainScreens, provideNavigation,
   providePreferences, provideRemoteShell, provideTranscript,
 ];
@@ -502,8 +508,32 @@ function WorkspaceContent() {
     });
     setLayoutRecovery(undefined);
   }, [layoutRecovery, toast]);
-  const switchProfile = useCallback((slug: string, discardFrom?: string) =>
-    duringProfileSwitch(() => activateProfile(slug, workbench, discardFrom)), []);
+  const [profileDraft] = useState(() => createProfileDraft({
+    sources: () => ({profile: getProfilesSnapshot()?.active, theme: getLiveTheme(), live: workbench.current?.snapshot}),
+    toProfileLayout: electronLayoutToProfileLayout,
+    fromProfileLayout: layout => profileLayoutToElectronLayout(layout),
+    editable: editableLayout,
+    sameArrangement,
+    previewTheme,
+    save: input => applyProfileChange(() => client().profilesSave(input)),
+    async create(input) {
+      const result = await client().profilesCreate(input);
+      setProfiles(result.snapshot);
+      return result;
+    },
+    adoptLayout: (layout, slug) => workbench.current?.adoptLayout(layout, slug),
+    markSaved: () => workbench.current?.markSaved(),
+    refreshTheme: refreshThemeNow,
+  }));
+  const openProfile = useCallback((slug: string) => duringProfileSwitch(() => activateProfile(slug, workbench)), []);
+  const switchProfile = useCallback(async (slug: string) => {
+    if (!await profileDraft.confirmLeave('switch')) return false;
+    await openProfile(slug);
+    return true;
+  }, [profileDraft, openProfile]);
+  const saveProfileAs = useCallback(async (name: string) => openProfile(await profileDraft.saveAs(name)), [profileDraft, openProfile]);
+  const confirmQuit = useCallback((prompting: () => Promise<void>) => profileDraft.confirmLeave('quit', prompting), [profileDraft]);
+  const tileTitles = useMemo(() => new Map(tileCatalog.definitions.map(({id, title}) => [id, title])), [tileCatalog.definitions]);
 
   const runWorkspaceCommand = useCallback((command: WorkspaceShortcutId, host?: HTMLElement | null, current = id) => {
     switch (command) {
@@ -680,7 +710,7 @@ function WorkspaceContent() {
       },
       selectTheme: theme => editTheme({kind: 'select', id: theme}),
       setThemeOverride: (key, value) => editTheme({kind: 'override', key, value}),
-      switchProfile: slug => editProfile(() => switchProfile(slug)),
+      switchProfile: slug => editProfile(async () => { await switchProfile(slug); }),
       copyText: text => navigator.clipboard.writeText(text),
     };
   }
@@ -893,20 +923,12 @@ function WorkspaceContent() {
     btw: useCallback(({shown}) => (
       <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={focusSidebarSearch} />
     ), [id, focusSidebarSearch]),
-    profiles: useCallback(({host, instance}) => <WorkspaceManager
+    profiles: useCallback(({instance}) => <WorkspaceManager
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
-      profiles={<ProfilesPanel
-        switchProfile={switchProfile}
-        workspace={workbench}
-        openTemplates={name => setTemplates({name, host})}
-        toggleLayoutLock={() => workbench.current?.runLayoutCommand('layout.lock.toggle')}
-      />}
-      appearance={<ThemeAppearance inWorkspace />}
-      buttons={<>
-        <ProfileButtonBar label="Workspace buttons" buttons={workspaceButtons} run={runButton} />
-        <ButtonsPanel run={runButton} />
-      </>}
-    />, [workspaceTarget, switchProfile, workspaceButtons, runButton]),
+      draft={profileDraft} reopen={() => workbench.current?.openTile(instance)} titles={tileTitles} switchProfile={switchProfile} saveAs={saveProfileAs} run={runButton}
+      toggleLayoutLock={() => workbench.current?.runLayoutCommand('layout.lock.toggle')}
+      workspaceButtons={<ProfileButtonBar label="Workspace buttons" buttons={workspaceButtons} run={runButton} />}
+    />, [workspaceTarget, profileDraft, tileTitles, switchProfile, saveProfileAs, workspaceButtons, runButton]),
     peers: useCallback(({instance}) => <PeersTile request={instance === 'peers' ? peerRequest : undefined}
       navigation={navigation} select={select} invalidateHistory={invalidateHistory} />, [peerRequest, navigation, select, invalidateHistory]),
     tools: useCallback(({detached, instance}) => <section className="standalone-tools" aria-label="Tools">
@@ -921,7 +943,7 @@ function WorkspaceContent() {
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
         sessionsPicker={sessionsPicker}
         addWorkspaceActions={addWorkspaceActions}
-        onLayoutRecovery={setLayoutRecovery} onApplyProfile={resetFileViews}
+        onLayoutChange={profileDraft.sourcesChanged} onLayoutRecovery={setLayoutRecovery} onApplyProfile={resetFileViews}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>
@@ -929,7 +951,7 @@ function WorkspaceContent() {
   );
   return (
     <section className="workspace" data-mobile-nav={mobileWeb || undefined}>
-      <NotesProvider project={active?.project ?? null} projects={projectList}>
+      <NotesProvider project={active?.project ?? null} projects={projectList} confirmClose={confirmQuit}>
       <SessionFeed value={sessionChanges}>
       <ActivitySessionProvider>
         {tabletSidebar && <Sidebar {...sidebarProps} mobile={mobileTools} />}
@@ -951,10 +973,12 @@ function WorkspaceContent() {
         onSelect={session => { setInboxOpen(false); select(session); }} />}
       {renderPages(id, localHarness, harnesses)}
       </SessionFeed>
+      <LeaveProfileDialog draft={profileDraft} />
       {templates && <TileDialogHost.Provider value={templates.host}>
         <LayoutTemplates initialName={templates.name} switchProfile={async (slug, review) => {
-          await switchProfile(slug);
-          if (review) setFileView('files', 'diff');
+          const switched = await switchProfile(slug);
+          if (switched && review) setFileView('files', 'diff');
+          return switched;
         }} onClose={() => setTemplates(undefined)} />
       </TileDialogHost.Provider>}
       {projects && <Dialog host={projects.host} aria-label="Projects" isOpen width="min(92dvw, 56rem)" maxHeight="85dvh" padding={0}

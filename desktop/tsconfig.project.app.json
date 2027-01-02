@@ -29,7 +29,6 @@
     "app/host/window-placement.ts",
     "app/renderer/SessionTile.tsx",
     "app/renderer/TerminalTile.tsx",
-    "app/renderer/WorkspaceManager.tsx",
     "app/renderer/bootstrap.tsx",
     "app/renderer/index.tsx",
     "app/renderer/pins.ts",
@@ -134,6 +133,9 @@
     },
     {
       "path": "./tsconfig.project.feature.process-manager.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.profile-editor.json"
     },
     {
       "path": "./tsconfig.project.feature.profiles.json"

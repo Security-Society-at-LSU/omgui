@@ -42,6 +42,13 @@ export interface CreateProfileInput {
   sourceSlug: string;
   chatFirstPreview: boolean;
   layout?: ProfileLayout;
+  controls?: ProfileControls;
+  appearance?: ProfileAppearanceDraft;
+}
+
+interface ProfileAppearanceDraft {
+  target: {profileSlug: string; revision: string; systemDark: boolean};
+  commands: readonly object[];
 }
 
 export type ProfileCreateResult = ReturnType<typeof parseProfileCreateResult>;
@@ -50,6 +57,7 @@ export interface ProfileSaveInput {
   slug: string;
   layout?: {revision: string; value: ProfileLayout};
   controls?: {revision: string; buttons: ProfileButton[]; bars: ProfileBar[]};
+  appearance?: ProfileAppearanceDraft;
 }
 
 export type ProfileExportResult = ReturnType<typeof parseProfileExportResult>;
@@ -109,7 +117,7 @@ export function isValidProfileSlug(value: unknown): value is string {
 export const PINNED_COMPOSER_BAR = 'pinned';
 
 export const BAR_PLACE_LABELS: Record<ProfilePlace, string> = {
-  topbar: 'Topbar',
+  topbar: 'Top bar',
   composer: 'Composer',
   tile: 'Workspace manager',
 };
@@ -122,53 +130,9 @@ export function deriveControlId(label: string): string {
     .join('-');
 }
 
-export function buttonBarIds(bars: readonly ProfileBar[], buttonId: string): string[] {
-  return bars.filter(bar => bar.buttons.includes(buttonId)).map(bar => bar.id);
-}
-
-export function unassignedButtons(bars: readonly ProfileBar[], buttons: readonly ProfileButton[]): ProfileButton[] {
-  const assigned = new Set<string>();
-  for (const bar of bars) {
-    for (const id of bar.buttons) assigned.add(id);
-  }
-  return buttons.filter(button => !assigned.has(button.id));
-}
-
 export interface ProfileControls {
   buttons: ProfileButton[];
   bars: ProfileBar[];
-}
-
-export function putButton(controls: ProfileControls, previousId: string | null, button: ProfileButton,
-  barIds: readonly string[]): ProfileControls {
-  const index = previousId === null
-    ? controls.buttons.length
-    : controls.buttons.findIndex(existing => existing.id === previousId);
-  if (index < 0) throw new Error(`Button \`${previousId}\` does not exist`);
-  if (controls.buttons.some((existing, at) => at !== index && existing.id === button.id)) {
-    throw new Error(`Duplicate button ID \`${button.id}\``);
-  }
-  const missing = barIds.find(id => !controls.bars.some(bar => bar.id === id));
-  if (missing !== undefined) throw new Error(`Unknown button bar \`${missing}\``);
-  const bars = controls.bars.map(bar => {
-    let required = barIds.includes(bar.id);
-    const slots: string[] = [];
-    for (const slot of bar.buttons) {
-      if (slot !== button.id && slot !== previousId) {
-        slots.push(slot);
-        continue;
-      }
-      if (!required) continue;
-      slots.push(button.id);
-      required = false;
-    }
-    if (required) slots.push(button.id);
-    return {...bar, buttons: slots};
-  });
-  const buttons = controls.buttons.slice();
-  if (index === controls.buttons.length) buttons.push(button);
-  else buttons[index] = button;
-  return {buttons, bars};
 }
 
 export function removeButton(controls: ProfileControls, id: string): ProfileControls {
@@ -178,30 +142,58 @@ export function removeButton(controls: ProfileControls, id: string): ProfileCont
   };
 }
 
-export function addBar(controls: ProfileControls, id: string, place: ProfilePlace): ProfileControls {
-  if (controls.bars.some(bar => bar.id === id)) {
-    throw new Error(`A bar with ID \`${id}\` already exists`);
+const NEW_BAR_IDS: Record<ProfilePlace, string> = {topbar: 'topbar', composer: PINNED_COMPOSER_BAR, tile: 'workspace'};
+
+function uniqueId(base: string, taken: (id: string) => boolean): string {
+  let id = base;
+  for (let n = 2; taken(id); n++) id = `${base.slice(0, MAX_CONTROL_ID - 4)}-${n}`;
+  return id;
+}
+
+export function uniqueButtonId(controls: ProfileControls, label: string, own?: string): string {
+  const base = deriveControlId(label).slice(0, MAX_CONTROL_ID).replace(/-+$/, '') || 'button';
+  return uniqueId(base, id => id !== own && controls.buttons.some(button => button.id === id));
+}
+
+function barsInPlace(bars: readonly ProfileBar[], place: ProfilePlace): ProfileBar[] {
+  const placed = bars.filter(bar => bar.place === place);
+  if (place === 'composer') placed.sort((a, b) => Number(b.id === PINNED_COMPOSER_BAR) - Number(a.id === PINNED_COMPOSER_BAR));
+  return placed;
+}
+
+export function idsInPlace(bars: readonly ProfileBar[], place: ProfilePlace): string[] {
+  return [...new Set(barsInPlace(bars, place).flatMap(bar => bar.buttons))];
+}
+
+export function setPlacement(controls: ProfileControls, id: string, place: ProfilePlace, shown: boolean): ProfileControls {
+  const placed = idsInPlace(controls.bars, place).includes(id);
+  if (placed === shown) return controls;
+  if (!shown) {
+    return {...controls, bars: controls.bars.map(bar => bar.place === place && bar.buttons.includes(id)
+      ? {...bar, buttons: bar.buttons.filter(slot => slot !== id)} : bar)};
   }
-  return {
-    buttons: controls.buttons,
-    bars: [...controls.bars, {id, place, buttons: []}],
-  };
+  const last = barsInPlace(controls.bars, place).at(-1);
+  if (last) {
+    return {...controls, bars: controls.bars.map(bar => bar === last ? {...bar, buttons: [...bar.buttons, id]} : bar)};
+  }
+  const bar = {id: uniqueId(NEW_BAR_IDS[place], candidate => controls.bars.some(other => other.id === candidate)), place, buttons: [id]};
+  return {...controls, bars: [...controls.bars, bar]};
 }
 
-export function moveBar(controls: ProfileControls, id: string, place: ProfilePlace): ProfileControls {
-  const index = controls.bars.findIndex(bar => bar.id === id);
-  if (index < 0) throw new Error(`Button bar \`${id}\` does not exist`);
-  const bars = controls.bars.slice();
-  bars[index] = {...bars[index], place};
-  return {buttons: controls.buttons, bars};
-}
-
-export function removeBar(controls: ProfileControls, id: string): ProfileControls {
-  const index = controls.bars.findIndex(bar => bar.id === id);
-  if (index < 0) throw new Error(`Button bar \`${id}\` does not exist`);
-  const bars = controls.bars.slice();
-  bars.splice(index, 1);
-  return {buttons: controls.buttons, bars};
+export function moveInPlace(controls: ProfileControls, id: string, place: ProfilePlace, to: number): ProfileControls {
+  const ids = idsInPlace(controls.bars, place);
+  const from = ids.indexOf(id);
+  const index = Math.min(ids.length - 1, Math.max(0, to));
+  if (from < 0 || index === from) return controls;
+  ids.splice(index, 0, ...ids.splice(from, 1));
+  const seen = new Set<string>();
+  const slots = new Map<string, string[]>();
+  let next = 0;
+  for (const bar of barsInPlace(controls.bars, place)) {
+    const size = bar.buttons.filter(slot => !seen.has(slot) && seen.add(slot)).length;
+    slots.set(bar.id, ids.slice(next, next += size));
+  }
+  return {...controls, bars: controls.bars.map(bar => bar.place === place ? {...bar, buttons: slots.get(bar.id)!} : bar)};
 }
 
 export const profileGestures = {
@@ -536,8 +528,31 @@ export function parsePreparedButton(raw: unknown): PreparedButton {
   };
 }
 
+function onlyKeys(value: unknown, keys: readonly string[], message: string) {
+  const obj = plainRecord(value, message);
+  if (Reflect.ownKeys(obj).some(key => typeof key !== 'string' || !keys.includes(key))) throw new TypeError(message);
+  return obj;
+}
+
+function parseControls(section: Record<string, unknown>): ProfileControls {
+  if (!Array.isArray(section.buttons) || !Array.isArray(section.bars)) throw new TypeError('Invalid profile controls');
+  return {buttons: section.buttons.map(button => parseButton(button, true)), bars: section.bars.map(parseProfileBar)};
+}
+
+function parseAppearance(value: unknown): ProfileAppearanceDraft {
+  const {target, commands} = hasExactKeys(value, ['target', 'commands'], 'Invalid appearance draft');
+  const {profileSlug, revision, systemDark} = hasExactKeys(target, ['profileSlug', 'revision', 'systemDark'], 'Invalid appearance draft');
+  if (typeof revision !== 'string' || !/^[0-9a-f]{16}$/.test(revision) || typeof systemDark !== 'boolean' ||
+    !Array.isArray(commands) || commands.length > 512) throw new TypeError('Invalid appearance draft');
+  return {
+    target: {profileSlug: parseProfileSlug(profileSlug), revision, systemDark},
+    commands: commands.map(command => plainRecord(command, 'appearance change')),
+  };
+}
+
 function parseCreateProfileInput(value: unknown): CreateProfileInput {
-  const obj = hasExactKeys(value, ['name', 'sourceSlug', 'chatFirstPreview'], 'Invalid create profile input', 'layout');
+  const obj = onlyKeys(value, ['name', 'sourceSlug', 'chatFirstPreview', 'layout', 'controls', 'appearance'], 'Invalid create profile input');
+  if (!['name', 'sourceSlug', 'chatFirstPreview'].every(key => Object.hasOwn(obj, key))) throw new TypeError('Invalid create profile input');
   if (typeof obj.chatFirstPreview !== 'boolean') throw new TypeError('Invalid chat-first preview flag');
   const result: CreateProfileInput = {
     name: parseProfileName(obj.name),
@@ -545,15 +560,15 @@ function parseCreateProfileInput(value: unknown): CreateProfileInput {
     chatFirstPreview: obj.chatFirstPreview,
   };
   if (obj.layout !== undefined) result.layout = parseProfileLayout(obj.layout);
+  if (obj.controls !== undefined) {
+    result.controls = parseControls(hasExactKeys(obj.controls, ['buttons', 'bars'], 'Invalid create profile input'));
+  }
+  if (obj.appearance !== undefined) result.appearance = parseAppearance(obj.appearance);
   return result;
 }
 
 function parseProfileSaveInput(value: unknown): ProfileSaveInput {
-  const obj = plainRecord(value, 'profile save input');
-  const allowed: Record<string, true> = {slug: true, layout: true, controls: true};
-  if (Reflect.ownKeys(obj).some(key => typeof key !== 'string' || allowed[key] !== true)) {
-    throw new TypeError('Invalid profile save input');
-  }
+  const obj = onlyKeys(value, ['slug', 'layout', 'controls', 'appearance'], 'Invalid profile save input');
   const result: ProfileSaveInput = {slug: parseProfileSlug(obj.slug)};
   if (Object.hasOwn(obj, 'layout')) {
     const section = hasExactKeys(obj.layout, ['revision', 'value'], 'Invalid layout save');
@@ -564,16 +579,10 @@ function parseProfileSaveInput(value: unknown): ProfileSaveInput {
   }
   if (Object.hasOwn(obj, 'controls')) {
     const section = hasExactKeys(obj.controls, ['revision', 'buttons', 'bars'], 'Invalid controls save');
-    if (!Array.isArray(section.buttons) || !Array.isArray(section.bars)) {
-      throw new TypeError('Invalid controls save');
-    }
-    result.controls = {
-      revision: parseRevision(section.revision, 'controls revision'),
-      buttons: section.buttons.map(button => parseButton(button, true)),
-      bars: section.bars.map(parseProfileBar),
-    };
+    result.controls = {revision: parseRevision(section.revision, 'controls revision'), ...parseControls(section)};
   }
-  if (!result.layout && !result.controls) throw new TypeError('Invalid profile save input');
+  if (Object.hasOwn(obj, 'appearance')) result.appearance = parseAppearance(obj.appearance);
+  if (!result.layout && !result.controls && !result.appearance) throw new TypeError('Invalid profile save input');
   return result;
 }
 

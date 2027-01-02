@@ -7,26 +7,31 @@ import {
 import {ActionDialog} from '../../../ui/TileDialog';
 import type {ProfileSummary} from '../shared/api';
 import {copyProfileName} from './profilesModel';
-import {UnreadableProfile, useProfileEditor, type ProfileWorkspace} from './profilesStore';
+import {useProfileEditor} from './profilesStore';
 import './profiles.css';
 
 interface ProfilesPanelProps {
-  switchProfile: (slug: string, discardFrom?: string) => Promise<void>;
-  workspace: ProfileWorkspace;
-  openTemplates: (name: string) => void;
+  switchProfile: (slug: string) => Promise<boolean>;
   toggleLayoutLock: () => void;
+  changes: readonly string[];
+  blocked: boolean;
+  saving: boolean;
+  save: () => void;
+  discard: () => void;
+  saveAs: (name: string) => Promise<void>;
 }
 
 const banner = {container: 'section', collapsible: false} as const;
 const titles = {
-  rename: 'Rename profile', copy: 'Save profile as', preview: 'Chat-first preview', delete: 'Delete profile',
+  rename: 'Rename profile', copy: 'Duplicate profile', saveAs: 'Save as a new profile', preview: 'Chat-first preview', delete: 'Delete profile',
 };
 type ProfileEdit = {slug: string; kind: keyof typeof titles; initialName: string};
 
-export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
-  const {snapshot, error, loading, busy, notice, setError, mutate, update, createProfile, refresh, saveLayout} = useProfileEditor();
+export function ProfilesPanel({switchProfile, toggleLayoutLock, changes, blocked, saving, save, discard, saveAs}: ProfilesPanelProps) {
+  const {snapshot, error, loading, busy: working, notice, setError, mutate, update, createProfile, refresh} = useProfileEditor();
+  const busy = working || saving;
+  const [discarding, setDiscarding] = useState(false);
   const [editing, setEditing] = useState<ProfileEdit>();
-  const [recovery, setRecovery] = useState<{from: string; to: string}>();
   const [imported, setImported] = useState<string>();
   const active = snapshot?.active;
   const profiles = snapshot?.profiles ?? [];
@@ -36,14 +41,8 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
   const dialog = editing?.kind === 'delete' && !deleting ? undefined : editing;
   const close = () => setEditing(undefined);
 
-  const switchTo = (slug: string, discardFrom?: string) => void mutate(async () => {
-    try {
-      await switchProfile(slug, discardFrom);
-    } catch (cause) {
-      if (!(cause instanceof UnreadableProfile)) throw cause;
-      setRecovery({from: cause.slug, to: slug});
-      return;
-    }
+  const switchTo = (slug: string) => void mutate(async () => {
+    if (!await switchProfile(slug)) return;
     if (imported === slug) setImported(undefined);
     return `Switched to profile ${profile(slug)?.name ?? slug}.`;
   });
@@ -51,7 +50,7 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
   const edit = (slug: string, kind: ProfileEdit['kind']) => {
     setError(undefined);
     const name = profile(slug)?.name ?? slug;
-    const initialName = kind === 'copy' ? copyProfileName(profiles, slug) :
+    const initialName = kind === 'copy' || kind === 'saveAs' ? copyProfileName(profiles, slug) :
       kind === 'preview' ? `${name} Chat-first Preview` : name;
     setEditing({slug, kind, initialName});
   };
@@ -61,8 +60,14 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
     const {slug, kind} = editing;
     if (kind === 'rename') return void update(() => client().profilesRename(slug, name), undefined, close);
     if (kind === 'delete') return void update(() => client().profilesDelete(slug), `Deleted profile ${slug}.`, close);
-    const layout = kind === 'copy' && slug === snapshot?.activeSlug ? workspace.current?.exportLayout() : undefined;
-    void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})}, close);
+    if (kind === 'saveAs') {
+      return void mutate(async () => {
+        await saveAs(name);
+        close();
+        return `Saved as ${name}.`;
+      });
+    }
+    void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview'}, close);
   };
 
   const importProfile = () => void mutate(async commit => {
@@ -79,7 +84,7 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
   });
 
   const editItems = (slug: string, current: boolean) => <>
-    <DropdownMenuItem label={current ? 'Save profile as…' : 'Duplicate…'} isDisabled={current && !active} onClick={() => edit(slug, 'copy')} />
+    <DropdownMenuItem label="Duplicate…" isDisabled={current && !active} onClick={() => edit(slug, 'copy')} />
     <DropdownMenuItem label="Rename…" onClick={() => edit(slug, 'rename')} />
     <DropdownMenuItem label="Make chat-first preview…" isDisabled={current && !active} onClick={() => edit(slug, 'preview')} />
     {!current && <DropdownMenuItem label="Delete…" variant="destructive" onClick={() => edit(slug, 'delete')} />}
@@ -100,12 +105,11 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
                 label={row.name} description={row.slug} isDisabled={busy} />)}
             </DropdownMenuRadioGroup>
           </DropdownMenu>
-          <Button className="workspace-save-layout" label="Save current layout" size="sm" variant="primary"
-            isDisabled={busy || !active} onClick={() => { if (active) void mutate(() => saveLayout(active.slug, workspace)); }}>
-            Save layout
-          </Button>
-          <Button label="Layout templates" size="sm" variant="ghost" isIconOnly icon={<Icon icon="viewColumns" />}
-            tooltip="Layout templates" isDisabled={busy || !active} onClick={() => openTemplates('')} />
+          <Button label="Save" size="sm" variant="primary" isLoading={saving}
+            isDisabled={busy || blocked || !active || !changes.length} onClick={save} />
+          <Button label="Save as…" size="sm" variant="secondary" isDisabled={busy || !active}
+            onClick={() => edit(snapshot.activeSlug, 'saveAs')} />
+          <Button label="Discard" size="sm" variant="ghost" isDisabled={busy || !changes.length} onClick={() => setDiscarding(true)} />
         </> : loading && <Spinner label="Loading profiles…" />}
         <DropdownMenu alignment="end" renderTrigger={trigger => (
           <Button {...trigger} label="Profile actions" variant="ghost" size="sm" isIconOnly
@@ -118,7 +122,6 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
             </DropdownMenuSubMenu>)}
           </DropdownMenuSubMenu>}
           <DropdownMenuDivider />
-          <DropdownMenuItem label="Apply saved layout" isDisabled={!active} onClick={() => { if (active) workspace.current?.applyLayout(active); }} />
           <DropdownMenuItem label="Lock or unlock layout" onClick={toggleLayoutLock} />
           <DropdownMenuDivider />
           <DropdownMenuItem label="Import…" onClick={importProfile} />
@@ -128,6 +131,9 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
         </DropdownMenu>
       </HStack>
 
+      {active && <Text type="supporting" role="status">
+        {saving ? 'Saving…' : changes.length ? `Unsaved changes: ${changes.join(', ')}` : 'All changes saved'}
+      </Text>}
       {error && !dialog && <Banner {...banner} status="error" role="alert"
         title="Profile action failed" description={error} />}
       {snapshot?.activeError && <Banner {...banner} status="warning" role="alert"
@@ -142,16 +148,14 @@ export function ProfilesPanel({switchProfile, workspace, openTemplates, toggleLa
         </HStack>
       )}
 
-      {recovery && (
-        <ActionDialog title="Switch without saving?" width="min(90vw, 26rem)" onCancel={() => setRecovery(undefined)}
-          confirm={{label: 'Discard layout and switch', variant: 'destructive', size: 'sm', isDisabled: busy, onClick: () => {
-            setRecovery(undefined);
-            switchTo(recovery.to, recovery.from);
-          }}}>
-          <Text as="p">Can’t load {recovery.from}. Switching to {profile(recovery.to)?.name ?? recovery.to} will discard
-            your unsaved layout changes. The profile file will stay untouched.</Text>
-        </ActionDialog>
-      )}
+      {discarding && <ActionDialog title="Discard changes?" width="min(90vw, 26rem)" onCancel={() => setDiscarding(false)}
+        confirm={{label: 'Discard', variant: 'destructive', size: 'sm', isDisabled: busy, onClick: () => {
+          setDiscarding(false);
+          discard();
+        }}}>
+        <Text as="p">{active?.name ?? 'This profile'} goes back to how it was last saved: {changes.join(', ')}.</Text>
+        {changes.includes('layout') && <Text as="p">Tiles you moved return to their saved places, and detached tiles close.</Text>}
+      </ActionDialog>}
 
       {dialog && <ProfileDialog key={`${dialog.kind}:${dialog.slug}`} editing={dialog} deleting={deleting}
         busy={busy} error={error} close={close} submit={submit} />}

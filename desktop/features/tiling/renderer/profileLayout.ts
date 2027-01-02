@@ -111,11 +111,3 @@ export function restoreLayoutSnapshot(raw: unknown): LayoutSnapshot {
 export function storedLayout({layout, profileSlug, dirty}: LayoutSnapshot): StoredLayout {
   return profileSlug ? {...layout, profile: {slug: profileSlug, dirty}} : layout;
 }
-
-export function profileLayoutForSave(snapshot: LayoutSnapshot | undefined, activeSlug?: string, dirtyOnly = activeSlug !== undefined): ProfileLayout | undefined {
-  if (!snapshot || (dirtyOnly && !snapshot.dirty)) return;
-  if (activeSlug !== undefined && snapshot.profileSlug !== activeSlug) {
-    throw new Error('The layout belongs to another profile. Use Save profile as to keep it, or Apply saved layout to discard it.');
-  }
-  return electronLayoutToProfileLayout(snapshot.layout);
-}

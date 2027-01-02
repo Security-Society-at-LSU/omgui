@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {renderer, shellQuote} from '../../../../tooling/driver/isolation.mjs';
-import {waitFor, ready, chooseByKeyboard, clickAndType, clickButton, clickTab, expectPage, focusWindow, hover, press, screenshot, focusButtonByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
+import {waitFor, ready, chooseByKeyboard, clickAndType, clickButton, clickInDialog, clickTab, expectPage, focusWindow, hover, press, screenshot, focusButtonByKeyboard, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 import {protocolFrames} from '../../../../tooling/driver/fixtures/journal.mjs';
 import {protocolLog} from '../../../../tooling/driver/fixtures/codex.mjs';
 
@@ -132,16 +132,19 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
   }
   await expectPage(contents, 'one profile editor with theme, layout and custom buttons', ({paneFor, button, visible}) => {
     const editor = paneFor('profiles').querySelector('.workspace-manager');
-    return visible(editor) && button('Save current layout', editor) && button('New button', editor) &&
-      visible(editor.querySelector('[data-workspace-field="appearance"] [role="combobox"]'));
+    return visible(editor) && button('Save', editor) && visible(editor.querySelector('[aria-label="Workspace preview"]')) &&
+      editor.innerText.includes('Unsaved changes: layout');
   });
-  await clickButton(contents, 'Save current layout', {pane: 'profiles'});
-  await expectPage(contents, 'the active profile saves the workspace', ({paneFor}) => paneFor('profiles')?.innerText.includes('Layout saved.'));
-  await clickButton(contents, 'New button', {pane: 'profiles'});
+  await clickButton(contents, 'Save', {pane: 'profiles'});
+  await expectPage(contents, 'the active profile saves the workspace', ({paneFor}) => paneFor('profiles')?.innerText.includes('All changes saved'));
+  await clickButton(contents, 'Add button to composer', {pane: 'profiles'});
   await expectPage(contents, 'custom button fields in the same workspace editor', ({paneFor, visible}) =>
-    visible(paneFor('profiles').querySelector('.workspace-editor input[placeholder="Button label"]')));
+    visible(paneFor('profiles').querySelector('[data-workspace-field="buttons"] input')) &&
+      paneFor('profiles').innerText.includes('Unsaved changes: buttons'));
   await screenshot(contents, 'workspace-manager');
-  await clickButton(contents, 'Close editor', {pane: 'profiles'});
+  await clickButton(contents, 'Discard', {pane: 'profiles'});
+  await clickInDialog(contents, 'Discard changes?', 'Discard');
+  await expectPage(contents, 'the discarded button is gone', ({paneFor}) => paneFor('profiles')?.innerText.includes('All changes saved'));
   await clickButton(contents, 'Arrange layout', {pane: 'profiles'});
   await clickButton(contents, 'Split vertically', 'menu');
   await clickButton(contents, 'View', 'menu');

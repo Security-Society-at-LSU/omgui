@@ -6,6 +6,7 @@ import {windowTheme, type WindowTheme} from './themeChrome';
 
 export interface ThemeNative {
   themeRead(dataDir: string, dark: boolean, revision?: string): Promise<string>;
+  themePreview(dataDir: string, draft: string): Promise<string>;
   themeEdit(dataDir: string, edit: string): Promise<void>;
   themeWindowCaption(handle: Buffer, bg: number | null, fg: number | null, border: number | null, dark: boolean): void;
 }
@@ -82,6 +83,11 @@ export function registerTheme(handle: DesktopHandle, native: ThemeNative, dataDi
     }
     return snapshot;
   }, {web: async (_client, ...args) => JSON.parse(await native.themeRead(dataDir, ...args))});
+  handle(themeRequests.themePreview, async (_window, draft) => {
+    const snapshot = JSON.parse(await native.themePreview(dataDir, JSON.stringify(draft))) as ThemeSnapshot;
+    if (snapshot.schemaVersion !== 1) throw new Error('Unsupported theme snapshot version');
+    return snapshot;
+  });
   handle(themeRequests.themeEdit, (_window, edit) => native.themeEdit(dataDir, JSON.stringify(edit)), {web: true, effect: 'workspace'});
   return attach;
 }

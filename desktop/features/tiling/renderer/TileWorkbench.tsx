@@ -1,5 +1,5 @@
 import {client} from './client';
-import {newUserTile, type UserTileDef, type UnavailableUserTile, type UserTileInstance} from '../../user-tiles/shared/api';
+import {newUserTile, parseUserTileInstance, type UserTileDef, type UnavailableUserTile, type UserTileInstance} from '../../user-tiles/shared/api';
 import {Activity, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {extensionRegistry} from '../../extensions/shared/api';
 import type {CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent, PointerEvent, ReactNode, RefObject} from 'react';
@@ -16,7 +16,7 @@ import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type 
 import {MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileChoices, tileLifecycle, type LayoutAction, type LayoutSnapshot} from './model';
-import {profileLayoutForSave, profileLayoutToElectronLayout} from './profileLayout';
+import {profileLayoutToElectronLayout} from './profileLayout';
 import type {ProfileLayoutCommands} from '../../profiles/renderer/api';
 import type {ActiveProfile} from '../../profiles/shared/api';
 import {useLayout} from './useLayout';
@@ -61,6 +61,37 @@ function panesIn(tree: Tree, result: Pane[] = []): Pane[] {
     panesIn(tree.second, result);
   }
   return result;
+}
+
+function retainUserInstances(live: LayoutState | undefined, next: LayoutState): LayoutState {
+  if (!live) return next;
+  const available = new Map<string, Tile[]>();
+  const collect = (tile: Tile) => {
+    const parsed = parseUserTileInstance(tile);
+    if (!parsed) return;
+    const list = available.get(parsed.definitionId);
+    if (list) list.push(tile);
+    else available.set(parsed.definitionId, [tile]);
+  };
+  for (const pane of [...panesIn(live.root), ...(live.hidden ?? [])]) pane.tabs.forEach(collect);
+  const reuse = (tile: Tile): Tile => {
+    const parsed = parseUserTileInstance(tile);
+    return parsed ? available.get(parsed.definitionId)?.shift() ?? tile : tile;
+  };
+  function convertPane<T extends Pane>(pane: T): T {
+    const tabs = pane.tabs.map(reuse);
+    const index = pane.tabs.indexOf(pane.active);
+    return {...pane, tabs, active: index >= 0 ? tabs[index] : pane.active};
+  }
+  function convert(node: Tree): Tree {
+    if (node.type === 'pane') return convertPane(node);
+    return {...node, first: convert(node.first), second: convert(node.second)};
+  }
+  return {
+    ...next,
+    root: convert(next.root),
+    hidden: next.hidden?.map(convertPane),
+  };
 }
 
 function Glyph({name}: {name: GlyphName}) {
@@ -358,6 +389,8 @@ export interface TileWorkbenchCommands extends ProfileLayoutCommands {
   closeActiveTile(): void;
   maximizeActivePane(): void;
   resetLayout(): void;
+  adoptLayout(layout: LayoutState, slug: string): void;
+  markSaved(): void;
   runLayoutCommand(command: LayoutShortcutId): void;
   readonly visible: ReadonlySet<Tile>;
   readonly snapshot: LayoutSnapshot | undefined;
@@ -389,6 +422,7 @@ type WorkbenchProps = {
   addWorkspaceActions: (actions: PickerAction[], host?: HTMLElement) => void;
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
   onApplyProfile?: () => void;
+  onLayoutChange?: () => void;
   onLayoutRecovery?: (recovery: LayoutRecovery) => void;
 };
 
@@ -432,7 +466,7 @@ function createTileMount() {
 
 export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, addWorkspaceActions,
-  openTemplates, commandsRef, onApplyProfile, onLayoutRecovery}: WorkbenchProps) {
+  openTemplates, commandsRef, onApplyProfile, onLayoutChange, onLayoutRecovery}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
   const {snapshot, recovery, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
@@ -440,6 +474,9 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     if (recovery) onLayoutRecovery?.(recovery);
   }, [recovery, onLayoutRecovery]);
   const layout = snapshot?.layout;
+  useLayoutEffect(() => {
+    if (snapshot) onLayoutChange?.();
+  }, [snapshot, onLayoutChange]);
   const workbench = useRef<HTMLElement>(null);
   const startupFocus = useRef<LayoutState | 'settled'>(undefined);
   const [picker, setPicker] = useState<PickerRequest>();
@@ -730,7 +767,12 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
       if (!resetFrom) resolveLayoutCommand(command)?.();
     },
     applyLayout: setLayout,
-    exportLayout: (slug, dirtyOnly) => profileLayoutForSave(snapshot, slug, dirtyOnly),
+    adoptLayout(next, slug) {
+      closeAll();
+      setDetachError(undefined);
+      const adopted = retainUserInstances(layout, next);
+      replaceLayout({...adopted, locked, maximized: null}, slug);
+    },
   }), [activeTile, activeTileHost, allPanes, apply, canClose, closeAll, compact, dialogOpen, dispatch, docked, focusedPane,
     resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, onApplyProfile, resetFrom, focusDetached, snapshot, visible, windows]);
 

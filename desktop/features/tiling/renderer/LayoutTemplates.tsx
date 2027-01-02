@@ -7,7 +7,10 @@ import {isBuiltinTile, type BuiltinTile} from '../shared/api';
 import {tileMetadata} from './catalog';
 
 const pane = (tile: BuiltinTile): ProfileLayoutTile => ({tabs: [tile], active: 0});
-const templates = [
+
+export type LayoutTemplate = {name: string; description: string; main: ProfileLayoutTile};
+
+export const layoutTemplates = [
   {
     name: 'Development',
     description: 'Files on the left quarter, Chat above Terminal on the right',
@@ -20,7 +23,7 @@ const templates = [
     main: {split: 'row', ratio: 1 / 3, a: pane('chat'), b: pane('files')},
   },
   {name: 'Blank', description: 'One empty pane. Choose your first tile.', main: pane('blank')},
-] satisfies {name: string; description: string; main: ProfileLayoutTile}[];
+] satisfies LayoutTemplate[];
 
 function Preview({node, flex = 1, review}: {node: ProfileLayoutTile; flex?: number; review: boolean}) {
   if ('split' in node) {
@@ -38,44 +41,45 @@ function Preview({node, flex = 1, review}: {node: ProfileLayoutTile; flex?: numb
   </VStack>;
 }
 
-type Template = typeof templates[number];
-
-function withPreview(template: Template) {
-  const content = <VStack gap={2}>
-    <VStack role="img" aria-label={template.description} height="8rem">
-      <Preview review={template.name === 'Code review'} node={template.main} />
+export function TemplateCard({template, isDisabled, onChoose}: {
+  template: LayoutTemplate; isDisabled?: boolean; onChoose: (template: LayoutTemplate) => void;
+}) {
+  return <ClickableCard label={template.name} width="100%" padding={2} isDisabled={isDisabled}
+    onClick={() => onChoose(template)}>
+    <VStack gap={2}>
+      <VStack role="img" aria-label={template.description} height="8rem">
+        <Preview review={template.name === 'Code review'} node={template.main} />
+      </VStack>
+      <Text weight="semibold" justify="center" display="block">{template.name}</Text>
     </VStack>
-    <Text weight="semibold" justify="center" display="block">{template.name}</Text>
-  </VStack>;
-  return {template, content};
+  </ClickableCard>;
 }
 
 type LayoutTemplatesProps = {
   initialName: string;
-  switchProfile: (slug: string, review: boolean) => Promise<void>;
+  switchProfile: (slug: string, review: boolean) => Promise<boolean | void>;
   onClose: () => void;
 };
 
 export function LayoutTemplates(props: LayoutTemplatesProps) {
-  return <TemplateDialog {...props} cards={templates.map(withPreview)} />;
+  return <TemplateDialog {...props} />;
 }
 
-function TemplateDialog({initialName, switchProfile, onClose, cards}: LayoutTemplatesProps & {
-  cards: {template: Template; content: React.ReactNode}[];
-}) {
+function TemplateDialog({initialName, switchProfile, onClose}: LayoutTemplatesProps) {
   const {useProfileEditor} = useSlots();
   const {snapshot, error, busy, createProfile} = useProfileEditor();
   const [name, setName] = useState(initialName);
   const [created, setCreated] = useState<string>();
 
-  function open(template: Template) {
+  function open(template: LayoutTemplate) {
     if (!snapshot?.active || created) return;
     void createProfile({
       name: name.trim() || template.name, sourceSlug: snapshot.activeSlug, chatFirstPreview: false,
       layout: {main: template.main, hidden: [], windows: []},
     }, async slug => {
       setCreated(slug);
-      await switchProfile(slug, template.name === 'Code review');
+      const switched = await switchProfile(slug, template.name === 'Code review');
+      if (switched === false) setCreated(undefined);
       onClose();
     });
   }
@@ -92,11 +96,8 @@ function TemplateDialog({initialName, switchProfile, onClose, cards}: LayoutTemp
         title={created ? `Created ${created}, but couldn't switch. Select Switch in Profiles to try again.` : 'Could not open layout'}
         description={problem} />}
       <HStack gap={3} wrap="wrap">
-        {cards.map(({template, content}) => <VStack key={template.name} style={{flex: '1 1 12rem'}}>
-          <ClickableCard label={template.name} width="100%" padding={2} isDisabled={!snapshot?.active || busy || !!created}
-            onClick={() => void open(template)}>
-            {content}
-          </ClickableCard>
+        {layoutTemplates.map(template => <VStack key={template.name} style={{flex: '1 1 12rem'}}>
+          <TemplateCard template={template} isDisabled={!snapshot?.active || busy || !!created} onChoose={open} />
         </VStack>)}
       </HStack>
     </VStack>
