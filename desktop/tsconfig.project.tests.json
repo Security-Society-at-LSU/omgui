@@ -24,6 +24,7 @@
     "features/accounts/shared/accounts.test.ts",
     "features/buttons/renderer/actionSession.test.ts",
     "features/buttons/renderer/buttonActions.test.ts",
+    "features/buttons/renderer/buttonDraft.test.ts",
     "features/chat/renderer/MessageRows.test.tsx",
     "features/chat/renderer/transcriptFind.test.ts",
     "features/composer/renderer/ComposerSuggestions.test.ts",
@@ -73,6 +74,7 @@
     "features/process-manager/host/processManager.test.ts",
     "features/process-manager/renderer/processManagerModel.test.ts",
     "features/process-manager/shared/processManager.test.ts",
+    "features/profile-editor/renderer/profileDraft.test.ts",
     "features/profiles/host/profiles.test.ts",
     "features/profiles/renderer/profilesModel.test.ts",
     "features/profiles/renderer/profilesStore.test.ts",
@@ -118,6 +120,7 @@
     "features/theme/renderer/themeStore.test.ts",
     "features/theme/renderer/thoughtStream.test.ts",
     "features/tiling/host/layoutFile.test.ts",
+    "features/tiling/renderer/draftLayout.test.ts",
     "features/tiling/renderer/model.test.ts",
     "features/tiling/renderer/ompEditorDestination.test.ts",
     "features/tiling/renderer/tileChoices.test.ts",
@@ -227,6 +230,9 @@
     },
     {
       "path": "./tsconfig.project.feature.process-manager.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.profile-editor.json"
     },
     {
       "path": "./tsconfig.project.feature.profiles.json"

@@ -1,13 +1,15 @@
 {
   "extends": "./tsconfig.composite.json",
   "files": [
-    "features/buttons/renderer/ButtonsPanel.tsx",
+    "features/buttons/renderer/ButtonEditor.tsx",
+    "features/buttons/renderer/PreviewButtons.tsx",
     "features/buttons/renderer/ProfileButtons.tsx",
     "features/buttons/renderer/actionSession.ts",
     "features/buttons/renderer/buttonActions.ts",
+    "features/buttons/renderer/buttonDraft.ts",
     "features/buttons/renderer/client.ts",
     "features/buttons/renderer/extension.ts",
-    "features/buttons/renderer/slots.ts",
+    "features/buttons/renderer/icons.tsx",
     "features/buttons/renderer/wiring.ts"
   ],
   "references": [

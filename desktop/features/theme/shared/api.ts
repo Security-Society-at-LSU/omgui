@@ -34,6 +34,8 @@ export type ThemeEdit =
   | {kind: 'save'; id: string; name: string; includeSizing: boolean; extend: boolean}
   | {kind: 'export'; id: string; name: string};
 export interface ThemeEditRequest {target: ThemeTarget; command: ThemeEdit}
+export type ThemeDraftEdit = Extract<ThemeEdit, {kind: 'override' | 'plain'}> | {kind: 'select'; id: string};
+export interface ThemeDraftRequest {target: ThemeTarget; commands: ThemeDraftEdit[]}
 export type ThemeApi = ApiFor<typeof themeRequests>;
 
 function parseCommand(action: unknown): ThemeEdit {
@@ -58,13 +60,27 @@ function parseCommand(action: unknown): ThemeEdit {
   throw new TypeError('Invalid theme edit');
 }
 
-function parseEdit([request]: readonly unknown[]): [ThemeEditRequest] {
-  const {target, command} = (request ?? {}) as Partial<ThemeEditRequest>;
+function parseTarget(target?: Partial<ThemeTarget>): ThemeTarget {
   if (!target || typeof target.profileSlug !== 'string' || !/^[a-z0-9-]{1,128}$/.test(target.profileSlug)
     || typeof target.revision !== 'string' || !/^[a-f0-9]{16}$/.test(target.revision)
     || typeof target.systemDark !== 'boolean') throw new TypeError('Invalid theme target');
   const {profileSlug, revision, systemDark} = target;
-  return [{target: {profileSlug, revision, systemDark}, command: parseCommand(command)}];
+  return {profileSlug, revision, systemDark};
+}
+
+function parseEdit([request]: readonly unknown[]): [ThemeEditRequest] {
+  const {target, command} = (request ?? {}) as Partial<ThemeEditRequest>;
+  return [{target: parseTarget(target), command: parseCommand(command)}];
+}
+
+function parseDraft([request]: readonly unknown[]): [ThemeDraftRequest] {
+  const {target, commands} = (request ?? {}) as Partial<ThemeDraftRequest>;
+  if (!Array.isArray(commands) || commands.length > 512) throw new TypeError('Invalid theme draft');
+  return [{target: parseTarget(target), commands: commands.map(value => {
+    const command = parseCommand(value);
+    if (command.kind === 'select' || command.kind === 'override' || command.kind === 'plain') return command as ThemeDraftEdit;
+    throw new TypeError('Theme files cannot be changed from a draft');
+  })}];
 }
 
 export const themeRequests = defineRequests({
@@ -74,5 +90,6 @@ export const themeRequests = defineRequests({
       !(revision === undefined || (typeof revision === 'string' && revision.length <= 256))) throw new TypeError('Invalid theme read');
     return revision === undefined ? [dark] : [dark, revision];
   }),
+  themePreview: request<ThemeSnapshot, [draft: ThemeDraftRequest]>(1, parseDraft),
   themeEdit: request<void, [edit: ThemeEditRequest]>(1, parseEdit),
 });

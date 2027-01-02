@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ProfileBar, ProfileButton, ProfileSummary} from '../shared/api';
 import {
-  BAR_PLACE_LABELS, buttonBarIds, deriveControlId, PINNED_COMPOSER_BAR,
-  unassignedButtons,
+  BAR_PLACE_LABELS, deriveControlId, PINNED_COMPOSER_BAR,
 } from '../shared/api';
 import {placedButtons, copyProfileName} from './profilesModel';
 
@@ -29,10 +28,6 @@ test('profile labels and bar membership come from the snapshot', () => {
   const profiles: ProfileSummary[] = [{slug: 'work', name: 'Deep work', isActive: true}];
   assert.equal(copyProfileName(profiles, 'work'), 'Deep work copy');
   assert.equal(copyProfileName(profiles, 'gone'), 'gone copy');
-  const bars = [bar('top', 'topbar', ['a', 'b']), bar('side', 'tile', ['a'])];
-  assert.deepEqual(buttonBarIds(bars, 'a'), ['top', 'side']);
-  assert.deepEqual(buttonBarIds(bars, 'b'), ['top']);
-  assert.deepEqual(unassignedButtons(bars, [button('a'), button('b'), button('c')]).map(item => item.id), ['c']);
 });
 
 test('placed buttons put the pinned composer bar first and show a button once', () => {

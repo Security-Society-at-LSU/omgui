@@ -50,7 +50,9 @@ function useImmediateState<T>(initial: T) {
   return [value, ref, write] as const;
 }
 
-function useProjectNotes(project: string | null, projects: ProjectList) {
+type ConfirmClose = (prompting: () => Promise<void>) => Promise<boolean>;
+
+function useProjectNotes(project: string | null, projects: ProjectList, confirmClose?: ConfirmClose) {
   const [visited, setVisited] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [choosing, picking, setChoosing] = useImmediateState(false);
@@ -197,14 +199,19 @@ function useProjectNotes(project: string | null, projects: ProjectList) {
     setAnswering(false);
   }, [closeId, resolving, setAnswering, setRequest]);
 
+  const allowClose = useCallback(async () => {
+    setPrompt(false);
+    const leave = confirmClose ? await confirmClose(() => answerClose('prompt')) : true;
+    await answerClose(leave ? 'allow' : 'cancel');
+  }, [answerClose, confirmClose]);
+
   useLayoutEffect(() => client().onNotesCloseRequested(async id => {
-    if (!currentEditor.current) return client().answerNotesClose(id, 'allow');
     setRequest(id);
     await operation.current;
-    if (!hasChanges(currentEditor.current)) return answerClose('allow');
+    if (!hasChanges(currentEditor.current)) return allowClose();
     setPrompt(true);
     await answerClose('prompt');
-  }), [answerClose, setRequest, currentEditor]);
+  }), [allowClose, answerClose, setRequest, currentEditor]);
 
   const status = note?.pending === 'save' ? 'Saving notes…'
     : note?.pending === 'reload' ? 'Reloading notes…'
@@ -226,11 +233,11 @@ function useProjectNotes(project: string | null, projects: ProjectList) {
         </>}
         <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Keep editing" variant="ghost" isDisabled={closeBusy} onClick={() => void answerClose('cancel')} />
-          <Button label="Discard" variant="destructive" isDisabled={closeBusy} onClick={() => void answerClose('allow')} />
+          <Button label="Discard" variant="destructive" isDisabled={closeBusy} onClick={() => void allowClose()} />
           <Button label="Save" variant="primary" isDisabled={closeBusy} isLoading={editor.pending === 'save'}
             onClick={async () => {
               if (resolving.current) return;
-              if (await finish('save', true)) await answerClose('allow');
+              if (await finish('save', true)) await allowClose();
             }} />
         </HStack>
       </VStack>
@@ -251,10 +258,10 @@ export function useProjectNotesGuard() {
   return workspace.guardProjectChange;
 }
 
-export function NotesProvider({project, projects, children}: {
-  project: string | null; projects: ProjectList; children: ReactNode;
+export function NotesProvider({project, projects, confirmClose, children}: {
+  project: string | null; projects: ProjectList; confirmClose?: ConfirmClose; children: ReactNode;
 }) {
-  const workspace = useProjectNotes(project, projects);
+  const workspace = useProjectNotes(project, projects, confirmClose);
   return <NotesContext.Provider value={workspace}>
     {children}
     {workspace.closeDialog}

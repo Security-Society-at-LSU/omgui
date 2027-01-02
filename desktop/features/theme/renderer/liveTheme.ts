@@ -3,7 +3,7 @@ import {useSyncExternalStore} from 'react';
 import {applyTheme} from './applyTheme';
 import {createThemeStore} from './themeStore';
 import {thoughtStreamMode, thoughtStreams} from './thoughtStream';
-import type {ThemeSnapshot} from '../shared/api';
+import type {ThemeDraftRequest, ThemeSnapshot} from '../shared/api';
 
 let schemeQuery: MediaQueryList | undefined;
 function systemScheme() {
@@ -127,6 +127,9 @@ function refreshTheme() {
 }
 
 export const editTheme = store.edit;
+export const refreshThemeNow = () => store.refresh(true);
+export const getLiveTheme = () => store.getSnapshot().snapshot;
+export const previewTheme = (draft: ThemeDraftRequest) => client().themePreview(draft);
 export const duringProfileSwitch = store.duringProfileSwitch;
 
 const readThoughtStream = () => thoughtStreams[thoughtStreamMode(store.getSnapshot().snapshot?.values)];

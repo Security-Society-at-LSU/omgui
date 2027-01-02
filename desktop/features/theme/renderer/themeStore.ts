@@ -3,7 +3,7 @@ import type {ThemeApi, ThemeEdit, ThemeSnapshot, ThemeTarget} from '../shared/ap
 
 type State = {snapshot: ThemeSnapshot | null; error: string | null; switching: boolean};
 
-export function createThemeStore(api: ThemeApi, dark: () => boolean) {
+export function createThemeStore(api: Pick<ThemeApi, 'themeRead' | 'themeEdit'>, dark: () => boolean) {
   let state: State = {snapshot: null, error: null, switching: false};
   let pending: Promise<void> | undefined;
   let generation = 0;

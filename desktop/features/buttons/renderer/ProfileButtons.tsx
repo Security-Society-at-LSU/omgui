@@ -1,19 +1,13 @@
 import {client} from './client';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {Button, HStack, Icon, Text, VStack, type IconName} from '@astryxdesign/core';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
 import {useToast} from '@astryxdesign/core/Toast';
 import type {ActiveProfile, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
 import {buttonCommand, buttonExtension} from './extension';
 import {analyzePreparedButton, executeMappedActions, type RendererActionHost} from './buttonActions';
 import {errorMessage} from '../../../app/shared/errorMessage';
-
-const BUTTON_ICONS: Readonly<Record<string, IconName>> = {
-  'arrow-up': 'arrowUp', check: 'check', 'chevron-down': 'chevronDown', 'chevron-left': 'chevronLeft',
-  'chevron-right': 'chevronRight', 'circle-check': 'success', 'circle-x': 'error', clock: 'clock', timer: 'clock',
-  ellipsis: 'moreHorizontal', 'external-link': 'externalLink', layout: 'viewColumns', mic: 'microphone',
-  panels: 'viewColumns', search: 'search', square: 'stop', 'triangle-alert': 'warning', wrench: 'wrench',
-};
+import {ButtonIcon, hasButtonIcon} from './icons';
 
 type ButtonRun = {id: string; cancel?: () => void};
 type Pending = {button: ProfileButton; prepared: PreparedButton; answer(approved: boolean): void};
@@ -146,11 +140,11 @@ export function ProfileButtonBar({buttons, label, run}: {buttons: readonly Profi
   return (
     <HStack gap={1} vAlign="center" wrap="wrap" role="toolbar" aria-label={label} className="profile-button-bar">
       {buttons.map(button => {
-        const icon = button.icon && Object.hasOwn(BUTTON_ICONS, button.icon) ? BUTTON_ICONS[button.icon] : undefined;
+        const icon = hasButtonIcon(button.icon) ? <ButtonIcon name={button.icon} /> : undefined;
         return (
           <Button key={button.id} label={button.label} size="sm" variant="ghost" isDisabled={button.legacy !== null}
-            tooltip={button.legacy !== null ? 'Recreate this legacy button in Buttons.' : button.tooltip || button.label}
-            isIconOnly={button.iconOnly && icon !== undefined} icon={icon && <Icon icon={icon} size="sm" />}
+            tooltip={button.legacy !== null ? 'Recreate this legacy button in Workspace manager.' : button.tooltip || button.label}
+            isIconOnly={button.iconOnly && icon !== undefined} icon={icon}
             onClick={() => run(button)} />
         );
       })}

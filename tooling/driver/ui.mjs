@@ -299,6 +299,13 @@ export function clickButton(contents, title, scope, options = {}) {
   return click(contents, `${JSON.stringify(title)} button`, buttonTarget, {...options, args: [title, scope ?? null]});
 }
 
+export function clickInDialog(contents, title, label, options = {}) {
+  return click(contents, `${JSON.stringify(label)} in ${JSON.stringify(title)}`, ({button, point}, title, label) =>
+    point(button(label, document.querySelector(`dialog[open][aria-label="${title}"]`))), {
+    until: (_, title) => !document.querySelector(`dialog[open][aria-label="${title}"]`), untilArgs: [title], ...options, args: [title, label],
+  });
+}
+
 export function clickTab(contents, tile, options = {}) {
   return click(contents, `${tile} tab`, ({tabFor}, tile) => tabFor(tile), {...options, args: [tile]});
 }

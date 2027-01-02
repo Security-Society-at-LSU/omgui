@@ -15,14 +15,14 @@
   background-image: linear-gradient(var(--color-overlay-hover), var(--color-overlay-hover));
 }
 
-[data-omgui-theme] :is(.workspace, .detached-tile) {
+[data-omgui-theme] :is(.workspace, .detached-tile, .profile-canvas) {
   font-family: var(--font-family-body);
   font-size: var(--text-body-size);
   font-weight: var(--text-body-weight);
   line-height: var(--text-body-leading);
 }
 
-[data-omgui-theme] :is(.workspace, .detached-tile),
+[data-omgui-theme] :is(.workspace, .detached-tile, .profile-canvas),
 [data-omgui-theme] .composer-keyword-field :is(.composer-input, .composer-keyword-mirror),
 [data-omgui-theme] :is(.astryx-text[data-type='body'], .astryx-chat-message .astryx-markdown) {
   font-style: var(--omgui-font-body-style, normal);
@@ -295,7 +295,7 @@
 }
 
 [data-omgui-ground] .tile-workbench { background-color: transparent; }
-:is([data-omgui-ground='window'] :is(.workspace, .detached-tile), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body)) {
+:is([data-omgui-ground='window'] :is(.workspace, .detached-tile, .profile-canvas), [data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body)) {
   position: relative;
   isolation: isolate;
   background-image: var(--omgui-ground-gradient, none);
@@ -332,7 +332,7 @@
     radial-gradient(ellipse 64% 72% at 95% 120%,
       color-mix(in srgb, var(--color-accent) 9%, transparent), transparent);
 
-  &:not([data-omgui-ground='tile']) :is(.workspace, .detached-tile),
+  &:not([data-omgui-ground='tile']) :is(.workspace, .detached-tile, .profile-canvas),
   &[data-omgui-ground='tile'] :is(.tile-viewport, .detached-tile-body) {
     background-image: var(--omgui-glass-light), var(--omgui-ground-gradient, none);
   }

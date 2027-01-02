@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {appData} from '../../../../tooling/driver/isolation.mjs';
-import {readyWorkbench, click, clickButton, clickTab, evaluate, expectPage, press, screenshot, resizeBetween, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
+import {readyWorkbench, click, clickButton, clickInDialog, clickTab, evaluate, expectPage, press, screenshot, resizeBetween, chooseFromPicker} from '../../../../tooling/driver/ui.mjs';
 
 async function exerciseLayoutTemplates(window) {
   const contents = await readyWorkbench(window);
@@ -23,7 +23,12 @@ async function exerciseLayoutTemplates(window) {
     const cards = document.querySelectorAll('dialog[open][aria-label="Layout templates"] .astryx-clickable-card');
     return point([...cards].find(card => card.innerText.includes(name)));
   };
-  const applyTemplate = (name, until) => click(contents, `the ${name} preview`, template, {args: [name], until});
+  const question = 'Unsaved profile changes';
+  const applyTemplate = (name, until, untilArgs) => click(contents, `the ${name} preview`, template, {args: [name], until, untilArgs});
+  const saveThenApply = async (name, until) => {
+    await applyTemplate(name, (_, question) => !!document.querySelector(`dialog[open][aria-label="${question}"]`), [question]);
+    await clickInDialog(contents, question, 'Save', {until});
+  };
   await arrange('chat', 'Layout templates');
   await expectPage(contents, 'three labeled layout previews', ({visible}) => {
     const previews = document.querySelectorAll('dialog[open][aria-label="Layout templates"] [role="img"][aria-label]');
@@ -60,7 +65,7 @@ async function exerciseLayoutTemplates(window) {
   await reloaded;
   await expectPage(contents, 'the pending arrangement after reload', customized, width);
   await arrange('chat', 'Layout templates');
-  await applyTemplate('Development', development);
+  await saveThenApply('Development', development);
 
   await clickTab(contents, 'chat');
   await expectPage(contents, 'keyboard focus on Chat after applying the template', ({tabFor}) =>
@@ -80,13 +85,7 @@ async function exerciseLayoutTemplates(window) {
   await clickButton(contents, 'Choose a tile');
   await chooseFromPicker(contents, 'tileCatalog', 'workspace manager', 'Workspace manager');
   await expectPage(contents, 'Workspace manager replacing the blank pane', ({paneIds, paneFor, button}) =>
-    paneIds().length === 1 && !paneFor('blank') && button('Layout templates', paneFor('profiles')) !== undefined);
-  await clickButton(contents, 'Layout templates', {pane: 'profiles'});
-  await expectPage(contents, 'the Development preview', template, 'Development');
-  await press(contents, 'Escape', {
-    in: () => document.querySelector('dialog[open][aria-label="Layout templates"] :focus, dialog[open][aria-label="Layout templates"]:focus'),
-    until: () => !document.querySelector('dialog[open][aria-label="Layout templates"]'),
-  });
+    paneIds().length === 1 && !paneFor('blank') && button('Save', paneFor('profiles')) !== undefined);
   const path = join(appData(), 'profiles', 'blank', 'profile.toml');
   const original = await readFile(path);
   const broken = 'invalid [';
@@ -94,17 +93,18 @@ async function exerciseLayoutTemplates(window) {
     await clickButton(contents, 'Switch profile', {pane: 'profiles'});
     await click(contents, 'Switch back to Development', ({visible}) =>
       [...document.querySelectorAll('[role="menuitemradio"]')].find(row => visible(row) && row.textContent.includes('development')),
-      {until: () => !!document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+      {until: (_, question) => !!document.querySelector(`dialog[open][aria-label="${question}"]`), untilArgs: [question]});
   };
   try {
     await writeFile(path, broken);
     await switchBack();
-    await captureDialog('Switch without saving?', 'profile-recovery');
-    await clickButton(contents, 'Cancel', undefined, {until: ({paneFor}) =>
-      !!paneFor('profiles') && !document.querySelector('dialog[open][aria-label="Switch without saving?"]')});
+    await clickInDialog(contents, question, 'Save', {until: (_, question) =>
+      !!document.querySelector(`dialog[open][aria-label="${question}"] [role="alert"]`), untilArgs: [question]});
+    await captureDialog(question, 'profile-recovery');
+    await clickInDialog(contents, question, 'Cancel');
     assert.equal(await readFile(path, 'utf8'), broken);
     await switchBack();
-    await clickButton(contents, 'Discard layout and switch', undefined, {until: customized, untilArgs: [width]});
+    await clickInDialog(contents, question, 'Switch without saving', {until: customized, untilArgs: [width]});
     assert.equal(await readFile(path, 'utf8'), broken);
   } finally {
     await writeFile(path, original);

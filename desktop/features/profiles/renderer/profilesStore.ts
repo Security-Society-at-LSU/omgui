@@ -10,14 +10,8 @@ type ProfilesState = {snapshot?: ProfilesSnapshot; error?: string; loading: bool
 
 export type ProfileWorkspace = RefObject<ProfileLayoutCommands | null>;
 
-export class UnreadableProfile extends Error {
-  constructor(readonly slug: string) {
-    super(`Can't save the layout because profile ${slug} could not be loaded.`);
-  }
-}
-
 export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
-  actions: () => Pick<ProfilesApi, 'profilesSave' | 'profilesSwitch'> = client) {
+  actions: () => Pick<ProfilesApi, 'profilesSwitch'> = client) {
   const {subscribe, notify} = createSubscriptions();
   let state: ProfilesState = {loading: false, busy: false};
   let generation = 0;
@@ -45,16 +39,6 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
     }
   }
 
-  function unreadableNow(slug: string) {
-    const {snapshot, error, loading} = state;
-    return !loading && !error && snapshot?.activeSlug === slug && snapshot.active === null && snapshot.activeError !== null;
-  }
-
-  async function unreadable(slug: string) {
-    await refresh();
-    return unreadableNow(slug);
-  }
-
   async function attempt(change: () => Promise<ProfilesSnapshot>) {
     try {
       return await change();
@@ -64,46 +48,20 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
     }
   }
 
-  async function saveLayout(source: string, workspace: ProfileWorkspace, switching = false) {
-    const owner = workspace.current;
-    const layout = owner?.exportLayout(source, switching);
-    if (!owner || !layout) return;
-    if (!state.snapshot?.active) await refresh();
-    const revision = state.snapshot?.active?.revisions.layout;
-    if (revision === undefined) throw new UnreadableProfile(source);
-    const next = await attempt(() => actions().profilesSave({slug: source, layout: {revision, value: layout}})).catch(cause => {
-      if (switching && unreadableNow(source)) throw new UnreadableProfile(source);
-      throw cause;
-    });
-    if (next.activeSlug !== source || state.snapshot?.activeSlug !== source || owner.snapshot !== workspace.current?.snapshot) {
-      throw new Error('The layout or profile changed while saving. Review it before trying again.');
-    }
-    owner.markSaved();
-    set(next);
-    return 'Layout saved.';
-  }
-
   return {
     subscribe,
     getState: () => state,
     refresh,
-    saveLayout,
-    async activate(slug: string, workspace: ProfileWorkspace, discardFrom?: string) {
+    async activate(slug: string, workspace: ProfileWorkspace) {
       const source = state.snapshot?.activeSlug;
-      if (source === slug && discardFrom === undefined) return;
+      if (source === slug) return;
       if (!source) throw new Error('Wait for the active profile to load before switching.');
-      const layout = workspace.current?.snapshot;
-      if (discardFrom === undefined) await saveLayout(source, workspace, true);
-      else if (source !== discardFrom || !await unreadable(source)) {
-        throw new Error('The active profile changed. Review it before switching.');
-      }
       const next = await actions().profilesSwitch(slug);
       const current = state.snapshot?.activeSlug;
       if (next.activeSlug !== slug || (next.active && next.active.slug !== slug) || (current !== source && current !== slug)) {
         throw new Error('The active profile changed while switching. Review it before trying again.');
       }
       set(next);
-      if (workspace.current?.snapshot?.dirty && layout !== workspace.current.snapshot) throw new Error('The layout changed while switching. Use Save profile as to keep it.');
       if (next.active) workspace.current?.applyLayout(next.active);
     },
     set,
@@ -138,6 +96,8 @@ export function useProfilesSnapshot() {
 }
 
 export const activateProfile = store.activate;
+export const applyProfileChange = store.apply;
+export const setProfiles = store.set;
 
 export function useProfileEditor() {
   const state = useSyncExternalStore(store.subscribe, store.getState);
@@ -164,5 +124,5 @@ export function useProfileEditor() {
     return notice;
   });
 
-  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile, update, saveLayout: store.saveLayout};
+  return {...state, refresh: refreshProfiles, error: error ?? state.error, notice, setError, mutate, createProfile, update};
 }

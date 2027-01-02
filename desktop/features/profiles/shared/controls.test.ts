@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
-  addBar, moveBar, putButton, removeBar, removeButton,
+  MAX_CONTROL_ID, idsInPlace, moveInPlace, removeButton, setPlacement, uniqueButtonId,
   type ProfileBar, type ProfileButton, type ProfileControls,
 } from './api';
 
@@ -23,42 +23,6 @@ function controls(): ProfileControls {
   };
 }
 
-test('putting a new button appends it and adds it to the checked bars', () => {
-  const next = putButton(controls(), null, button('c'), ['side']);
-  assert.deepEqual(next.buttons.map(item => item.id), ['a', 'b', 'c']);
-  assert.deepEqual(next.bars, [bar('top', 'topbar', ['a', 'b']), bar('side', 'tile', ['a', 'c'])]);
-  const original = controls();
-  putButton(original, null, button('c'), ['side']);
-  assert.deepEqual(original.bars, [bar('top', 'topbar', ['a', 'b']), bar('side', 'tile', ['a'])]);
-});
-
-test('a rename keeps its slot in each bar and unchecked bars drop it', () => {
-  const renamed = putButton(controls(), 'a', button('alpha'), ['top', 'side']);
-  assert.deepEqual(renamed.buttons.map(item => item.id), ['alpha', 'b']);
-  assert.deepEqual(renamed.bars, [bar('top', 'topbar', ['alpha', 'b']), bar('side', 'tile', ['alpha'])]);
-
-  const unchecked = putButton(controls(), 'a', button('alpha'), ['top']);
-  assert.deepEqual(unchecked.bars, [bar('top', 'topbar', ['alpha', 'b']), bar('side', 'tile', [])]);
-});
-
-test('duplicate slots collapse and a renamed button enters each checked bar once', () => {
-  const base: ProfileControls = {buttons: [button('a')], bars: [bar('top', 'topbar', ['a', 'a'])]};
-  assert.deepEqual(putButton(base, 'a', button('alpha'), ['top']).bars, [bar('top', 'topbar', ['alpha'])]);
-  assert.deepEqual(putButton(base, 'a', button('alpha'), []).bars, [bar('top', 'topbar', [])]);
-
-  const repeated = {buttons: [button('old')], bars: [bar('top', 'topbar', ['fresh', 'fresh'])]};
-  assert.deepEqual(putButton(repeated, null, button('fresh'), ['top']).bars, [bar('top', 'topbar', ['fresh'])]);
-});
-
-test('putButton rejects a missing previous button, a duplicate ID and unknown bars', () => {
-  const base = controls();
-  assert.throws(() => putButton(base, 'gone', button('x'), []), /Button `gone` does not exist/);
-  assert.throws(() => putButton(base, null, button('a'), []), /Duplicate button ID `a`/);
-  assert.throws(() => putButton(base, 'a', button('b'), []), /Duplicate button ID `b`/);
-  assert.throws(() => putButton(base, null, button('x'), ['nope']), /Unknown button bar `nope`/);
-  assert.deepEqual(base, controls());
-});
-
 test('removeButton drops the button and its slots from every bar', () => {
   const next = removeButton(controls(), 'b');
   assert.deepEqual(next.buttons.map(item => item.id), ['a']);
@@ -66,20 +30,36 @@ test('removeButton drops the button and its slots from every bar', () => {
   assert.deepEqual(removeButton(controls(), 'missing'), controls());
 });
 
-test('bars are added at the end, moved in place and removed by id', () => {
+test('a new button ID follows its label, avoids other buttons and stays within the limit', () => {
   const base = controls();
-  const added = addBar(base, 'bottom', 'composer');
-  assert.deepEqual(added.bars, [
-    bar('top', 'topbar', ['a', 'b']), bar('side', 'tile', ['a']), bar('bottom', 'composer', []),
-  ]);
-  assert.throws(() => addBar(base, 'top', 'tile'), /A bar with ID `top` already exists/);
+  assert.equal(uniqueButtonId(base, 'Ship it!'), 'ship-it');
+  assert.equal(uniqueButtonId(base, '★'), 'button');
+  assert.equal(uniqueButtonId(base, 'A'), 'a-2');
+  assert.equal(uniqueButtonId(base, 'A', 'a'), 'a');
+  const long = 'x'.repeat(MAX_CONTROL_ID + 20);
+  const taken = {...base, buttons: [button('x'.repeat(MAX_CONTROL_ID))]};
+  const id = uniqueButtonId(taken, long);
+  assert.ok(id.length <= MAX_CONTROL_ID && id.endsWith('-2'));
+});
 
-  const moved = moveBar(base, 'top', 'composer');
-  assert.deepEqual(moved.bars, [bar('top', 'composer', ['a', 'b']), bar('side', 'tile', ['a'])]);
-  assert.throws(() => moveBar(base, 'gone', 'tile'), /Button bar `gone` does not exist/);
+test('showing a button in a place reuses its bar or makes one, and hiding it clears every bar there', () => {
+  const split: ProfileControls = {...controls(), bars: [bar('one', 'topbar', ['a']), bar('two', 'topbar', ['a']), bar('topbar', 'tile', [])]};
+  const shown = setPlacement(split, 'b', 'topbar', true);
+  assert.deepEqual(shown.bars.slice(0, 2), [bar('one', 'topbar', ['a']), bar('two', 'topbar', ['a', 'b'])]);
+  assert.equal(setPlacement(shown, 'b', 'topbar', true), shown);
+  assert.deepEqual(setPlacement(shown, 'a', 'topbar', false).bars.slice(0, 2), [bar('one', 'topbar', []), bar('two', 'topbar', ['b'])]);
+  const fresh = setPlacement({buttons: split.buttons, bars: [bar('topbar', 'tile', [])]}, 'a', 'topbar', true);
+  assert.deepEqual(fresh.bars.at(-1), bar('topbar-2', 'topbar', ['a']));
+});
 
-  const removed = removeBar(base, 'top');
-  assert.deepEqual(removed.bars, [bar('side', 'tile', ['a'])]);
-  assert.throws(() => removeBar(base, 'gone'), /Button bar `gone` does not exist/);
-  assert.deepEqual(base, controls());
+test('moving a button reorders across the bars in one place and leaves other places alone', () => {
+  const base: ProfileControls = {
+    buttons: ['a', 'b', 'c'].map(button),
+    bars: [bar('one', 'topbar', ['a', 'b']), bar('side', 'tile', ['b', 'a']), bar('two', 'topbar', ['c'])],
+  };
+  const moved = moveInPlace(base, 'c', 'topbar', 0);
+  assert.deepEqual(moved.bars, [bar('one', 'topbar', ['c', 'a']), bar('side', 'tile', ['b', 'a']), bar('two', 'topbar', ['b'])]);
+  assert.deepEqual(idsInPlace(moveInPlace(base, 'a', 'topbar', 99).bars, 'topbar'), ['b', 'c', 'a']);
+  assert.equal(moveInPlace(base, 'a', 'topbar', -1), base);
+  assert.equal(moveInPlace(base, 'missing', 'topbar', 1), base);
 });

@@ -96,3 +96,44 @@ fn saving_a_theme_requires_the_overrides_shown_when_editing() {
     assert!(!dir.path().join("themes").exists());
     assert_eq!(service.read(false, None).unwrap().overrides["window.plain"], "true");
 }
+
+#[test]
+fn a_draft_preview_matches_what_saving_it_produces_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    omgui_fs::testing::fixture_dir(dir.path().join("themes"));
+    fs::write(dir.path().join("themes/warm.toml"), "base = 'light'\nname = 'Warm'\ncolor.accent = '#814722'\n").unwrap();
+    fs::write(dir.path().join("config.toml"), "version = 1\ncolor_scheme = 'light'\n").unwrap();
+    let service = ThemeService::new(dir.path(), &ThemePreferences);
+    edit(&service, true, ThemeCommand::Plain { value: true }).unwrap();
+    let profile = dir.path().join("profiles/default/profile.toml");
+    let bytes = || (fs::read(&profile).unwrap(), fs::read(dir.path().join("config.toml")).unwrap());
+    let before = bytes();
+    let base = service.read(true, None).unwrap();
+    let target = base.target.as_ref().unwrap();
+    let accent = |value: &str| ThemeCommand::Override { key: "color.accent".into(), value: Some(value.into()) };
+
+    let warm = service.preview(target, vec![ThemeCommand::Select { id: "warm".into() }]).unwrap();
+    assert_eq!((warm.active.as_str(), warm.variant, warm.values["color.accent"].as_str()), ("warm", "light", "#814722"));
+    let system = || vec![accent("#31a065"), ThemeCommand::Select { id: "system".into() }];
+    let preview = service.preview(target, system()).unwrap();
+    assert_eq!((preview.variant, preview.values["color.accent"].as_str()), ("dark", "#31a065"), "System drops the old color scheme");
+    assert!(preview.target.is_none(), "a preview can't be edited in place");
+    assert_ne!(preview.revision, warm.revision);
+    assert_eq!(bytes(), before);
+
+    for rejected in [accent("not a color"), ThemeCommand::Select { id: "gone".into() }, ThemeCommand::Delete { id: "warm".into() }] {
+        assert!(service.preview(target, vec![rejected]).is_err());
+    }
+    assert!(service.save_with(target, system(), |_| omgui_util_api::error::fail(omgui_util_api::error::Errc::Io, "disk full")).is_err());
+    assert_eq!(bytes(), before, "a failed save keeps the color scheme");
+
+    let store = omgui_settings::app::ProfileStore::new(dir.path().join("profiles"));
+    service.save_with(target, system(), |appearance| {
+        let mut profile = store.load("default")?;
+        profile.appearance = appearance;
+        store.save("default", &profile)
+    }).unwrap();
+    let saved = service.read(true, None).unwrap();
+    assert_eq!((saved.variant, &saved.values, &saved.overrides), (preview.variant, &preview.values, &preview.overrides));
+    assert!(service.preview(target, vec![]).is_err(), "the old target is stale after a save");
+}

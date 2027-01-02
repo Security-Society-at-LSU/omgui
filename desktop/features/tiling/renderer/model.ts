@@ -1,6 +1,8 @@
 import {adjacentPane, defaultLayout, findNode, validMinimum, MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO} from '../shared/layout';
 import {builtinKind, isBuiltinInstance, isBuiltinTile, type HiddenPane, type LayoutState, type Pane, type Split, type Tile, type TileMinimum, type Tree} from '../shared/api';
 import {parseUserTileInstance, type UserTileInstance} from '../../user-tiles/shared/api';
+import {sameArrangement} from './arrangement';
+import {electronLayoutToProfileLayout} from './profileLayout';
 
 export type LayoutAction =
   | {type: 'focus' | 'maximize' | 'hide' | 'restore'; pane: string}
@@ -102,7 +104,9 @@ export function updateLayout(current: LayoutSnapshot, action: LayoutAction): Lay
   const previous = current.layout;
   const layout = reducer(previous, action);
   if (layout === previous) return current;
-  const dirty = current.dirty || previous.hidden !== layout.hidden || !sameStructure(previous.root, layout.root);
+  const changed = previous.hidden !== layout.hidden || !sameStructure(previous.root, layout.root);
+  const dirty = current.dirty || changed &&
+    !sameArrangement(electronLayoutToProfileLayout(previous), electronLayoutToProfileLayout(layout));
   return {...current, layout, dirty};
 }
 

@@ -1,0 +1,31 @@
+{
+  "extends": "./tsconfig.composite.json",
+  "compilerOptions": {
+    "types": [
+      "vite/client"
+    ]
+  },
+  "files": [
+    "features/profile-editor/renderer/WorkspaceManager.tsx",
+    "features/profile-editor/renderer/profileDraft.ts",
+    "features/profile-editor/renderer/slots.ts",
+    "features/profile-editor/renderer/wiring.ts"
+  ],
+  "references": [
+    {
+      "path": "./tsconfig.project.feature.profiles.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.theme.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.tiling.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.shared.json"
+    },
+    {
+      "path": "./tsconfig.project.ui.json"
+    }
+  ]
+}

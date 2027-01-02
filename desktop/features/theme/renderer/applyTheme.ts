@@ -258,6 +258,18 @@ function syncFonts(root: HTMLElement, state: Applied, assets: ThemeSnapshot['ass
   state.fonts = fonts;
 }
 
+export function isolateFonts(snapshot: ThemeSnapshot): ThemeSnapshot {
+  const bundled = new Set(snapshot.assets.filter(asset => asset.kind === 'font').map(asset => asset.name));
+  if (!bundled.size) return snapshot;
+  const alias = (name: string) => bundled.has(name) ? name.slice(0, 110) + ' (preview)' : name;
+  return {
+    ...snapshot,
+    assets: snapshot.assets.map(asset => asset.kind === 'font' ? {...asset, name: alias(asset.name)} : asset),
+    values: Object.fromEntries(Object.entries(snapshot.values).map(([key, value]) =>
+      [key, /^font\..+\.family$/.test(key) ? alias(value) : value])),
+  };
+}
+
 export function applyTheme(snapshot: ThemeSnapshot | null, root: HTMLElement) {
   const doc = root.ownerDocument;
   let state = applied.get(root);

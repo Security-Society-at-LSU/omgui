@@ -5,7 +5,7 @@ import {
 } from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
 import {TileTabs} from '../../../ui/TileTabs';
-import type {ThemeEdit, ThemeSnapshot} from '../shared/api';
+import type {ThemeDraftEdit, ThemeEdit, ThemeSnapshot} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useFormAction} from '../../../ui/useFormAction';
 import {hex} from './themeRecipes';
@@ -254,15 +254,26 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
   </>;
 }
 
-export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} = {}) {
-  const {snapshot, error, edit, switching} = useLiveTheme();
+interface AppearanceDraft {
+  snapshot: ThemeSnapshot | null;
+  changed: boolean;
+  isDisabled: boolean;
+  edit(command: ThemeDraftEdit): Promise<void>;
+}
+
+export function ThemeAppearance({draft}: {draft?: AppearanceDraft} = {}) {
+  const {snapshot: live, error, edit, switching} = useLiveTheme();
+  const inWorkspace = draft !== undefined;
+  const snapshot = draft?.snapshot ?? live;
   const {busy: saving, feedback, clear, run} = useFormAction(errorMessage);
-  const busy = saving || switching || !!error || !snapshot?.target;
+  const busy = saving || switching || !!error || !live?.target || draft?.isDisabled === true;
   if (feedback.notice && feedback.field !== undefined && feedback.field !== snapshot?.active) clear();
   const apply: Apply = (action, message, onSuccess) => run(async () => {
-    await edit(action, snapshot?.target);
+    const drafted = draft && (action.kind === 'select' || action.kind === 'override' || action.kind === 'plain');
+    if (drafted) await draft.edit(action as ThemeDraftEdit);
+    else await edit(action, live?.target);
     onSuccess?.();
-    return message;
+    return drafted ? undefined : message;
   }, action.kind === 'select' || action.kind === 'save' ? action.id : undefined);
   return <VStack gap={3}>
     {error && <p className="preferences-error" role="alert">{error}</p>}
@@ -283,8 +294,9 @@ export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} =
       </VStack>}
       {inWorkspace && <>
       <ThemeGallery values={snapshot.values} />
-      <ThemeInspector key={snapshot.target?.profileSlug} snapshot={snapshot} busy={busy} apply={apply} />
-      <ThemeFiles key={`${snapshot.target?.profileSlug ?? ''}:${snapshot.active}`} snapshot={snapshot} busy={busy} apply={apply} />
+      <ThemeInspector key={live?.target?.profileSlug} snapshot={snapshot} busy={busy} apply={apply} />
+      {draft?.changed && <Text type="supporting">Save or discard your appearance changes before saving, exporting or deleting theme files.</Text>}
+      {live && <ThemeFiles key={`${live.target?.profileSlug ?? ''}:${live.active}`} snapshot={live} busy={busy || draft?.changed === true} apply={apply} />}
       </>}
     </>}
     {feedback.error && <p className="preferences-error" role="alert">{feedback.error}</p>}
