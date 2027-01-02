@@ -4,8 +4,9 @@ import {
   TextArea, TextInput, VStack,
 } from '@astryxdesign/core';
 import {
-  BAR_PLACE_LABELS, buttonActionKinds, buttonBarIds, buttonConditions, deriveControlId, isValidControlId, PINNED_COMPOSER_BAR,
-  type BarEditInput, type GuardedAction, type ProfileButton, type ProfilePlace,
+  addBar, BAR_PLACE_LABELS, buttonActionKinds, buttonBarIds, buttonConditions, deriveControlId, isValidControlId, moveBar,
+  PINNED_COMPOSER_BAR, putButton, removeBar, removeButton,
+  type ActiveProfile, type GuardedAction, type ProfileButton, type ProfileControls, type ProfilePlace,
 } from '../../profiles/shared/api';
 import {buttonEligibility, buttonShortcuts, editAction, mapButtonStep} from './buttonActions';
 import {parseShortcut} from '../../../ui/keymap';
@@ -83,7 +84,12 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
     }));
   }
 
+  const saveControls = (profile: ActiveProfile, change: (controls: ProfileControls) => ProfileControls) =>
+    client().profilesSave({slug: profile.slug,
+      controls: {...change({buttons: profile.buttons, bars: profile.bars}), revision: profile.revisions.controls}});
+
   const saveDraft = () => {
+    if (!active) return;
     if (!draft) return;
     const {previousId, bars, icon, iconOnly, actions} = draft;
     const label = draft.label.trim();
@@ -94,25 +100,30 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
     if (keys && !parseShortcut(keys)) return setError('Invalid shortcut. Try ctrl+shift+r or alt+f5.');
     if (!actions.length) return setError('Add at least one action.');
     const button = {id, label, icon, iconOnly, keys, actions, tooltip: draft.tooltip?.trim() || null, legacy: null};
-    void updateProfile(() => client().profilesSaveButton({previousId, button, bars: [...bars]}), `Saved button “${label}”.`, current => {
-      const saved = current?.buttons.find(candidate => candidate.id === id);
-      if (saved && current) startEditing(saved, current.bars);
-    });
+    void updateProfile(() => saveControls(active, controls => putButton(controls, previousId, button, [...bars])),
+      `Saved button “${label}”.`, current => {
+        const saved = current?.buttons.find(candidate => candidate.id === id);
+        if (saved && current) startEditing(saved, current.bars);
+      });
   };
 
-  const deleteButton = (id: string) => void updateProfile(
-    () => client().profilesDeleteButton(id), `Deleted button “${id}”.`, close,
+  const deleteButton = (id: string) => active && void updateProfile(
+    () => saveControls(active, controls => removeButton(controls, id)), `Deleted button “${id}”.`, close,
   );
 
-  function saveBar(change: BarEditInput) {
+  function saveBar(change: {kind: 'add' | 'move'; id: string; place: ProfilePlace} | {kind: 'remove'; id: string}) {
+    if (!active) return;
     const {id, kind} = change;
     if (kind === 'add') {
       if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the bar ID.');
-      if (active?.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
+      if (active.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
     }
     const message = kind === 'move' ? `Moved bar “${id}” to ${BAR_PLACE_LABELS[change.place]}.`
       : `${kind === 'add' ? 'Added' : 'Removed'} bar “${id}”.`;
-    void updateProfile(() => client().profilesSaveBar(change), message, () => {
+    void updateProfile(() => saveControls(active, controls =>
+      kind === 'add' ? addBar(controls, id, change.place)
+        : kind === 'move' ? moveBar(controls, id, change.place)
+          : removeBar(controls, id)), message, () => {
       if (kind === 'remove') membership(id, false);
       if (kind === 'add' && id === barId.trim()) setBarId('');
     });

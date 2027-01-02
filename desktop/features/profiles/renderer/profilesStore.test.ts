@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import type {ProfilesSnapshot} from '../shared/api';
+import type {ProfileSaveInput, ProfilesSnapshot} from '../shared/api';
 import {createProfilesStore, UnreadableProfile, type ProfileWorkspace} from './profilesStore';
 import type {ProfileLayoutCommands} from './api';
 
@@ -107,17 +107,20 @@ function workspace(exportLayout: ProfileLayoutCommands['exportLayout'] = dirtyLa
   }} satisfies ProfileWorkspace;
 }
 
-function readable(slug: string): ProfilesSnapshot {
-  return {...snapshot(slug), active: {slug, name: slug, origin: 'local', bars: [], buttons: [], layout: dirtyLayout()}};
+function readable(slug: string, layoutRevision = 'a'.repeat(64)): ProfilesSnapshot {
+  return {...snapshot(slug), active: {
+    slug, name: slug, origin: 'local', bars: [], buttons: [], layout: dirtyLayout(),
+    revisions: {layout: layoutRevision, controls: 'b'.repeat(64)},
+  }};
 }
 
-function switchFixture() {
+function switchFixture(save: (input: ProfileSaveInput) => Promise<ProfilesSnapshot> = async () => { throw new Error('Save failed'); }) {
   const calls: string[] = [];
-  const source = snapshot('work');
+  const source = readable('work');
   const store = createProfilesStore(async () => ({...source}), () => ({
-    async profilesSaveLayout() {
+    async profilesSave(input) {
       calls.push('save');
-      throw new Error('Save failed');
+      return save(input);
     },
     async profilesSwitch(slug) {
       calls.push(slug);
@@ -130,11 +133,12 @@ function switchFixture() {
 
 test('a pending layout is saved for its source before switching and a clean return never writes', async () => {
   const calls: string[] = [];
-  const store = createProfilesStore(async () => snapshot('work'), () => ({
-    async profilesSaveLayout(slug, layout) {
-      assert.deepEqual(layout, dirtyLayout());
-      calls.push('save ' + slug);
-      return snapshot(slug);
+  const store = createProfilesStore(async () => readable('work'), () => ({
+    async profilesSave(input) {
+      assert.deepEqual(input.layout?.value, dirtyLayout());
+      assert.equal(input.layout?.revision, 'a'.repeat(64));
+      calls.push('save ' + input.slug);
+      return readable(input.slug);
     },
     async profilesSwitch(slug) {
       calls.push('switch ' + slug);
@@ -161,7 +165,7 @@ test('switching cannot discard layout changes after a normal write failure', asy
 
 test('recovery only skips a failed save for the confirmed unreadable profile', async () => {
   const {store, calls, source} = switchFixture();
-  source.activeError = 'Invalid TOML';
+  Object.assign(source, {active: null, activeError: 'Invalid TOML'});
   await assert.rejects(store.activate('other', workspace(dirtyLayout, calls)), UnreadableProfile);
   assert.deepEqual(calls, ['save']);
   await assert.rejects(store.activate('other', workspace(), 'different'), /active profile changed/);
@@ -172,11 +176,82 @@ test('recovery only skips a failed save for the confirmed unreadable profile', a
 
 test('repairing the file while the confirmation is open invalidates the discard choice', async () => {
   const {store, calls, source} = switchFixture();
-  source.activeError = 'Invalid TOML';
+  Object.assign(source, {active: null, activeError: 'Invalid TOML'});
   await assert.rejects(store.activate('other', workspace()), UnreadableProfile);
-  source.activeError = null;
+  Object.assign(source, {active: readable('work').active, activeError: null});
   await assert.rejects(store.activate('other', workspace(), 'work'), /active profile changed/);
   assert.deepEqual(calls, ['save']);
+});
+
+test('a layout conflict refreshes the profile and the retry sends the new revision', async () => {
+  const events: string[] = [];
+  const work = workspace(dirtyLayout, events);
+  const revisions: string[] = [];
+  let current = 'a'.repeat(64);
+  let conflict = true;
+  const store = createProfilesStore(async () => readable('work', current), () => ({
+    async profilesSave(input) {
+      revisions.push(input.layout!.revision);
+      if (conflict) {
+        current = 'c'.repeat(64);
+        conflict = false;
+        throw new Error('The saved layout changed since it was loaded. Review it, then save again.');
+      }
+      return readable('work', input.layout!.revision);
+    },
+    profilesSwitch: async () => assert.fail('a layout save must not switch'),
+  }));
+  await store.refresh();
+  await assert.rejects(store.saveLayout('work', work), /saved layout changed/);
+  assert.equal(store.getState().snapshot?.active?.revisions.layout, 'c'.repeat(64));
+  assert.deepEqual(events, []);
+  assert.equal(await store.saveLayout('work', work), 'Layout saved.');
+  assert.deepEqual(revisions, ['a'.repeat(64), 'c'.repeat(64)]);
+  assert.deepEqual(events, ['ack']);
+});
+
+test('a profile repaired since it was loaded saves its layout on the first switch', async () => {
+  const {store, calls, source} = switchFixture(async input => readable(input.slug));
+  store.set({...source, active: null, activeError: 'Invalid TOML'});
+  await store.activate('other', workspace(dirtyLayout, calls));
+  assert.deepEqual(calls, ['save', 'ack', 'other']);
+});
+
+test('a rejected change reloads the profile so the next one starts from what is saved', async () => {
+  let saved = readable('work', 'c'.repeat(64));
+  const store = createProfilesStore(async () => saved);
+  store.set(readable('work'));
+  await assert.rejects(store.apply(async () => { throw new Error('The buttons changed'); }), /buttons changed/);
+  assert.equal(store.getState().snapshot, saved);
+  saved = readable('work', 'd'.repeat(64));
+  assert.equal(await store.apply(async () => saved), saved);
+  assert.equal(store.getState().snapshot, saved);
+});
+
+test('the layout stays dirty after a failed save until a retry succeeds', async () => {
+  const events: string[] = [];
+  const exported: string[] = [];
+  const work = workspace(() => {
+    exported.push('layout');
+    return dirtyLayout();
+  }, events);
+  let fail = true;
+  const store = createProfilesStore(async () => readable('work'), () => ({
+    async profilesSave() {
+      if (fail) throw new Error('Save failed');
+      return readable('work');
+    },
+    profilesSwitch: async () => assert.fail('a layout save must not switch'),
+  }));
+  store.set(readable('work'));
+  await assert.rejects(store.saveLayout('work', work), /Save failed/);
+  assert.equal(work.current?.snapshot?.dirty, true);
+  assert.deepEqual(events, []);
+  assert.deepEqual(exported, ['layout']);
+  fail = false;
+  assert.equal(await store.saveLayout('work', work), 'Layout saved.');
+  assert.deepEqual(exported, ['layout', 'layout']);
+  assert.deepEqual(events, ['ack']);
 });
 
 test('a clean layout can leave an unreadable profile without a save or a prompt', async () => {
@@ -202,7 +277,7 @@ function pendingSave(kind: 'manual' | 'switch') {
     return dirtyLayout();
   }, events);
   const store = createProfilesStore(async () => readable('work'), () => ({
-    profilesSaveLayout: () => pending.promise,
+    profilesSave: () => pending.promise,
     profilesSwitch: async () => assert.fail('the pending save must not switch'),
   }));
   store.set(readable('work'));
@@ -236,7 +311,7 @@ test('a successful save remains acknowledged if the switch fails, and retry appl
   const work = workspace(() => events.includes('ack') ? undefined : dirtyLayout(), events);
   let attempt = 0;
   const store = createProfilesStore(async () => readable('work'), () => ({
-    async profilesSaveLayout(slug) { events.push('save'); return readable(slug); },
+    async profilesSave(input) { events.push('save'); return readable(input.slug); },
     async profilesSwitch(slug) {
       if (++attempt === 1) throw new Error('Switch failed');
       return readable(slug);
@@ -256,7 +331,7 @@ async function pendingSwitch(refreshed = readable('work')) {
   const started = deferred<boolean>();
   const reply = deferred<ProfilesSnapshot>();
   const store = createProfilesStore(async () => refreshed, () => ({
-    profilesSaveLayout: async () => assert.fail('clean layouts are skipped'),
+    profilesSave: async () => assert.fail('clean layouts are skipped'),
     profilesSwitch(slug) {
       assert.equal(slug, 'other');
       started.resolve(true);

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
-use super::{ActionKind, Button, ParamType, Profile, TileDef};
+use super::{ActionKind, Bar, Button, ParamType, Profile, TileDef};
 
 use omgui_settings_api::theme::{valid_control_id, valid_slug};
 
@@ -100,7 +100,27 @@ pub(super) fn retain_valid_tiles(tiles: &mut Vec<TileDef>, reasons: &mut Vec<Str
     retain_controls(tiles, "Tile", true, reasons, |tile| (&tile.id, validate_tile(tile)));
 }
 
+fn take_hidden<T: PartialEq>(stored: Vec<T>, shown: &[T]) -> impl Iterator<Item = T> {
+    let mut shown = shown.iter().peekable();
+    stored.into_iter().filter(move |item| shown.next_if(|next| *next == item).is_none())
+}
+
 impl Profile {
+    pub fn replace_controls(&mut self, mut buttons: Vec<Button>, mut bars: Vec<Bar>) {
+        let mut shown = self.clone();
+        shown.validate_controls();
+        let removed_button = |id: &str| shown.buttons.iter().any(|button| button.id == id) && !buttons.iter().any(|button| button.id == id);
+        let hidden_buttons: Vec<_> = take_hidden(std::mem::take(&mut self.buttons), &shown.buttons)
+            .filter(|button| !removed_button(&button.id)).collect();
+        let removed_bar = |id: &str| shown.bars.iter().any(|bar| bar.id == id) && !bars.iter().any(|bar| bar.id == id);
+        let hidden_bars: Vec<_> = take_hidden(std::mem::take(&mut self.bars), &shown.bars)
+            .filter(|bar| !removed_bar(&bar.id)).collect();
+        buttons.extend(hidden_buttons);
+        bars.extend(hidden_bars);
+        self.buttons = buttons;
+        self.bars = bars;
+    }
+
     pub fn validate_controls(&mut self) -> Vec<String> {
         let mut reasons = Vec::new();
         let valid = retain_buttons(&mut self.buttons, true, &mut reasons);
