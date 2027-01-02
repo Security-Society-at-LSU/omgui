@@ -122,3 +122,32 @@ fn validate_controls_skips_bad_entries_with_reasons_and_keeps_the_rest() {
     assert_eq!(profile.bars[0].buttons, ["dup", "keep"]);
     assert_eq!(profile.bars[1].buttons, ["keep"]);
 }
+
+fn with_hidden_entries() -> Profile {
+    Profile {
+        buttons: vec![button("a"), Button { label: "Twin".into(), ..button("a") }, button("b")],
+        bars: vec![bar("dangling", &["a", "gone"]), bar("top", &["a", "b"]), bar("top", &["b"])],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn replacing_controls_with_what_is_shown_keeps_every_hidden_entry() {
+    let stored = with_hidden_entries();
+    let mut shown = stored.clone();
+    shown.validate_controls();
+    let mut saved = stored.clone();
+    saved.replace_controls(shown.buttons.clone(), shown.bars.clone());
+    assert_eq!(saved.buttons, [stored.buttons[0].clone(), stored.buttons[2].clone(), stored.buttons[1].clone()]);
+    assert_eq!(saved.bars, [stored.bars[1].clone(), stored.bars[0].clone(), stored.bars[2].clone()]);
+    saved.validate_controls();
+    assert_eq!((saved.buttons, saved.bars), (shown.buttons, shown.bars));
+}
+
+#[test]
+fn removing_a_shown_entry_does_not_reveal_its_hidden_duplicate() {
+    let mut profile = with_hidden_entries();
+    profile.replace_controls(vec![button("b")], vec![]);
+    assert_eq!(profile.buttons, [button("b")]);
+    assert_eq!(profile.bars, [bar("dangling", &["a", "gone"])]);
+}

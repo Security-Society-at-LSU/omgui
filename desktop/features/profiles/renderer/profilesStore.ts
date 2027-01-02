@@ -17,7 +17,7 @@ export class UnreadableProfile extends Error {
 }
 
 export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
-  actions: () => Pick<ProfilesApi, 'profilesSaveLayout' | 'profilesSwitch'> = client) {
+  actions: () => Pick<ProfilesApi, 'profilesSave' | 'profilesSwitch'> = client) {
   const {subscribe, notify} = createSubscriptions();
   let state: ProfilesState = {loading: false, busy: false};
   let generation = 0;
@@ -45,18 +45,34 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
     }
   }
 
-  async function unreadable(slug: string) {
-    await refresh();
+  function unreadableNow(slug: string) {
     const {snapshot, error, loading} = state;
     return !loading && !error && snapshot?.activeSlug === slug && snapshot.active === null && snapshot.activeError !== null;
+  }
+
+  async function unreadable(slug: string) {
+    await refresh();
+    return unreadableNow(slug);
+  }
+
+  async function attempt(change: () => Promise<ProfilesSnapshot>) {
+    try {
+      return await change();
+    } catch (cause) {
+      await refresh();
+      throw cause;
+    }
   }
 
   async function saveLayout(source: string, workspace: ProfileWorkspace, switching = false) {
     const owner = workspace.current;
     const layout = owner?.exportLayout(source, switching);
     if (!owner || !layout) return;
-    const next = await actions().profilesSaveLayout(source, layout).catch(async cause => {
-      if (switching && await unreadable(source)) throw new UnreadableProfile(source);
+    if (!state.snapshot?.active) await refresh();
+    const revision = state.snapshot?.active?.revisions.layout;
+    if (revision === undefined) throw new UnreadableProfile(source);
+    const next = await attempt(() => actions().profilesSave({slug: source, layout: {revision, value: layout}})).catch(cause => {
+      if (switching && unreadableNow(source)) throw new UnreadableProfile(source);
       throw cause;
     });
     if (next.activeSlug !== source || state.snapshot?.activeSlug !== source || owner.snapshot !== workspace.current?.snapshot) {
@@ -91,6 +107,11 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
       if (next.active) workspace.current?.applyLayout(next.active);
     },
     set,
+    async apply(change: () => Promise<ProfilesSnapshot>) {
+      const next = await attempt(change);
+      set(next);
+      return next;
+    },
     async edit<T>(work: () => Promise<T>, expectedSlug?: string): Promise<T> {
       if (state.busy) throw new Error('Another profile action is in progress. Try again when it finishes.');
       if (expectedSlug !== undefined && expectedSlug !== state.snapshot?.activeSlug) {
@@ -138,10 +159,8 @@ export function useProfileEditor() {
     return `Created profile ${result.createdSlug}${input.chatFirstPreview ? ' — select Switch to try it' : ''}.`;
   });
 
-  const update: ProfileEditor['update'] = (change, notice, saved) => mutate(async commit => {
-    const next = await change();
-    commit(next);
-    saved?.(next.active);
+  const update: ProfileEditor['update'] = (change, notice, saved) => mutate(async () => {
+    saved?.((await store.apply(change)).active);
     return notice;
   });
 

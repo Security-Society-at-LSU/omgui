@@ -21,13 +21,10 @@ export interface ProfilesNative {
   profilesCreate(dataDir: string, inputJson: string): Promise<string>;
   profilesRename(dataDir: string, slug: string, name: string): Promise<string>;
   profilesDelete(dataDir: string, slug: string): Promise<string>;
-  profilesSaveLayout(dataDir: string, slug: string, layoutJson: string): Promise<string>;
+  profilesSave(dataDir: string, inputJson: string): Promise<string>;
   profilesExport(dataDir: string, slug: string, destPath: string): Promise<string>;
   profilesImport(dataDir: string, srcPath: string): Promise<string>;
   profilesActiveFolder(dataDir: string): Promise<string>;
-  profilesSaveButton(dataDir: string, inputJson: string): Promise<string>;
-  profilesDeleteButton(dataDir: string, id: string): Promise<string>;
-  profilesSaveBar(dataDir: string, inputJson: string): Promise<string>;
   profilesPrepareButton(dataDir: string, slug: string, id: string, contextJson: string): Promise<string>;
   profilesRunButtonShell(dataDir: string, planId: string, index: number): Promise<string | null | undefined>;
   profilesFinishButton(dataDir: string, planId: string): Promise<void>;
@@ -130,14 +127,8 @@ export function registerProfiles(
     parseProfilesSnapshot(JSON.parse(await native.profilesRename(dataDir, slug, name))));
   handle(profilesRequests.profilesDelete, async (_window, slug) =>
     parseProfilesSnapshot(JSON.parse(await native.profilesDelete(dataDir, slug))), {effect: 'deleteProfile'});
-  handle(profilesRequests.profilesSaveLayout, async (_window, slug, layout) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSaveLayout(dataDir, slug, JSON.stringify(layout)))));
-  handle(profilesRequests.profilesSaveButton, async (_window, input) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSaveButton(dataDir, JSON.stringify(input)))));
-  handle(profilesRequests.profilesDeleteButton, async (_window, id) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesDeleteButton(dataDir, id))));
-  handle(profilesRequests.profilesSaveBar, async (_window, input) =>
-    parseProfilesSnapshot(JSON.parse(await native.profilesSaveBar(dataDir, JSON.stringify(input)))));
+  handle(profilesRequests.profilesSave, async (_window, input) =>
+    parseProfilesSnapshot(JSON.parse(await native.profilesSave(dataDir, JSON.stringify(input)))));
 
   handle(profilesRequests.profilesPrepareButton, async (window, slug, id, context) => {
     sweepExpired();

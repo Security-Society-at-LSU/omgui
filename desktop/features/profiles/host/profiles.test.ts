@@ -44,13 +44,10 @@ function setup(
     profilesCreate: async () => JSON.stringify({createdSlug: 'work', snapshot}),
     profilesRename: async () => JSON.stringify(snapshot),
     profilesDelete: async () => JSON.stringify(snapshot),
-    profilesSaveLayout: async () => JSON.stringify(snapshot),
+    profilesSave: async () => JSON.stringify(snapshot),
     profilesExport: async () => JSON.stringify({path: '/tmp/work.omgui-profile', warnings: []}),
     profilesImport: async () => JSON.stringify({slug: 'work', warnings: [], snapshot}),
     profilesActiveFolder: async () => '/data/profiles/work',
-    profilesSaveButton: async () => JSON.stringify(snapshot),
-    profilesDeleteButton: async () => JSON.stringify(snapshot),
-    profilesSaveBar: async () => JSON.stringify(snapshot),
     profilesPrepareButton: async () => prepared([{kind: 'notify', value: 'done'}]),
     profilesRunButtonShell: async () => null,
     profilesFinishButton: async () => {},
@@ -71,21 +68,19 @@ function setup(
 }
 
 test('profile edits pass validated JSON to the native module and return a parsed snapshot', async () => {
-  const profilesSaveButton = mock.fn(async (_dir: string, _json: string) => JSON.stringify(snapshot));
-  const profilesSaveBar = mock.fn(async (_dir: string, _json: string) => JSON.stringify(snapshot));
-  const {call} = setup({profilesSaveButton, profilesSaveBar});
+  const profilesSave = mock.fn(async (_dir: string, _json: string) => JSON.stringify(snapshot));
+  const {call} = setup({profilesSave});
+  const revision = 'a'.repeat(64);
+  const input = {slug: 'work', controls: {revision, buttons: [button], bars: [{id: 'top', place: 'topbar', buttons: ['run']}]}};
 
   assert.deepEqual(await call('profilesSnapshot'), snapshot);
-  assert.deepEqual(await call('profilesSaveButton', {previousId: null, button, bars: []}), snapshot);
-  assert.deepEqual(profilesSaveButton.mock.calls[0].arguments, [
-    '/data', JSON.stringify({previousId: null, button, bars: []}),
-  ]);
-  assert.deepEqual(await call('profilesSaveBar', {kind: 'add', id: 'top', place: 'topbar'}), snapshot);
-  assert.equal(profilesSaveBar.mock.calls[0].arguments[1], JSON.stringify({kind: 'add', id: 'top', place: 'topbar'}));
+  assert.deepEqual(await call('profilesSave', input), snapshot);
+  assert.deepEqual(profilesSave.mock.calls[0].arguments, ['/data', JSON.stringify(input)]);
 
-  await assert.rejects(call('profilesSaveButton', {previousId: null, button, bars: []}, 'extra'), /expects 1 arguments/);
-  await assert.rejects(call('profilesDeleteButton', 'Run'), /Invalid button ID/);
-  assert.equal(profilesSaveButton.mock.callCount(), 1);
+  await assert.rejects(call('profilesSave', input, 'extra'), /expects 1 arguments/);
+  await assert.rejects(call('profilesSave', {slug: 'work', controls: {revision: 'short', buttons: [], bars: []}}),
+    /Invalid controls revision/);
+  assert.equal(profilesSave.mock.callCount(), 1);
 });
 
 test('the active folder opens only after the native module resolves it', async () => {
@@ -507,14 +502,14 @@ test('a browser reads profiles but cannot switch them, run buttons or reach prof
     (change, result) => {changes.push([change, result]);});
   const unexpected = () => assert.fail('a browser must not reach desktop-only profile actions');
   setup({
-    profilesSwitch: unexpected, profilesDelete: unexpected, profilesSaveButton: unexpected,
+    profilesSwitch: unexpected, profilesDelete: unexpected, profilesSave: unexpected,
     profilesPrepareButton: unexpected, profilesRunButtonShell: unexpected, profilesImport: unexpected,
   }, {}, unexpected, {}, actions.share);
   assert.deepEqual(await actions.invoke({}, profilesRequests.profilesSnapshot.channel, []), snapshot);
   assert.deepEqual(changes, [['snapshotProfile', snapshot]]);
   for (const [request, ...args] of [
     [profilesRequests.profilesSwitch, 'work'], [profilesRequests.profilesDelete, 'work'],
-    [profilesRequests.profilesSaveButton, {previousId: null, button, bars: []}],
+    [profilesRequests.profilesSave, {slug: 'work', controls: {revision: 'a'.repeat(64), buttons: [button], bars: []}}],
     [profilesRequests.profilesPrepareButton, 'work', 'run', {}], [profilesRequests.profilesRunButtonShell, 'plan-1', 0],
     [profilesRequests.profilesOpenFolder], [profilesRequests.profilesImport],
   ] as const) {

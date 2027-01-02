@@ -76,6 +76,7 @@
     "features/profiles/host/profiles.test.ts",
     "features/profiles/renderer/profilesModel.test.ts",
     "features/profiles/renderer/profilesStore.test.ts",
+    "features/profiles/shared/controls.test.ts",
     "features/profiles/shared/profiles.test.ts",
     "features/projects/host/projects.test.ts",
     "features/projects/renderer/projectsScreenModel.test.ts",

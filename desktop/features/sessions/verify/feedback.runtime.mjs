@@ -134,12 +134,15 @@ export async function verify({fixture, journal, open, env, root}) {
   await journal();
   const native = addon();
   const data = appData(env);
-  await native.profilesSaveBar(data, JSON.stringify({kind: 'add', id: 'delivery', place: 'topbar'}));
-  await native.profilesSaveButton(data, JSON.stringify({
-    previousId: null, bars: ['delivery'],
-    button: {id: 'follow', label: 'Follow up', icon: null, tooltip: null, keys: null, iconOnly: false,
-      actions: [{kind: 'prompt', value: station.prompt}, {kind: 'command', value: 'sidebar.pin'},
-        {kind: 'command', value: 'sidebar.pin'}, {kind: 'insert', value: 'Sent'}], legacy: null},
+  const current = JSON.parse(await native.profilesSnapshot(data));
+  const existing = current.active;
+  assert.ok(existing, 'The seeded profile is active');
+  const bars = [...existing.bars, {id: 'delivery', place: 'topbar', buttons: ['follow']}];
+  const buttons = [...existing.buttons, {id: 'follow', label: 'Follow up', icon: null, tooltip: null, keys: null, iconOnly: false,
+    actions: [{kind: 'prompt', value: station.prompt}, {kind: 'command', value: 'sidebar.pin'},
+      {kind: 'command', value: 'sidebar.pin'}, {kind: 'insert', value: 'Sent'}], legacy: null}];
+  await native.profilesSave(data, JSON.stringify({
+    slug: existing.slug, controls: {revision: existing.revisions.controls, buttons, bars},
   }));
   await native.shutdown(data);
   await open();

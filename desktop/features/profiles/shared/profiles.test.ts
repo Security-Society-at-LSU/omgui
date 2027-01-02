@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import {
   importedPolicyViolation, isValidControlId, isValidProfileSlug, parsePreparedButton, parseProfileButtonContext, parseProfileCreateResult, parseProfileLayout,
   parseProfileExportResult, parseProfileImportResult, parseProfilesSnapshot, MAX_CONTROL_ID,
-  type ButtonAction, type ProfileButton, type ProfileLayout, type ProfilesSnapshot, type ProfileWindowTab,
+  type ButtonAction, type ProfileBar, type ProfileButton, type ProfileLayout, type ProfilesSnapshot, type ProfileWindowTab,
   type ProfileCreateResult, type ProfileExportResult, type ProfileImportResult,
   profilesRequests,
 } from './api';
@@ -24,6 +24,9 @@ const button: ProfileButton = {
   actions: [{kind: 'open', value: 'files'}], legacy: null,
 };
 
+const layoutRevision = 'a'.repeat(64);
+const controlsRevision = 'b'.repeat(64);
+
 const snapshot: ProfilesSnapshot = {
   activeSlug: 'work',
   profiles: [{slug: 'work', name: 'Work', isActive: true}, {slug: 'default', name: 'Default', isActive: false}],
@@ -31,10 +34,15 @@ const snapshot: ProfilesSnapshot = {
     slug: 'work', name: 'Work', origin: 'imported', layout,
     bars: [{id: 'top', place: 'topbar', buttons: ['run']}],
     buttons: [button],
+    revisions: {layout: layoutRevision, controls: controlsRevision},
   },
   activeError: null,
   notices: ['A profile warning'],
 };
+
+function controlsSave(buttons: ProfileButton[], bars: ProfileBar[] = []) {
+  return {slug: 'work', controls: {revision: controlsRevision, buttons, bars}};
+}
 
 function clone(value: ProfilesSnapshot): ProfilesSnapshot {
   return structuredClone(value);
@@ -57,34 +65,45 @@ test('profile snapshots round-trip and every control id must be a lowercase slug
   assert.throws(() => parseProfilesSnapshot({...clone(snapshot), activeSlug: 'Work'}), /Invalid profile slug/);
   assert.throws(() => parseProfilesSnapshot({...clone(snapshot), activeSlug: 'con'}), /Invalid profile slug/);
   assert.throws(() => parseProfilesSnapshot({...clone(snapshot), extra: true}), /Invalid profiles snapshot/);
+  const revisions = snapshot.active!.revisions;
+  for (const bad of ['A'.repeat(64), 'a'.repeat(63), 'g'.repeat(64)]) {
+    assert.throws(() => parseProfilesSnapshot({
+      ...clone(snapshot), active: {...snapshot.active!, revisions: {...revisions, layout: bad}},
+    }), /Invalid layout revision/);
+  }
+  assert.throws(() => parseProfilesSnapshot({
+    ...clone(snapshot), active: {...snapshot.active!, revisions: {...revisions, controls: null}},
+  }), /Invalid controls revision/);
+  assert.throws(() => parseProfilesSnapshot({
+    ...clone(snapshot), active: {...snapshot.active!, revisions: {layout: layoutRevision}},
+  }), /Invalid profile revisions/);
 });
 
-test('stored labels pass through, while a new button label must be single-line text', () => {
+test('stored labels and legacy buttons pass through a controls save', () => {
   const stored = clone(snapshot);
   stored.active!.buttons = [{...button, label: 'Line one\nLine two'}];
   assert.equal(parseProfilesSnapshot(stored).active?.buttons[0].label, 'Line one\nLine two');
-
-  const edited = {
-    previousId: null, button: {...button, label: 'Line one\nLine two'}, bars: [] as string[],
-  };
-  assert.throws(() => profilesRequests.profilesSaveButton.parse([edited]), /Invalid profile name/);
+  const edited = controlsSave([{...button, label: 'Line one\nLine two'}]);
+  assert.deepEqual(profilesRequests.profilesSave.parse([edited]), [edited]);
+  assert.throws(() => profilesRequests.profilesSave.parse([controlsSave([{...button, workspace: '/not'} as unknown as ProfileButton])]),
+    /Invalid profile button/);
 });
 
 test('button edits accept only bounded, guarded actions and never legacy code', () => {
   const save = (change: object) =>
-    profilesRequests.profilesSaveButton.parse([{previousId: null, button: {...button, ...change}, bars: []}]);
-  assert.deepEqual(save({})[0].button.actions, [{kind: 'open', value: 'files'}]);
+    profilesRequests.profilesSave.parse([controlsSave([{...button, ...change}])])[0].controls!.buttons[0];
+  assert.deepEqual(save({}).actions, [{kind: 'open', value: 'files'}]);
   for (const when of ['session', 'no-session', 'project', 'no-project', 'busy', 'idle']) {
     const actions = [{kind: 'set', key: 'color.accent', value: 'blue', when}];
-    assert.deepEqual(save({actions})[0].button.actions, actions);
+    assert.deepEqual(save({actions}).actions, actions);
   }
   const actions = Array.from({length: 64}, () => ({kind: 'notify', value: 'hi'}));
-  assert.deepEqual(save({actions})[0].button.actions, actions);
+  assert.deepEqual(save({actions}).actions, actions);
   assert.throws(() => save({actions: [...actions, actions[0]]}), /Invalid button actions/);
   const large = Array.from({length: 5}, () => ({kind: 'shell', value: 'é'.repeat(32 * 1024)}));
   assert.throws(() => save({actions: large}), /256 KiB/);
   assert.throws(() => save({actions: []}), /actions only/);
-  assert.throws(() => save({actions: [], legacy: 'print(1)'}), /Legacy/);
+  assert.deepEqual(save({actions: [], legacy: 'print(1)'}), {...button, actions: [], legacy: 'print(1)'});
   for (const field of ['steps', 'script', 'file']) assert.throws(() => save({[field]: 'code'}), /Invalid profile button/);
   for (const bad of [
     {kind: 'command', value: '  button.other'}, {kind: 'command', value: ''},
@@ -93,7 +112,11 @@ test('button edits accept only bounded, guarded actions and never legacy code', 
     {kind: 'script', value: 'print(1)'}, {kind: 'shell', value: 'x'.repeat(65537)},
   ]) assert.throws(() => save({actions: [bad]}), TypeError);
   assert.throws(() => save({id: 'Run'}), /Invalid button ID/);
-  assert.deepEqual(profilesRequests.profilesDeleteButton.parse(['run']), ['run']);
+  assert.throws(() => profilesRequests.profilesSave.parse([{slug: 'work', controls: {revision: controlsRevision, buttons: [button]}}]),
+    /Invalid controls save/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{
+    slug: 'work', controls: {revision: controlsRevision, buttons: [], bars: [], extra: true},
+  }]), /Invalid controls save/);
   const stored = clone(snapshot);
   stored.active!.buttons = [{...button, actions: [], legacy: 'print(1)'}];
   assert.deepEqual(parseProfilesSnapshot(stored), stored);
@@ -125,15 +148,28 @@ test('profile layouts are bounded and ratios are clamped to the Electron limits'
 
 test('profile requests enforce their arity and payload shapes before IPC', () => {
   assert.deepEqual(profilesRequests.profilesSwitch.parse(['work']), ['work']);
-  assert.deepEqual(profilesRequests.profilesSaveLayout.parse(['work', layout]), ['work', layout]);
-  assert.throws(() => profilesRequests.profilesSaveLayout.parse(['WORK', layout]), /Invalid profile slug/);
+  const layoutSave = {slug: 'work', layout: {revision: layoutRevision, value: layout}};
+  assert.deepEqual(profilesRequests.profilesSave.parse([layoutSave]), [layoutSave]);
+  assert.throws(() => profilesRequests.profilesSave.parse([{...layoutSave, slug: 'WORK'}]), /Invalid profile slug/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{slug: 'work'}]), /Invalid profile save input/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{...layoutSave, extra: true}]), /Invalid profile save input/);
+  assert.throws(() => profilesRequests.profilesSave.parse([
+    {slug: 'work', layout: {...layoutSave.layout, extra: true}},
+  ]), /Invalid layout save/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{slug: 'work', layout: {revision: 'short', value: layout}}]),
+    /Invalid layout revision/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{
+    slug: 'work', controls: {revision: controlsRevision, buttons: [], bars: [{id: 'top', place: 'dock', buttons: []}]},
+  }]), /Invalid bar placement/);
+  assert.throws(() => profilesRequests.profilesSave.parse([{
+    slug: 'work', controls: {revision: controlsRevision, buttons: [{}], bars: []},
+  }]), /Invalid profile button/);
+  const controls = controlsSave([button], [{id: 'top', place: 'topbar', buttons: ['run']}]);
+  assert.deepEqual(profilesRequests.profilesSave.parse([controls]), [controls]);
+  const both = {...controls, layout: layoutSave.layout};
+  assert.deepEqual(profilesRequests.profilesSave.parse([both]), [both]);
   assert.throws(() => profilesRequests.profilesSnapshot.parse([1]), /expects 0 arguments/);
   assert.throws(() => profilesRequests.profilesSwitch.parse(['WORK']), /Invalid profile slug/);
-  assert.deepEqual(profilesRequests.profilesSaveBar.parse([{kind: 'add', id: 'top', place: 'composer'}]),
-    [{kind: 'add', id: 'top', place: 'composer'}]);
-  assert.throws(() => profilesRequests.profilesSaveBar.parse([{kind: 'remove', id: 'top', place: 'tile'}]),
-    /Invalid bar removal/);
-  assert.throws(() => profilesRequests.profilesSaveBar.parse([{kind: 'move', id: 'top', place: 'dock'}]), /Invalid bar placement/);
   assert.deepEqual(profilesRequests.profilesCreate.parse([{name: ' Work ', sourceSlug: 'default', chatFirstPreview: true}]),
     [{name: 'Work', sourceSlug: 'default', chatFirstPreview: true}]);
   assert.throws(() => profilesRequests.profilesCreate.parse([{name: '', sourceSlug: 'default', chatFirstPreview: true}]),

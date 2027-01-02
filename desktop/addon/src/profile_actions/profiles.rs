@@ -1,4 +1,5 @@
 use crate::platform::profile_actions::is_unc;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ impl omgui_napi::Resource for ButtonPlans {
 }
 
 const MAX_INPUT_BYTES: usize = 256 * 1024;
+const MAX_SAVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PLAN_ID: usize = 32;
 const MAX_CONTROL_ID: usize = 128;
 const MAX_NAME_BYTES: usize = 256;
@@ -78,6 +80,24 @@ struct ActiveProfileView {
     layout: LayoutDto,
     bars: Vec<Bar>,
     buttons: Vec<DesktopButton>,
+    revisions: Revisions,
+}
+
+#[derive(Serialize)]
+struct Revisions {
+    layout: String,
+    controls: String,
+}
+
+impl Revisions {
+    fn of(profile: &Profile) -> Self {
+        Self { layout: section_revision(&profile.layout), controls: section_revision(&(&profile.buttons, &profile.bars)) }
+    }
+}
+
+fn section_revision(section: &impl Serialize) -> String {
+    let bytes = serde_json::to_vec(section).expect("profile sections serialize as JSON");
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,19 +168,36 @@ struct CreateProfileInput {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SaveButtonInput {
-    previous_id: Option<String>,
-    button: DesktopButton,
-    bars: Vec<String>,
+#[serde(deny_unknown_fields)]
+struct SaveProfileInput {
+    slug: String,
+    #[serde(default)]
+    layout: Option<LayoutEdit>,
+    #[serde(default)]
+    controls: Option<ControlsEdit>,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum BarEditInput {
-    Add { id: String, place: Place },
-    Move { id: String, place: Place },
-    Remove { id: String },
+#[serde(deny_unknown_fields)]
+struct LayoutEdit {
+    revision: String,
+    value: LayoutDto,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlsEdit {
+    revision: String,
+    buttons: Vec<DesktopButton>,
+    bars: Vec<BarInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BarInput {
+    id: String,
+    place: Place,
+    buttons: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -198,7 +235,11 @@ fn check_name(name: &str) -> Result<&str> {
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T> {
-    if json.len() > MAX_INPUT_BYTES {
+    decode_bounded(json, MAX_INPUT_BYTES, what)
+}
+
+fn decode_bounded<T: serde::de::DeserializeOwned>(json: &str, max_bytes: usize, what: &str) -> Result<T> {
+    if json.len() > max_bytes {
         return Err(invalid_arg(format!("{what} exceeds maximum size")));
     }
     serde_json::from_str(json).map_err(|e| invalid_arg(format!("Invalid {what}: {e}")))
@@ -311,6 +352,7 @@ fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnap
     }
     let (active, active_error) = match loaded {
         Ok((mut profile, warnings, _)) => {
+            let revisions = Revisions::of(&profile);
             notices.extend(warnings);
             notices.extend(profile.validate_controls());
             let view = ActiveProfileView {
@@ -320,6 +362,7 @@ fn snapshot_locked(data_dir: &Path, store: &ProfileStore) -> Result<ProfilesSnap
                 layout: profile.layout.into(),
                 bars: profile.bars,
                 buttons: profile.buttons.into_iter().map(DesktopButton).collect(),
+                revisions,
             };
             (Some(view), None)
         }
@@ -350,17 +393,6 @@ async fn change_profiles(
     with_profiles(data_dir, move |dir, store| {
         change(dir, store, &load_config(dir)?)?;
         encode_json(&snapshot_locked(dir, store)?, "Serialize profiles")
-    }).await
-}
-
-async fn edit_active(
-    data_dir: String, what: &'static str,
-    change: impl FnOnce(&mut Profile) -> Result<()> + Send + 'static,
-) -> Result<String> {
-    change_profiles(data_dir, move |_, store, config| {
-        let mut profile = ensure_profile_for_edit(store, config, &config.profile)?;
-        change(&mut profile)?;
-        store.save(&config.profile, &profile).operation(what)
     }).await
 }
 
@@ -424,14 +456,27 @@ pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<St
 }
 
 #[napi]
-pub(crate) async fn profiles_save_layout(data_dir: String, slug: String, layout: String) -> Result<String> {
-    check_slug(&slug)?;
-    let layout = convert_layout(decode_json(&layout, "profile layout")?)?;
+pub(crate) async fn profiles_save(data_dir: String, input: String) -> Result<String> {
+    let input: SaveProfileInput = decode_bounded(&input, MAX_SAVE_BYTES, "profile changes")?;
+    check_slug(&input.slug)?;
+    invalid_if(input.layout.is_none() && input.controls.is_none(), "Choose something to save")?;
+    let layout = input.layout.map(|edit| Ok::<_, Error>((edit.revision, convert_layout(edit.value)?))).transpose()?;
     change_profiles(data_dir, move |_, store, config| {
-        invalid_if(slug != config.profile, "The active profile changed. Review it before saving the layout.")?;
-        let mut profile = ensure_profile_for_edit(store, config, &slug)?;
-        profile.layout = layout;
-        store.save(&slug, &profile).operation("Save profile layout")
+        invalid_if(input.slug != config.profile, "The active profile changed. Review it before saving.")?;
+        let (mut profile, _, _) = load_profile_or_seed(store, config, &input.slug)?;
+        let current = Revisions::of(&profile);
+        if let Some((revision, layout)) = layout {
+            omgui_napi::fail_if(revision != current.layout,
+                "The saved layout changed since it was loaded. Review it, then save again.")?;
+            profile.layout = layout;
+        }
+        if let Some(edit) = input.controls {
+            omgui_napi::fail_if(edit.revision != current.controls,
+                "The profile's buttons changed since they were loaded. Review them, then save again.")?;
+            let (buttons, bars) = validate_controls_input(&profile, edit.buttons, edit.bars)?;
+            profile.replace_controls(buttons, bars);
+        }
+        store.save(&input.slug, &profile).operation("Save profile")
     }).await
 }
 
@@ -487,97 +532,47 @@ fn validate_button_input(mut button: Button) -> Result<Button> {
     Ok(button)
 }
 
-fn apply_button(profile: &mut Profile, previous: Option<&str>, button: Button, bars: &[String]) -> Result<()> {
-    let index = match previous {
-        Some(prev) => profile.buttons.iter().position(|existing| existing.id == prev)
-            .ok_or_else(|| Error::from_reason(format!("Button `{prev}` does not exist")))?,
-        None => profile.buttons.len(),
-    };
-    if profile.buttons.iter().enumerate().any(|(i, existing)| i != index && existing.id == button.id) {
-        return Err(invalid_arg(format!("Duplicate button ID `{}`", button.id)));
-    }
-    if let Some(missing) = bars.iter().find(|id| !profile.bars.iter().any(|bar| &bar.id == *id)) {
-        return Err(invalid_arg(format!("Unknown button bar `{missing}`")));
-    }
-    for bar in &mut profile.bars {
-        let mut required = bars.contains(&bar.id);
-        bar.buttons.retain_mut(|slot| {
-            if *slot != button.id && Some(slot.as_str()) != previous { return true; }
-            if !required { return false; }
-            if *slot != button.id { slot.clone_from(&button.id); }
-            required = false;
-            true
-        });
-        if required { bar.buttons.push(button.id.clone()); }
-    }
-    if index == profile.buttons.len() {
-        profile.buttons.push(button);
-    } else {
-        profile.buttons[index] = button;
-    }
-    Ok(())
-}
-
-fn remove_button(profile: &mut Profile, id: &str) {
-    profile.buttons.retain(|button| button.id != id);
-    for bar in &mut profile.bars {
-        bar.buttons.retain(|button| button != id);
+fn as_shown(button: &Button) -> Button {
+    let trimmed = |value: &Option<String>| value.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let label = button.label.trim();
+    Button {
+        label: if label.is_empty() { &button.id } else { label }.to_owned(),
+        icon: trimmed(&button.icon),
+        tooltip: trimmed(&button.tooltip),
+        keys: trimmed(&button.keys),
+        ..button.clone()
     }
 }
 
-fn apply_bar_edit(profile: &mut Profile, edit: BarEditInput) -> Result<()> {
-    let find = |profile: &mut Profile, id: &str| profile.bars.iter().position(|bar| bar.id == id)
-        .ok_or_else(|| Error::from_reason(format!("Button bar `{id}` does not exist")));
-    match edit {
-        BarEditInput::Add { id, place } => {
-            if profile.bars.iter().any(|bar| bar.id == id) {
-                return Err(invalid_arg(format!("A bar with ID `{id}` already exists")));
-            }
-            profile.bars.push(Bar { id, place, buttons: Vec::new() });
+fn validate_controls_input(stored: &Profile, buttons: Vec<DesktopButton>, bars: Vec<BarInput>) -> Result<(Vec<Button>, Vec<Bar>)> {
+    let known: Vec<_> = stored.buttons.iter().map(as_shown).collect();
+    let buttons = buttons.into_iter().map(|DesktopButton(button)| {
+        match known.iter().position(|shown| *shown == as_shown(&button)) {
+            Some(index) => Ok(stored.buttons[index].clone()),
+            None => validate_button_input(button),
         }
-        BarEditInput::Move { id, place } => {
-            let index = find(profile, &id)?;
-            profile.bars[index].place = place;
-        }
-        BarEditInput::Remove { id } => {
-            let index = find(profile, &id)?;
-            profile.bars.remove(index);
+    }).collect::<Result<Vec<_>>>()?;
+    let mut ids = HashSet::new();
+    for button in &buttons {
+        if !ids.insert(button.id.as_str()) {
+            return Err(invalid_arg(format!("Duplicate button ID `{}`", button.id)));
         }
     }
-    Ok(())
-}
-
-#[napi]
-pub(crate) async fn profiles_save_button(data_dir: String, input: String) -> Result<String> {
-    let input: SaveButtonInput = decode_json(&input, "button edit")?;
-    if let Some(prev) = &input.previous_id {
-        check_control_id(prev, "button")?;
+    let mut shown = stored.clone();
+    shown.validate_controls();
+    let hidden = |id: &str| stored.bars.iter().any(|bar| bar.id == id) && !shown.bars.iter().any(|bar| bar.id == id);
+    let mut bar_ids = HashSet::new();
+    for bar in &bars {
+        check_control_id(&bar.id, "bar")?;
+        if hidden(&bar.id) || !bar_ids.insert(bar.id.as_str()) {
+            return Err(invalid_arg(format!("A bar with ID `{}` already exists", bar.id)));
+        }
+        if let Some(missing) = bar.buttons.iter().find(|id| !ids.contains(id.as_str())) {
+            return Err(invalid_arg(format!("Bar `{}` uses missing button `{missing}`", bar.id)));
+        }
     }
-    let button = validate_button_input(input.button.0)?;
-    for bar in &input.bars {
-        check_control_id(bar, "bar")?;
-    }
-    edit_active(data_dir, "Save profile button", move |profile| {
-        apply_button(profile, input.previous_id.as_deref(), button, &input.bars)
-    }).await
-}
-
-#[napi]
-pub(crate) async fn profiles_delete_button(data_dir: String, id: String) -> Result<String> {
-    check_control_id(&id, "button")?;
-    edit_active(data_dir, "Delete profile button", move |profile| {
-        remove_button(profile, &id);
-        Ok(())
-    }).await
-}
-
-#[napi]
-pub(crate) async fn profiles_save_bar(data_dir: String, input: String) -> Result<String> {
-    let input: BarEditInput = decode_json(&input, "button bar edit")?;
-    match &input {
-        BarEditInput::Add { id, .. } | BarEditInput::Move { id, .. } | BarEditInput::Remove { id } => check_control_id(id, "bar")?,
-    }
-    edit_active(data_dir, "Save profile button bar", move |profile| apply_bar_edit(profile, input)).await
+    let bars = bars.into_iter().map(|BarInput { id, place, buttons }| Bar { id, place, buttons }).collect();
+    Ok((buttons, bars))
 }
 
 fn check_plan_id(plan: &str) -> Result<()> {
@@ -985,85 +980,139 @@ mod tests {
         }
     }
 
-    fn bar(id: &str, buttons: &[&str]) -> Bar {
-        Bar { id: id.to_owned(), place: Place::Topbar, buttons: buttons.iter().map(|s| (*s).to_owned()).collect() }
+    fn controls_edit(snapshot: &serde_json::Value, buttons: serde_json::Value, bars: serde_json::Value) -> serde_json::Value {
+        json!({"revision": snapshot["active"]["revisions"]["controls"], "buttons": buttons, "bars": bars})
     }
 
-    fn profile_with(bars: Vec<Bar>) -> Profile {
-        Profile { buttons: vec![open_button("a"), open_button("b")], bars, ..Default::default() }
+    fn layout_edit(snapshot: &serde_json::Value, value: &serde_json::Value) -> serde_json::Value {
+        json!({"revision": snapshot["active"]["revisions"]["layout"], "value": value})
     }
 
-    #[test]
-    fn renaming_a_button_keeps_its_bar_slots_and_sets_membership() {
-        let mut profile = profile_with(vec![bar("top", &["a", "b"]), bar("side", &["a"]), bar("empty", &[])]);
-
-        apply_button(&mut profile, Some("a"), open_button("c"), &["top".to_owned(), "empty".to_owned()]).unwrap();
-
-        let ids: Vec<_> = profile.buttons.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["c", "b"]);
-        assert_eq!(profile.bars[0].buttons, ["c", "b"], "the slot keeps its position");
-        assert!(profile.bars[1].buttons.is_empty(), "unchecked bars drop the button");
-        assert_eq!(profile.bars[2].buttons, ["c"]);
-
-        profile.bars[0].buttons.push("c".into());
-        apply_button(&mut profile, Some("c"), open_button("x"), &["top".into()]).unwrap();
-        assert_eq!(profile.bars[0].buttons, ["x", "b"], "renaming coalesces duplicate slots");
+    async fn save_controls(dir: &str, buttons: serde_json::Value, bars: serde_json::Value) -> Result<String> {
+        let snapshot = response(profiles_snapshot(dir.into()).await);
+        let slug = &snapshot["activeSlug"];
+        profiles_save(dir.into(), json!({"slug": slug, "controls": controls_edit(&snapshot, buttons, bars)}).to_string()).await
     }
 
-    #[test]
-    fn button_edits_reject_duplicates_and_unknown_bars_without_changes() {
-        let mut profile = profile_with(vec![bar("top", &["a"])]);
-        let before = profile.clone();
-
-        assert!(apply_button(&mut profile, None, open_button("a"), &[]).is_err());
-        assert!(apply_button(&mut profile, Some("b"), open_button("a"), &[]).is_err());
-        assert!(apply_button(&mut profile, None, open_button("c"), &["missing".to_owned()]).is_err());
-        assert!(apply_button(&mut profile, Some("gone"), open_button("c"), &[]).is_err());
-        assert_eq!(profile, before);
-    }
-
-    #[test]
-    fn removing_a_button_clears_it_from_every_bar() {
-        let mut profile = profile_with(vec![bar("top", &["a", "b", "a"]), bar("side", &["a"])]);
-        remove_button(&mut profile, "a");
-        assert_eq!(profile.buttons, [open_button("b")]);
-        assert_eq!(profile.bars[0].buttons, ["b"]);
-        assert!(profile.bars[1].buttons.is_empty());
+    fn files_button(id: &str) -> serde_json::Value {
+        json!({"id": id, "label": id, "iconOnly": false, "actions": [{"kind": "open", "value": "files"}]})
     }
 
     #[tokio::test]
-    async fn editing_a_bar_preserves_its_buttons_until_they_are_deleted() {
+    async fn one_save_writes_layout_and_ordered_controls_together() {
         with_workspace(async |dir| {
-            let add = json!({"kind": "add", "id": "pinned", "place": "composer"});
-            profiles_save_bar(dir.into(), add.to_string()).await.unwrap();
-            expect_message(profiles_save_bar(dir.into(), add.to_string()).await, "already exists");
+            let before = response(profiles_snapshot(dir.into()).await);
+            assert!(!Path::new(dir).join("profiles").exists(), "reading never writes");
+            let layout = json!({"main": {"tabs": ["files"], "active": 0}, "hidden": [], "windows": []});
+            let bars = json!([{"id": "second", "place": "tile", "buttons": ["b", "a"]}, {"id": "first", "place": "topbar", "buttons": []}]);
+            let saved = response(profiles_save(dir.into(), json!({
+                "slug": "default", "layout": layout_edit(&before, &layout),
+                "controls": controls_edit(&before, json!([files_button("b"), files_button("a")]), bars.clone()),
+            }).to_string()).await);
+            assert_eq!(saved["active"]["layout"], layout);
+            assert_eq!(saved["active"]["bars"], bars);
+            let ids: Vec<_> = saved["active"]["buttons"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["b", "a"]);
+            assert_eq!(response(profiles_snapshot(dir.into()).await), saved);
+        }).await;
+    }
 
-            let mut edit = json!({
-                "button": {"id": "browse", "label": " Files ", "iconOnly": false, "actions": [{"kind": "open", "value": "files"}]},
-                "bars": ["pinned"]
-            });
-            let saved = response(profiles_save_button(dir.into(), edit.to_string()).await);
-            let button = &saved["active"]["buttons"][0];
-            assert_eq!(button["label"], "Files");
-            assert_eq!(button["iconOnly"], false);
-            for key in ["icon", "tooltip", "keys", "legacy"] {
-                assert_eq!(button.get(key), Some(&serde_json::Value::Null));
+    #[tokio::test]
+    async fn a_stale_section_leaves_the_whole_profile_untouched() {
+        with_workspace(async |dir| {
+            let first = response(save_controls(dir, json!([files_button("a")]), json!([])).await);
+            let layout = json!({"main": {"tabs": ["files"], "active": 0}});
+            let second = response(profiles_save(dir.into(), json!({"slug": "default", "layout": layout_edit(&first, &layout)}).to_string()).await);
+            assert_eq!(second["active"]["revisions"]["controls"], first["active"]["revisions"]["controls"]);
+            let third = response(save_controls(dir, json!([files_button("b")]), json!([])).await);
+            let file = Path::new(dir).join("profiles/default/profile.toml");
+            let bytes = fs::read(&file).unwrap();
+            let save = |layout_from: &serde_json::Value, controls_from: &serde_json::Value| profiles_save(dir.into(), json!({
+                "slug": "default", "layout": layout_edit(layout_from, &json!({"main": {"tabs": ["chat"], "active": 0}})),
+                "controls": controls_edit(controls_from, json!([]), json!([])),
+            }).to_string());
+            expect_message(save(&first, &third).await, "The saved layout changed since it was loaded");
+            expect_message(save(&third, &first).await, "The profile's buttons changed since they were loaded");
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            save(&third, &third).await.unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn theme_edits_and_renames_do_not_make_a_pending_save_stale() {
+        with_workspace(async |dir| {
+            let before = response(save_controls(dir, json!([files_button("a")]), json!([])).await);
+            let themes = omgui_theme::api::ThemeService::new(Path::new(dir), &omgui_settings::app::ThemePreferences);
+            let target = themes.read(false, None).unwrap().target.unwrap();
+            themes.edit(&target, omgui_theme::api::ThemeCommand::Override { key: "color.accent".into(), value: Some("#123456".into()) }).unwrap();
+            let after = response(profiles_rename(dir.into(), "default".into(), "Renamed".into()).await);
+            assert_eq!(after["active"]["revisions"], before["active"]["revisions"]);
+            let edit = json!({"slug": "default", "controls": controls_edit(&before, json!([files_button("b")]), json!([]))});
+            profiles_save(dir.into(), edit.to_string()).await.unwrap();
+            let stored = ProfileStore::new(Path::new(dir).join("profiles")).load("default").unwrap();
+            assert_eq!(stored.name, "Renamed");
+            assert!(stored.appearance.overrides.to_string().contains("#123456"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn saving_shown_controls_keeps_legacy_and_hidden_entries() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let legacy = Button { id: "old".into(), label: "Old".into(), legacy: Some("shell()".into()), ..Default::default() };
+            let twin = Button { label: "Hidden twin".into(), ..open_button("a") };
+            let dangling = Bar { id: "dangling".into(), place: Place::Topbar, buttons: vec!["gone".into()] };
+            store.save("default", &Profile {
+                buttons: vec![open_button("a"), twin.clone(), legacy.clone()], bars: vec![dangling.clone()], ..Default::default()
+            }).unwrap();
+            let shown = response(profiles_snapshot(dir.into()).await);
+            let saved = response(save_controls(dir, shown["active"]["buttons"].clone(), shown["active"]["bars"].clone()).await);
+            assert_eq!(saved["active"]["buttons"], shown["active"]["buttons"]);
+            let stored = store.load("default").unwrap();
+            assert_eq!(stored.buttons, [open_button("a"), legacy, twin]);
+            assert_eq!(stored.bars, [dangling]);
+
+            let top = json!([{"id": "dangling", "place": "topbar", "buttons": []}]);
+            expect_invalid(save_controls(dir, shown["active"]["buttons"].clone(), top).await);
+            let mut changed = shown["active"]["buttons"].clone();
+            changed[1]["legacy"] = json!("shell('other')");
+            expect_invalid(save_controls(dir, changed, json!([])).await);
+            assert_eq!(store.load("default").unwrap(), stored);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn moving_a_bar_keeps_stored_button_text_the_renderer_trims() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let legacy = Button { id: "old".into(), label: " Old ".into(), legacy: Some("shell()".into()), ..Default::default() };
+            let padded = Button { tooltip: Some("  ".into()), label: " ".into(), ..open_button("a") };
+            let stored = [legacy, padded];
+            store.save("default", &Profile { buttons: stored.to_vec(), ..Default::default() }).unwrap();
+            let shown = json!([
+                {"id": "old", "label": "Old", "iconOnly": false, "actions": [], "legacy": "shell()"}, files_button("a"),
+            ]);
+            save_controls(dir, shown, json!([{"id": "top", "place": "topbar", "buttons": ["old"]}])).await.unwrap();
+            let saved = store.load("default").unwrap();
+            assert_eq!(saved.buttons, stored);
+            assert_eq!(saved.bars.len(), 1);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn inconsistent_controls_are_rejected_before_anything_is_written() {
+        with_workspace(async |dir| {
+            let bar = |id: &str, buttons: &[&str]| json!({"id": id, "place": "topbar", "buttons": buttons});
+            for (buttons, bars) in [
+                (json!([files_button("a"), files_button("a")]), json!([])),
+                (json!([files_button("a")]), json!([bar("top", &["b"])])),
+                (json!([]), json!([bar("top", &[]), bar("top", &[])])),
+                (json!([]), json!([bar("Bad", &[])])),
+            ] {
+                expect_invalid(save_controls(dir, buttons, bars).await);
             }
-            assert_eq!(saved["active"]["bars"][0]["buttons"], json!(["browse"]));
-            edit["previousId"] = json!("browse");
-            edit["button"]["id"] = json!("explore");
-            profiles_save_button(dir.into(), edit.to_string()).await.unwrap();
-            let move_bar = json!({"kind": "move", "id": "pinned", "place": "tile"});
-            let moved = response(profiles_save_bar(dir.into(), move_bar.to_string()).await);
-            assert_eq!(moved["active"]["bars"], json!([{"id": "pinned", "place": "tile", "buttons": ["explore"]}]));
-
-            let deleted = response(profiles_delete_button(dir.into(), "explore".into()).await);
-            assert_eq!(deleted["active"]["buttons"], json!([]));
-            assert_eq!(deleted["active"]["bars"][0]["buttons"], json!([]));
-            let remove = json!({"kind": "remove", "id": "pinned"});
-            let removed = response(profiles_save_bar(dir.into(), remove.to_string()).await);
-            assert_eq!(removed["active"]["bars"], json!([]));
-            expect_message(profiles_save_bar(dir.into(), remove.to_string()).await, "does not exist");
+            expect_invalid(profiles_save(dir.into(), json!({"slug": "default"}).to_string()).await);
+            assert!(!Path::new(dir).join("profiles").exists());
         }).await;
     }
 
@@ -1241,18 +1290,19 @@ mod tests {
             });
             let file = folder.join("profile.toml");
             let before = fs::read(&file).unwrap();
-            let stale = profiles_save_layout(dir.into(), "default".into(), layout.to_string()).await.unwrap_err();
+            let save = |slug: &str, value: &serde_json::Value| profiles_save(dir.into(),
+                json!({"slug": slug, "layout": layout_edit(&renamed, value)}).to_string());
+            let stale = save("default", &layout).await.unwrap_err();
             assert!(stale.reason.contains("active profile changed"));
-            assert_eq!(fs::read(file).unwrap(), before);
-            let saved = response(profiles_save_layout(dir.into(), "desk".into(), layout.to_string()).await);
-            assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
-            assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
             for (field, value) in [("unknown", json!(true)), ("width", json!(0))] {
                 let mut invalid = layout.clone();
                 invalid["windows"][0][field] = value;
-                expect_invalid(profiles_save_layout(dir.into(), "desk".into(), invalid.to_string()).await);
+                expect_invalid(save("desk", &invalid).await);
             }
-
+            assert_eq!(fs::read(file).unwrap(), before);
+            let saved = response(save("desk", &layout).await);
+            assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
+            assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
             let path = Path::new(dir).join("desk.omgui-profile");
             let exported = response(profiles_export(dir.into(), "desk".into(), native_display(&path)).await);
             let imported = response(profiles_import(dir.into(), exported["path"].as_str().unwrap().into()).await);
@@ -1276,16 +1326,13 @@ mod tests {
         with_local(async |dir, app| {
             let cwd = fixture_dir(omgui_exec::paths::canonicalize(dir).unwrap().join("work"));
             insert_session(&app, &cwd, "local", "local", app.node(), None);
-            let mut edit = json!({
-                "button": {"id": "inspect", "label": "Inspect", "iconOnly": false, "actions": [
+            let mut buttons = json!([{"id": "inspect", "label": "Inspect", "iconOnly": false, "actions": [
                     {"kind":"notify", "value":"local", "when":"session"},
                     {"kind":"copy", "value":"idle", "when":"idle"},
                     {"kind":"notify", "value":"busy", "when":"busy"},
                     {"kind":"shell", "value":"echo approved"}
-                ]},
-                "bars": []
-            });
-            profiles_save_button(dir.into(), edit.to_string()).await.unwrap();
+            ]}]);
+            save_controls(dir, buttons.clone(), json!([])).await.unwrap();
             let prepare = |session: &str| {
                 let context = json!({"session": session, "project": null});
                 profiles_prepare_button(dir.into(), "default".into(), "inspect".into(), context.to_string())
@@ -1306,9 +1353,8 @@ mod tests {
 
             let pending = response(prepare("local").await);
             let pending_id = pending["id"].as_str().unwrap();
-            edit["previousId"] = json!("inspect");
-            edit["button"]["actions"] = json!([{"kind":"notify", "value":"changed"}]);
-            profiles_save_button(dir.into(), edit.to_string()).await.unwrap();
+            buttons[0]["actions"] = json!([{"kind":"notify", "value":"changed"}]);
+            save_controls(dir, buttons, json!([])).await.unwrap();
             expect_message(profiles_run_button_shell(dir.into(), pending_id.into(), 2).await, "no longer current");
             let updated = response(prepare("local").await);
             assert_eq!(updated["actions"], json!([{"kind": "notify", "value": "changed"}]));

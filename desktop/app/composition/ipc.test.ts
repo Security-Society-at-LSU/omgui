@@ -355,7 +355,7 @@ test('notes close IPC accepts only correlated decisions and explicit readiness',
 test('each workspace and bridge operation has one distinct named channel', () => {
   const workspace = Object.entries(requests);
   const bridge = Object.entries(bridgeRequests);
-  assert.equal(workspace.length, 233);
+  assert.equal(workspace.length, 230);
   assert.equal(bridge.length, 5);
   const channels = new Set<string>();
   for (const [name, request] of [...workspace, ...bridge]) {
