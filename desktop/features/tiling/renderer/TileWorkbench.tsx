@@ -66,15 +66,20 @@ function panesIn(tree: Tree, result: Pane[] = []): Pane[] {
 function retainUserInstances(live: LayoutState | undefined, next: LayoutState): LayoutState {
   if (!live) return next;
   const available = new Map<string, Tile[]>();
+  const placed = (layout: LayoutState) => [...panesIn(layout.root), ...(layout.hidden ?? [])].flatMap(pane => pane.tabs);
+  const existing = new Set(placed(live));
+  const kept = new Set(placed(next).filter(tile => existing.has(tile)));
   const collect = (tile: Tile) => {
+    if (kept.has(tile)) return;
     const parsed = parseUserTileInstance(tile);
     if (!parsed) return;
     const list = available.get(parsed.definitionId);
     if (list) list.push(tile);
     else available.set(parsed.definitionId, [tile]);
   };
-  for (const pane of [...panesIn(live.root), ...(live.hidden ?? [])]) pane.tabs.forEach(collect);
+  existing.forEach(collect);
   const reuse = (tile: Tile): Tile => {
+    if (kept.has(tile)) return tile;
     const parsed = parseUserTileInstance(tile);
     return parsed ? available.get(parsed.definitionId)?.shift() ?? tile : tile;
   };
@@ -474,9 +479,6 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     if (recovery) onLayoutRecovery?.(recovery);
   }, [recovery, onLayoutRecovery]);
   const layout = snapshot?.layout;
-  useLayoutEffect(() => {
-    if (snapshot) onLayoutChange?.();
-  }, [snapshot, onLayoutChange]);
   const workbench = useRef<HTMLElement>(null);
   const startupFocus = useRef<LayoutState | 'settled'>(undefined);
   const [picker, setPicker] = useState<PickerRequest>();
@@ -768,13 +770,17 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
     },
     applyLayout: setLayout,
     adoptLayout(next, slug) {
-      closeAll();
       setDetachError(undefined);
       const adopted = retainUserInstances(layout, next);
+      const placed = new Set([...panesIn(adopted.root), ...(adopted.hidden ?? [])].flatMap(pane => pane.tabs));
+      for (const tile of windows.keys()) if (!placed.has(tile)) redock(tile, false);
       replaceLayout({...adopted, locked, maximized: null}, slug);
     },
   }), [activeTile, activeTileHost, allPanes, apply, canClose, closeAll, compact, dialogOpen, dispatch, docked, focusedPane,
     resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, onApplyProfile, resetFrom, focusDetached, snapshot, visible, windows]);
+  useLayoutEffect(() => {
+    if (snapshot) onLayoutChange?.();
+  }, [snapshot, onLayoutChange]);
 
   if (hostsChanged) {
     const next = new Map<Tile, HTMLElement>();

@@ -2,6 +2,7 @@ import {adjacentPane, decodeLayout, findNode, isLegacyComposer, MAX_RATIO, MIN_R
 import {resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
 import {userTileFromProfile, userTileProfileWriter} from '../../user-tiles/shared/api';
 import type {ProfileHiddenStack, ProfileLayout, ProfileLayoutTile} from '../../profiles/shared/api';
+import {sameArrangement} from './arrangement';
 import type {LayoutSnapshot} from './model';
 
 type RecordValue = Record<string, unknown>;
@@ -101,6 +102,38 @@ export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout
     };
   });
   return {main, hidden, windows: []};
+}
+
+function unsupportedTabs({main, hidden, windows}: ProfileLayout): string[] {
+  const found = new Set<string>();
+  const check = (tab: string) => { if (!isLegacyComposer(tab) && profileTabToTile(tab) === null) found.add(tab); };
+  const visit = (node: ProfileLayoutTile) => {
+    if ('split' in node) {
+      visit(node.a);
+      visit(node.b);
+    } else node.tabs.forEach(check);
+  };
+  visit(main);
+  for (const entry of hidden) entry.tabs.forEach(check);
+  for (const {tab} of windows) check(tab);
+  return [...found];
+}
+
+export function profileLayoutForSave(state: LayoutState, saved: ProfileLayout): ProfileLayout {
+  const layout = electronLayoutToProfileLayout(state);
+  const unsupported = unsupportedTabs(saved);
+  if (!unsupported.length) return layout;
+  const keep = (node: ProfileLayoutTile): ProfileLayoutTile =>
+    'split' in node ? {...node, a: keep(node.a)} : {...node, tabs: [...node.tabs, ...unsupported]};
+  return {...layout, main: keep(layout.main)};
+}
+
+const savedArrangements = new WeakMap<ProfileLayout, ProfileLayout>();
+
+export function matchesSavedLayout(state: LayoutState, saved: ProfileLayout, activeTabs: boolean): boolean {
+  let arrangement = savedArrangements.get(saved);
+  if (!arrangement) savedArrangements.set(saved, arrangement = profileLayoutForSave(profileLayoutToElectronLayout(saved), saved));
+  return sameArrangement(profileLayoutForSave(state, saved), arrangement, activeTabs);
 }
 
 export function restoreLayoutSnapshot(raw: unknown): LayoutSnapshot {

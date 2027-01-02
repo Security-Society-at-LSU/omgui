@@ -39,8 +39,9 @@ function useDraftView(draft: ProfileDraft): DraftView {
   return draft.view();
 }
 
-export function WorkspaceManager({draft, titles, target, switchProfile, saveAs, reopen, toggleLayoutLock, run, workspaceButtons}: {
+export function WorkspaceManager({draft, canEdit, titles, target, switchProfile, saveAs, reopen, toggleLayoutLock, run, workspaceButtons}: {
   draft: ProfileDraft;
+  canEdit: boolean;
   reopen: () => void;
   titles: ReadonlyMap<string, string>;
   target?: WorkspaceTarget;
@@ -65,7 +66,7 @@ export function WorkspaceManager({draft, titles, target, switchProfile, saveAs, 
   const [failure, setFailure] = useState<string>();
   const {layout, controls = noControls, changed, conflicts, saving} = view;
   const stored = saved ?? noControls;
-  const isDisabled = saving || !saved;
+  const isDisabled = saving || !saved || !canEdit;
 
   if (target && handled.current !== target.nonce) {
     const next = target.field === 'profiles' ? 'layout' : target.field;
@@ -136,6 +137,7 @@ export function WorkspaceManager({draft, titles, target, switchProfile, saveAs, 
           if (switched) reopen();
           return switched;
         }} />
+      {!canEdit && <Text type="supporting">Open OMGUI on the computer to edit profiles.</Text>}
       {workspaceButtons}
       {(failure ?? view.error) && <Banner {...banner} status="error" role="alert" title={failure ?? 'Could not save. Your changes are still here.'}
         description={failure ? undefined : view.error} />}
@@ -185,9 +187,10 @@ export function WorkspaceManager({draft, titles, target, switchProfile, saveAs, 
 export function LeaveProfileDialog({draft}: {draft: ProfileDraft}) {
   const {useLiveTheme, useProfilesSnapshot} = useSlots();
   const view = useDraftView(draft);
-  const name = useProfilesSnapshot()?.active?.name ?? 'This profile';
+  const profile = useProfilesSnapshot()?.active;
   const {snapshot: theme} = useLiveTheme();
   useEffect(() => { void draft.syncTheme().catch(() => {}); }, [draft, theme]);
+  useEffect(() => { draft.sourcesChanged(); }, [draft, profile]);
   const {leaving} = draft.getState();
   if (!leaving) return null;
   const sections = leaving.reason === 'quit' ? view.pending : view.changed;
@@ -197,7 +200,7 @@ export function LeaveProfileDialog({draft}: {draft: ProfileDraft}) {
     extraAction={<Button label={leaving.reason === 'quit' ? 'Quit without saving' : 'Switch without saving'} variant="destructive"
       isDisabled={view.saving} onClick={() => void draft.leave('discard')} />}
     confirm={{label: 'Save', variant: 'primary', isLoading: view.saving, isDisabled: view.conflicts.size > 0, onClick: () => void draft.leave('save')}}>
-    <Text as="p">{name} has unsaved changes: {unsaved}.</Text>
+    <Text as="p">{profile?.name ?? 'This profile'} has unsaved changes: {unsaved}.</Text>
     {view.conflicts.size > 0 && <Text as="p">Part of it also changed somewhere else. Cancel to choose which version to keep.</Text>}
     {view.error && <Text as="p" role="alert">{view.error}</Text>}
   </ActionDialog>;

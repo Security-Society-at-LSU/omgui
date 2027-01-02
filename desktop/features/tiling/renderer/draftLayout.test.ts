@@ -5,6 +5,8 @@ import {parseProfileLayout} from '../../profiles/shared/api';
 import type {LayoutState, Pane, Split} from '../shared/api';
 import {editableLayout, splitRatioOf, splitWith, swapPane} from './draftLayout';
 import {sameArrangement} from './arrangement';
+import {matchesSavedLayout, profileLayoutForSave, profileLayoutToElectronLayout} from './profileLayout';
+import {reducer} from './model';
 import {findNode} from '../shared/layout';
 
 function layout(ratio = 0.4): LayoutState {
@@ -190,4 +192,27 @@ test('splitWith adds a tile beside the pane in the requested zone', () => {
   assert.equal(topSplit?.type === 'split' && topSplit.first.type === 'pane' ? topSplit.first.tabs[0] : undefined, 'agents');
   const unchanged = splitWith({...state, root: {type: 'pane', id: 'pane-1', tabs: ['files'], active: 'files'}}, 'pane-1', 'right', 'files');
   assert.deepEqual(unchanged.root, {type: 'pane', id: 'pane-1', tabs: ['files'], active: 'files'});
+});
+
+test('choosing another tab to show counts as an edit only when asked to compare it', () => {
+  const saved = profileLayoutForSave(layout(), parseProfileLayout({main: {tabs: ['chat'], active: 0}, hidden: [], windows: []}));
+  const shown = reducer(layout(), {type: 'select', pane: 'pane-2', tile: 'terminal'});
+  assert.equal(matchesSavedLayout(shown, saved, false), true);
+  assert.equal(matchesSavedLayout(shown, saved, true), false);
+  assert.equal(matchesSavedLayout(layout(), saved, true), true);
+});
+
+test('tabs this version cannot show survive a layout save and never look like an edit', () => {
+  const saved = parseProfileLayout({
+    main: {split: 'row', ratio: 0.4, a: {tabs: ['files'], active: 0}, b: {tabs: ['future.view', 'chat'], active: 1}},
+    hidden: [], windows: [{tab: 'terminal', width: 800, height: 600}],
+  });
+  const opened = profileLayoutToElectronLayout(saved);
+  assert.equal(matchesSavedLayout(opened, saved, true), true);
+  const split = opened.root as Split;
+  const resized = reducer(opened, {type: 'resize', split: split.id, ratio: 0.6});
+  assert.equal(matchesSavedLayout(resized, saved, true), false);
+  const next = profileLayoutForSave(resized, saved);
+  assert.deepEqual(next.main, {split: 'row', ratio: 0.6,
+    a: {tabs: ['files', 'future.view'], active: 0}, b: {tabs: ['chat', 'terminal'], active: 0}});
 });

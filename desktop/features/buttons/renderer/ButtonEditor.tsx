@@ -1,4 +1,4 @@
-import {useRef, type KeyboardEvent} from 'react';
+import {useRef, useState, type KeyboardEvent} from 'react';
 import {
   Button, CheckboxInput, Collapsible, Grid, HStack, Heading, List, ListItem, Selector, Switch, Text, TextArea, TextInput,
   VStack,
@@ -114,6 +114,11 @@ function SelectedEditor({button, controls, saved, origin, onSelect, onChange, ru
   run: (button: ProfileButton) => void;
   isDisabled: boolean;
 }) {
+  const [typed, setTyped] = useState<{id: string; text: string}>();
+  const idText = typed?.id === button.id ? typed.text : button.id;
+  const idProblemOf = (id: string) => buttonProblems({...button, id},
+    {...controls, buttons: controls.buttons.filter(item => item !== button)}, navigator.platform, origin).id;
+  const idProblem = idProblemOf(idText);
   const problems = buttonProblems(button, controls, navigator.platform, origin);
   const isNew = !saved.buttons.some(item => item.id === button.id);
   const stored = saved.buttons.find(item => item.id === button.id);
@@ -227,10 +232,14 @@ function SelectedEditor({button, controls, saved, origin, onSelect, onChange, ru
     </VStack>}
 
     <Collapsible trigger={<Text type="label">Advanced</Text>} defaultIsOpen={false}>
-      <TextInput {...control} label="ID" placeholder="button-id" value={button.id}
-        status={problems.id ? {type: 'error', message: problems.id} : undefined}
+      <TextInput {...control} label="ID" placeholder="button-id" value={idText}
+        status={idProblem ? {type: 'error', message: `${idProblem} The ID is still ${button.id}.`} : undefined}
         description="Lowercase letters, digits and hyphens."
-        onChange={id => edit({id})} />
+        onChange={id => {
+          const invalid = idProblemOf(id);
+          setTyped(invalid ? {id: button.id, text: id} : undefined);
+          if (!invalid) edit({id});
+        }} />
     </Collapsible>
 
     <HStack gap={2} vAlign="center" wrap="wrap">

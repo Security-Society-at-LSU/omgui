@@ -114,19 +114,19 @@ export function LayoutInspector({layout, selected, onSelect, onChange, onUseCurr
       <List aria-label="Pane tabs" edge="flush" density="compact">
         {pane.tabs.map((tab, index) => {
           const active = tab === pane.active;
-          return <ListItem key={tab} isSelected={active}
-            label={<HStack gap={2} vAlign="center" wrap="wrap">
-              <Text weight={active ? 'semibold' : undefined}>{tileTitle(tab, titles)}</Text>
-              {active && <Text type="supporting" color="secondary">Active</Text>}
-            </HStack>}
-            endContent={<HStack gap={1} wrap="wrap">
-              <Button label="Make active" size="sm" isDisabled={isDisabled || active}
-                onClick={() => commit(reducer(layout, {type: 'select', pane: pane.id, tile: tab}))} />
-              <Button label="Move earlier" size="sm" isDisabled={isDisabled || index === 0}
-                onClick={() => moveTab(pane, index, false)} />
-              <Button label="Move later" size="sm" isDisabled={isDisabled || index === pane.tabs.length - 1}
-                onClick={() => moveTab(pane, index, true)} />
-              {dockedTabs > 1 && <Button label="Remove" size="sm" isDisabled={isDisabled}
+          const actions = {size: 'sm', variant: 'ghost'} as const;
+          return <ListItem key={tab}
+            label={<Text weight={active ? 'semibold' : undefined}>{tileTitle(tab, titles)}{active && pane.tabs.length > 1 ? ' (showing)' : ''}</Text>}
+            description={<HStack gap={1} wrap="wrap">
+              {pane.tabs.length > 1 && <>
+                <Button {...actions} label="Show" isDisabled={isDisabled || active}
+                  onClick={() => commit(reducer(layout, {type: 'select', pane: pane.id, tile: tab}))} />
+                <Button {...actions} label="Move earlier" isDisabled={isDisabled || index === 0}
+                  onClick={() => moveTab(pane, index, false)} />
+                <Button {...actions} label="Move later" isDisabled={isDisabled || index === pane.tabs.length - 1}
+                  onClick={() => moveTab(pane, index, true)} />
+              </>}
+              {dockedTabs > 1 && <Button {...actions} label="Remove" isDisabled={isDisabled}
                 onClick={() => commit(reducer(layout, {type: 'close', tile: tab}))} />}
             </HStack>} />;
         })}

@@ -1,6 +1,6 @@
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {VStack} from '@astryxdesign/core/Layout';
-import {applyTheme} from './applyTheme';
+import {applyTheme, isolateFonts} from './applyTheme';
 import {useLiveTheme} from './liveTheme';
 import type {ThemeSnapshot} from '../shared/api';
 
@@ -8,7 +8,7 @@ export function ThemePreview({snapshot, children}: {snapshot?: ThemeSnapshot; ch
   const root = useRef<HTMLElement>(null);
   const {snapshot: live} = useLiveTheme();
   useLayoutEffect(() => {
-    if (root.current) applyTheme(snapshot ?? null, root.current);
+    if (root.current) applyTheme(snapshot ? isolateFonts(snapshot) : null, root.current);
   }, [snapshot, live]);
   useLayoutEffect(() => {
     const element = root.current;

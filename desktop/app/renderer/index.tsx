@@ -69,7 +69,7 @@ import {PeerMenu, PeersTile, providePeers} from '../../features/peers/renderer/w
 import {provideRemoteShell, RemoteShellPanel} from '../../features/remote-shell/renderer/wiring';
 import {
   TileWorkbench, manageTilesIcon, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, provideTiling, ompEditorDestination,
-  LayoutInspector, LayoutPreview, editableLayout, sameArrangement, electronLayoutToProfileLayout, profileLayoutToElectronLayout,
+  LayoutInspector, LayoutPreview, editableLayout, matchesSavedLayout, profileLayoutForSave, profileLayoutToElectronLayout,
 } from '../../features/tiling/renderer/wiring';
 import type {ProfileButtonContext, ProfilesApi} from '../../features/profiles/shared/api';
 import {
@@ -102,6 +102,8 @@ import type {SessionActionsApi} from '../../features/sessions/shared/api';
 const client = rendererClient<Pick<SessionActionsApi, 'listSessions' | 'moveSession'> & HostApi & WorkspaceApi & ComposerApi & TranscriptApi &
   Pick<ProjectsApi, 'projectWorkspace' | 'chooseProjectFolder'> & Pick<ProfilesApi, 'profilesSave' | 'profilesCreate'> &
   Pick<NotesApi, 'listNoteProjects'>>;
+
+const canEditProfiles = () => client().host !== 'browser';
 
 const bundledExtensions = [jamExtension];
 const {ExtensionSlot, ExtensionTile} = extensionRenderers(bundledExtensions);
@@ -509,11 +511,14 @@ function WorkspaceContent() {
     setLayoutRecovery(undefined);
   }, [layoutRecovery, toast]);
   const [profileDraft] = useState(() => createProfileDraft({
-    sources: () => ({profile: getProfilesSnapshot()?.active, theme: getLiveTheme(), live: workbench.current?.snapshot}),
-    toProfileLayout: electronLayoutToProfileLayout,
+    sources() {
+      const live = workbench.current?.snapshot;
+      return {profile: getProfilesSnapshot()?.active, theme: getLiveTheme(), live: live && canEditProfiles() ? live : live && {...live, dirty: false}};
+    },
+    toProfileLayout: profileLayoutForSave,
     fromProfileLayout: layout => profileLayoutToElectronLayout(layout),
     editable: editableLayout,
-    sameArrangement,
+    matchesSaved: matchesSavedLayout,
     previewTheme,
     save: input => applyProfileChange(() => client().profilesSave(input)),
     async create(input) {
@@ -526,12 +531,8 @@ function WorkspaceContent() {
     refreshTheme: refreshThemeNow,
   }));
   const openProfile = useCallback((slug: string) => duringProfileSwitch(() => activateProfile(slug, workbench)), []);
-  const switchProfile = useCallback(async (slug: string) => {
-    if (!await profileDraft.confirmLeave('switch')) return false;
-    await openProfile(slug);
-    return true;
-  }, [profileDraft, openProfile]);
-  const saveProfileAs = useCallback(async (name: string) => openProfile(await profileDraft.saveAs(name)), [profileDraft, openProfile]);
+  const switchProfile = useCallback((slug: string) => profileDraft.switchTo(() => openProfile(slug)), [profileDraft, openProfile]);
+  const saveProfileAs = useCallback((name: string) => profileDraft.saveAs(name, openProfile), [profileDraft, openProfile]);
   const confirmQuit = useCallback((prompting: () => Promise<void>) => profileDraft.confirmLeave('quit', prompting), [profileDraft]);
   const tileTitles = useMemo(() => new Map(tileCatalog.definitions.map(({id, title}) => [id, title])), [tileCatalog.definitions]);
 
@@ -925,7 +926,7 @@ function WorkspaceContent() {
     ), [id, focusSidebarSearch]),
     profiles: useCallback(({instance}) => <WorkspaceManager
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
-      draft={profileDraft} reopen={() => workbench.current?.openTile(instance)} titles={tileTitles} switchProfile={switchProfile} saveAs={saveProfileAs} run={runButton}
+      draft={profileDraft} canEdit={canEditProfiles()} reopen={() => workbench.current?.openTile(instance)} titles={tileTitles} switchProfile={switchProfile} saveAs={saveProfileAs} run={runButton}
       toggleLayoutLock={() => workbench.current?.runLayoutCommand('layout.lock.toggle')}
       workspaceButtons={<ProfileButtonBar label="Workspace buttons" buttons={workspaceButtons} run={runButton} />}
     />, [workspaceTarget, profileDraft, tileTitles, switchProfile, saveProfileAs, workspaceButtons, runButton]),

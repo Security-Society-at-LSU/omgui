@@ -33,7 +33,7 @@ function fixture(overrides: Partial<DraftHost> = {}) {
     toProfileLayout: layout => stored(layout.root.type === 'pane' ? layout.root.tabs[0] : 'split'),
     fromProfileLayout: layout => arranged(('tabs' in layout.main ? layout.main.tabs[0] : 'chat') as Tile),
     editable: layout => layout,
-    sameArrangement: (a, b) => JSON.stringify(a.main) === JSON.stringify(b.main),
+    matchesSaved: (layout, saved) => layout.root.type === 'pane' && 'tabs' in saved.main && layout.root.tabs[0] === saved.main.tabs[0],
     async previewTheme(request) {
       previews.push(request);
       const next = {...world.theme!.overrides};
@@ -178,7 +178,9 @@ test('a rejected theme value keeps the earlier edits, and a save waits for a pen
 test('saving as a new profile takes the draft and never writes the original', async () => {
   const f = fixture();
   f.draft.editControls({buttons: [button('b')], bars: []});
-  assert.equal(await f.draft.saveAs('Copy'), 'copy');
+  const opened: string[] = [];
+  await f.draft.saveAs('Copy', async slug => { opened.push(slug); });
+  assert.deepEqual(opened, ['copy']);
   assert.deepEqual(f.created, [{name: 'Copy', sourceSlug: 'work', chatFirstPreview: false, controls: {buttons: [button('b')], bars: []}}]);
   assert.equal(f.saves.length, 0);
   assert.deepEqual(changed(f), []);
@@ -240,4 +242,68 @@ test('repeated theme edits collapse to the last one', () => {
   assert.deepEqual(mergeThemeEdit([{kind: 'select', id: 'dark'}], {kind: 'select', id: 'system'}, saved), []);
   assert.deepEqual(mergeThemeEdit([{kind: 'override', key: 'window.plain', value: 'true'}], {kind: 'plain', value: false}, saved),
     [{kind: 'plain', value: false}]);
+});
+
+test('rearranging tiles after the saved layout changed elsewhere asks which one to keep', async () => {
+  const f = fixture();
+  f.world.live = {layout: arranged('files'), dirty: true, profileSlug: 'work'};
+  f.draft.sourcesChanged();
+  f.world.profile = {...f.world.profile!, layout: stored('terminal'), revisions: {...f.world.profile!.revisions, layout: revision('c')}};
+  f.draft.sourcesChanged();
+  assert.deepEqual([...f.draft.view().conflicts], ['layout']);
+  await assert.rejects(f.draft.save(), /changed somewhere else/);
+  assert.equal(f.saves.length, 0);
+  await f.draft.useMine('layout');
+  await f.draft.save();
+  assert.deepEqual(f.saves[0].layout, {revision: revision('c'), value: stored('files')});
+});
+
+test('loading the saved layout after a conflict rearranges the workspace to match it', () => {
+  const f = fixture();
+  f.draft.editLayout(arranged('files'));
+  f.world.profile = {...f.world.profile!, layout: stored('terminal'), revisions: {...f.world.profile!.revisions, layout: revision('c')}};
+  f.draft.loadSaved('layout');
+  assert.deepEqual(f.events, ['adopt terminal']);
+});
+
+test('a tile moved while a previewed layout saves is kept as an unsaved change', async () => {
+  let finish!: () => void;
+  const f = fixture({save: () => new Promise(resolve => { finish = () => resolve({} as ProfilesSnapshot); })});
+  f.draft.editLayout(arranged('files'));
+  const saving = f.draft.save();
+  await new Promise(setImmediate);
+  f.world.profile = {...f.world.profile!, layout: stored('files'), revisions: {...f.world.profile!.revisions, layout: revision('c')}};
+  f.world.live = {layout: arranged('terminal'), dirty: true, profileSlug: 'work'};
+  f.draft.sourcesChanged();
+  finish();
+  await saving;
+  assert.deepEqual(f.events, []);
+  assert.deepEqual([changed(f), f.draft.view().conflicts.size], [['layout'], 0]);
+});
+
+test('a theme preview that answers after Discard does not bring the draft back', async () => {
+  let answer!: () => void;
+  const f = fixture({previewTheme: () => new Promise(resolve => { answer = () => resolve({...theme({accent: 'red'}, 'p'), target: null}); })});
+  const first = f.draft.editTheme({kind: 'override', key: 'accent', value: 'red'});
+  const queued = f.draft.editTheme({kind: 'override', key: 'accent', value: 'blue'});
+  await new Promise(setImmediate);
+  f.draft.discard();
+  answer();
+  await Promise.all([first, queued]);
+  assert.deepEqual(changed(f), []);
+});
+
+test('nothing can be edited from approving a switch until the new profile is open', async () => {
+  const f = fixture();
+  let opened!: () => void;
+  const switching = f.draft.switchTo(() => new Promise(resolve => { opened = resolve; }));
+  await new Promise(setImmediate);
+  f.draft.editControls({buttons: [], bars: []});
+  assert.equal(f.draft.view().saving, true);
+  assert.deepEqual(changed(f), []);
+  await assert.rejects(f.draft.save(), /Wait for the current change/);
+  opened();
+  assert.equal(await switching, true);
+  f.draft.editControls({buttons: [], bars: []});
+  assert.deepEqual(changed(f), ['buttons']);
 });

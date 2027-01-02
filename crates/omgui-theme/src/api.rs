@@ -282,6 +282,12 @@ impl<C: ThemeCodec<toml::Table>> Opened<'_, C> {
     fn clear_color_scheme(&self) -> Result<()> {
         self.raw.as_deref().map_or(Ok(()), |original| clear_legacy_color_scheme(&self.config_path, original))
     }
+
+    fn restore_color_scheme(&self) -> Result<()> {
+        let Some(original) = self.raw.as_deref() else { return Ok(()) };
+        let cleared = optional_document(&self.config_path)?;
+        write_document(&self.config_path, cleared.as_deref(), parse_document(original)?).context("Restore app config")
+    }
 }
 
 impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
@@ -411,9 +417,9 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
     pub fn save_with(&self, target: &ThemeTarget, commands: Vec<ThemeCommand>, save: impl FnOnce(Appearance) -> Result<()>) -> Result<()> {
         let opened = self.open(target)?;
         let clears = opened.clears_color_scheme(&commands);
-        save(self.draft(&opened, target.system_dark, commands)?.0)?;
+        let appearance = self.draft(&opened, target.system_dark, commands)?.0;
         if clears { opened.clear_color_scheme()?; }
-        Ok(())
+        save(appearance).inspect_err(|_| if clears { let _ = opened.restore_color_scheme(); })
     }
 
     pub fn edit(&self, target: &ThemeTarget, command: ThemeCommand) -> Result<()> {

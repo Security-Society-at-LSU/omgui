@@ -22,6 +22,7 @@ interface Edits {
 export type LeaveReason = 'switch' | 'quit';
 interface DraftState {
   edits?: Edits;
+  liveBase?: {slug: string; revision: string};
   saving: boolean;
   error?: string;
   leaving?: {reason: LeaveReason; resolve(leave: boolean): void};
@@ -35,10 +36,10 @@ export interface DraftSources {
 
 export interface DraftHost {
   sources(): DraftSources;
-  toProfileLayout(layout: LayoutState): ProfileLayout;
+  toProfileLayout(layout: LayoutState, saved: ProfileLayout): ProfileLayout;
   fromProfileLayout(layout: ProfileLayout): LayoutState;
   editable(layout: LayoutState): LayoutState;
-  sameArrangement(a: ProfileLayout, b: ProfileLayout): boolean;
+  matchesSaved(layout: LayoutState, saved: ProfileLayout, activeTabs: boolean): boolean;
   previewTheme(draft: ThemeDraftRequest): Promise<ThemeSnapshot>;
   save(input: ProfileSaveInput): Promise<ProfilesSnapshot>;
   create(input: CreateProfileInput): Promise<ProfileCreateResult>;
@@ -63,8 +64,8 @@ export function mergeThemeEdit(commands: readonly ThemeDraftEdit[], edit: ThemeD
 
 export type DraftView = ReturnType<typeof viewDraft>;
 
-function viewDraft({edits, saving, error}: DraftState, {profile, theme, live}: DraftSources,
-  host: Pick<DraftHost, 'editable' | 'toProfileLayout' | 'sameArrangement'>) {
+function viewDraft({edits, liveBase, saving, error}: DraftState, {profile, theme, live}: DraftSources,
+  host: Pick<DraftHost, 'editable' | 'matchesSaved'>) {
   const own = profile && edits?.slug === profile.slug ? edits : undefined;
   const layout = own?.layout?.value ?? (live && host.editable(live.layout));
   const controls = own?.controls?.value ?? (profile ? controlsOf(profile) : undefined);
@@ -73,11 +74,12 @@ function viewDraft({edits, saving, error}: DraftState, {profile, theme, live}: D
   const pending = new Set<DraftSection>();
   const conflicts = new Set<DraftSection>();
   if (profile && layout) {
-    const differs = !host.sameArrangement(host.toProfileLayout(layout), profile.layout);
-    if (own?.layout) {
-      if (differs) pending.add('layout');
-      if (differs && own.layout.base !== profile.revisions.layout) conflicts.add('layout');
-    } else if (differs && live?.dirty && live.profileSlug === profile.slug) changed.add('layout');
+    const edited = own?.layout;
+    if (!host.matchesSaved(layout, profile.layout, !!edited) && (edited || live?.dirty && live.profileSlug === profile.slug)) {
+      (edited ? pending : changed).add('layout');
+      const base = edited?.base ?? (liveBase?.slug === profile.slug ? liveBase.revision : undefined);
+      if (base !== undefined && base !== profile.revisions.layout) conflicts.add('layout');
+    }
   } else if (!profile && live?.dirty) changed.add('layout');
   if (profile && own?.controls && !sameControls(own.controls.value, profile)) {
     pending.add('buttons');
@@ -95,12 +97,21 @@ export function createProfileDraft(host: DraftHost) {
   const {subscribe, notify} = createSubscriptions();
   let state: DraftState = {saving: false};
   let previews: Promise<unknown> = Promise.resolve();
+  let themeEpoch = 0;
 
   function publish(change: Partial<DraftState>) {
     state = {...state, ...change};
     notify();
   }
   const view = () => viewDraft(state, host.sources(), host);
+
+  function rebaseLive(fresh = false) {
+    const {profile, live} = host.sources();
+    const tracked = profile && live?.dirty && live.profileSlug === profile.slug;
+    const liveBase = !tracked ? undefined
+      : !fresh && state.liveBase?.slug === profile.slug ? state.liveBase : {slug: profile.slug, revision: profile.revisions.layout};
+    publish({liveBase});
+  }
 
   function requireProfile() {
     const {profile} = host.sources();
@@ -114,14 +125,15 @@ export function createProfileDraft(host: DraftHost) {
   }
   const own = (slug: string) => state.edits?.slug === slug ? state.edits : undefined;
 
-  async function preview(slug: string, commands: ThemeDraftEdit[], base: ThemeBase, saved: ThemeSnapshot) {
+  async function preview(slug: string, commands: ThemeDraftEdit[], base: ThemeBase, saved: ThemeSnapshot, epoch: number) {
     if (!saved.target) throw new Error('The active theme is unavailable.');
     const snapshot = await host.previewTheme({target: saved.target, commands});
-    if (host.sources().profile?.slug !== slug || state.saving) return;
+    if (host.sources().profile?.slug !== slug || state.saving || epoch !== themeEpoch) return;
     edit(slug, {theme: sameTheme(themeBase(snapshot), themeBase(saved)) ? undefined : {commands, base, snapshot, revision: saved.revision}});
   }
-  function inOrder(work: () => Promise<void>): Promise<void> {
-    const next = previews.then(work);
+  function inOrder(work: (epoch: number) => Promise<void>): Promise<void> {
+    const epoch = themeEpoch;
+    const next = previews.then(() => epoch === themeEpoch ? work(epoch) : undefined);
     previews = next.catch(() => {});
     return next;
   }
@@ -132,26 +144,31 @@ export function createProfileDraft(host: DraftHost) {
     return draft && theme?.target ? {target: theme.target, commands: draft.commands} : undefined;
   }
 
-  async function busy<T>(work: () => Promise<T>): Promise<T> {
-    if (state.saving) throw new Error('Wait for the current save to finish.');
+  async function hold<T>(work: () => Promise<T>): Promise<T> {
+    if (state.saving) throw new Error('Wait for the current change to finish.');
     publish({saving: true, error: undefined});
+    try {
+      return await work();
+    } finally {
+      publish({saving: false});
+    }
+  }
+  async function reported<T>(work: () => Promise<T>): Promise<T> {
     try {
       return await work();
     } catch (cause) {
       publish({error: errorMessage(cause)});
       throw cause;
-    } finally {
-      publish({saving: false});
     }
   }
 
-  const write = () => busy(async () => {
+  const write = () => hold(() => reported(async () => {
     const profile = requireProfile();
     const {changed, conflicts, layout, controls} = view();
     if (conflicts.size) throw new Error('Part of this profile changed somewhere else. Choose which version to keep first.');
     if (!changed.size) return;
     const input: ProfileSaveInput = {slug: profile.slug};
-    if (changed.has('layout') && layout) input.layout = {revision: profile.revisions.layout, value: host.toProfileLayout(layout)};
+    if (changed.has('layout') && layout) input.layout = {revision: profile.revisions.layout, value: host.toProfileLayout(layout, profile.layout)};
     if (changed.has('buttons') && controls) input.controls = {revision: profile.revisions.controls, ...controls};
     if (changed.has('appearance')) input.appearance = appearanceInput();
     const drafted = own(profile.slug)?.layout?.value;
@@ -162,24 +179,33 @@ export function createProfileDraft(host: DraftHost) {
       if (input.appearance) await host.refreshTheme();
       throw cause;
     }
+    publish({edits: undefined});
     if (input.layout) {
-      if (drafted) host.adoptLayout(drafted, profile.slug);
-      else if (host.sources().live?.layout === arrangement) host.markSaved();
+      const now = host.sources().live?.layout;
+      const moved = now !== arrangement && (!now || !arrangement ||
+        !host.matchesSaved(now, host.toProfileLayout(arrangement, profile.layout), false));
+      if (!moved && drafted) host.adoptLayout(drafted, profile.slug);
+      else if (!moved) host.markSaved();
+      rebaseLive(true);
     }
     if (input.appearance) await host.refreshTheme();
-    publish({edits: undefined});
-  });
+  }));
   async function save() {
     await previews;
     return write();
   }
 
   function discard(restoreLayout: boolean) {
-    const {profile, live} = host.sources();
-    const restore = restoreLayout && profile && live && live.dirty &&
-      !host.sameArrangement(host.toProfileLayout(live.layout), profile.layout);
+    const {live} = host.sources();
+    themeEpoch++;
     publish({edits: undefined, error: undefined});
-    if (restore) host.adoptLayout(host.fromProfileLayout(profile.layout), profile.slug);
+    if (restoreLayout && live?.dirty) adoptSaved();
+  }
+  function adoptSaved() {
+    const {profile, live} = host.sources();
+    if (!profile || !live || host.matchesSaved(live.layout, profile.layout, false)) return;
+    host.adoptLayout(host.fromProfileLayout(profile.layout), profile.slug);
+    publish({liveBase: undefined});
   }
 
   function finishLeaving(leave: boolean) {
@@ -188,14 +214,27 @@ export function createProfileDraft(host: DraftHost) {
     leaving?.resolve(leave);
   }
 
+  async function confirmLeave(reason: LeaveReason, prompting?: () => Promise<void>): Promise<boolean> {
+    await previews;
+    const {changed, pending} = view();
+    if (!(reason === 'quit' ? pending : changed).size) return true;
+    if (state.leaving) {
+      if (reason === 'switch') return false;
+      finishLeaving(false);
+    }
+    const answer = new Promise<boolean>(resolve => publish({leaving: {reason, resolve}, error: undefined}));
+    await prompting?.();
+    return answer;
+  }
+
   return {
     subscribe,
     getState: () => state,
-    sourcesChanged: () => publish({}),
+    sourcesChanged: () => rebaseLive(),
     view,
     editLayout(value: LayoutState) {
       const profile = requireProfile();
-      if (!state.saving) edit(profile.slug, {layout: {value, base: own(profile.slug)?.layout?.base ?? profile.revisions.layout}});
+      if (!state.saving) edit(profile.slug, {layout: {value, base: own(profile.slug)?.layout?.base ?? state.liveBase?.revision ?? profile.revisions.layout}});
     },
     useCurrentLayout() {
       const profile = requireProfile();
@@ -205,65 +244,64 @@ export function createProfileDraft(host: DraftHost) {
       const profile = requireProfile();
       if (!state.saving) edit(profile.slug, {controls: {value, base: own(profile.slug)?.controls?.base ?? profile.revisions.controls}});
     },
-    editTheme: (command: ThemeDraftEdit) => inOrder(async () => {
+    editTheme: (command: ThemeDraftEdit) => inOrder(async epoch => {
       const profile = requireProfile();
       const saved = host.sources().theme;
       if (!saved) throw new Error('The active theme is unavailable.');
       const draft = own(profile.slug)?.theme;
-      await preview(profile.slug, mergeThemeEdit(draft?.commands ?? [], command, saved), draft?.base ?? themeBase(saved), saved);
+      await preview(profile.slug, mergeThemeEdit(draft?.commands ?? [], command, saved), draft?.base ?? themeBase(saved), saved, epoch);
     }),
-    syncTheme: () => inOrder(async () => {
+    syncTheme: () => inOrder(async epoch => {
       const {profile, theme} = host.sources();
       const draft = profile && own(profile.slug)?.theme;
       if (!profile || !theme?.target || !draft || draft.revision === theme.revision || !sameTheme(draft.base, themeBase(theme))) return;
-      await preview(profile.slug, draft.commands, draft.base, theme);
+      await preview(profile.slug, draft.commands, draft.base, theme, epoch);
     }),
     save,
     discard: () => discard(true),
-    async saveAs(name: string) {
+    async saveAs(name: string, open: (slug: string) => Promise<void>) {
       await previews;
-      return busy(async () => {
+      await hold(async () => {
         const profile = requireProfile();
         const {changed, layout, controls} = view();
-        const {createdSlug} = await host.create({
+        const {createdSlug} = await reported(() => host.create({
           name, sourceSlug: profile.slug, chatFirstPreview: false,
-          ...(changed.has('layout') && layout ? {layout: host.toProfileLayout(layout)} : {}),
+          ...(changed.has('layout') && layout ? {layout: host.toProfileLayout(layout, profile.layout)} : {}),
           ...(changed.has('buttons') && controls ? {controls} : {}),
           ...(changed.has('appearance') ? {appearance: appearanceInput()} : {}),
-        });
+        }));
         publish({edits: undefined});
-        return createdSlug;
+        await open(createdSlug);
       });
     },
     async useMine(section: DraftSection) {
       const profile = requireProfile();
       const edits = own(profile.slug);
-      if (section === 'layout' && edits?.layout) edit(profile.slug, {layout: {...edits.layout, base: profile.revisions.layout}});
+      if (section === 'layout') {
+        rebaseLive(true);
+        if (edits?.layout) edit(profile.slug, {layout: {...edits.layout, base: profile.revisions.layout}});
+      }
       if (section === 'buttons' && edits?.controls) edit(profile.slug, {controls: {...edits.controls, base: profile.revisions.controls}});
       if (section === 'appearance' && edits?.theme) {
         const {commands} = edits.theme;
-        await inOrder(async () => {
+        await inOrder(async epoch => {
           const {theme} = host.sources();
-          if (theme) await preview(profile.slug, commands, themeBase(theme), theme);
+          if (theme) await preview(profile.slug, commands, themeBase(theme), theme, epoch);
         });
       }
     },
     loadSaved(section: DraftSection) {
       const {slug} = requireProfile();
+      if (section === 'appearance') themeEpoch++;
       edit(slug, section === 'layout' ? {layout: undefined} : section === 'buttons' ? {controls: undefined} : {theme: undefined});
+      if (section === 'layout') adoptSaved();
     },
-    async confirmLeave(reason: LeaveReason, prompting?: () => Promise<void>): Promise<boolean> {
-      await previews;
-      const {changed, pending} = view();
-      if (!(reason === 'quit' ? pending : changed).size) return true;
-      if (state.leaving) {
-        if (reason === 'switch') return false;
-        finishLeaving(false);
-      }
-      const answer = new Promise<boolean>(resolve => publish({leaving: {reason, resolve}, error: undefined}));
-      await prompting?.();
-      return answer;
+    async switchTo(open: () => Promise<void>): Promise<boolean> {
+      if (!await confirmLeave('switch')) return false;
+      await hold(open);
+      return true;
     },
+    confirmLeave,
     async leave(choice: 'save' | 'discard' | 'cancel') {
       if (choice === 'cancel') return finishLeaving(false);
       if (choice === 'discard') {

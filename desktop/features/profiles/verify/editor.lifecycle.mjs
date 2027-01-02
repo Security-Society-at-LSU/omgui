@@ -84,6 +84,16 @@ async function arrange(contents) {
   await expectPage(contents, 'the Terminal pane only in the preview', ({paneFor}) =>
     !!paneFor('profiles').querySelector('.layout-preview [aria-label="Terminal pane"]') && !paneFor('terminal'));
   await screenshot(contents, 'editor-draft');
+  await click(contents, 'the Terminal pane in the preview', ({paneFor}) =>
+    paneFor('profiles').querySelector('.layout-preview-strip[aria-label="Terminal pane"]'), {
+    until: ({paneFor}) => paneFor('profiles').querySelector('[aria-label="Pane tabs"]')?.innerText.includes('Terminal'),
+  });
+  await press(contents, 'Up', {
+    in: () => document.activeElement,
+    until: ({paneFor}) => document.activeElement?.getAttribute('aria-label') === 'Chat pane' &&
+      paneFor('profiles').querySelector('[aria-label="Pane tabs"]')?.innerText.includes('Chat'),
+  });
+  await screenshot(contents, 'editor-pane');
   await clickButton(contents, 'Discard', scope);
   await clickInDialog(contents, 'Discard changes?', 'Discard');
   await status(contents, 'All changes saved');

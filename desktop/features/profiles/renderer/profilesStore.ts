@@ -56,14 +56,12 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
       const source = state.snapshot?.activeSlug;
       if (source === slug) return;
       if (!source) throw new Error('Wait for the active profile to load before switching.');
-      const layout = workspace.current?.snapshot;
       const next = await actions().profilesSwitch(slug);
       const current = state.snapshot?.activeSlug;
       if (next.activeSlug !== slug || (next.active && next.active.slug !== slug) || (current !== source && current !== slug)) {
         throw new Error('The active profile changed while switching. Review it before trying again.');
       }
       set(next);
-      if (workspace.current?.snapshot?.dirty && layout !== workspace.current.snapshot) throw new Error('The layout changed while switching. Use Save as to keep it.');
       if (next.active) workspace.current?.applyLayout(next.active);
     },
     set,

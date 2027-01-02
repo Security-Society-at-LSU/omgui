@@ -160,13 +160,13 @@ async function pendingSwitch(refreshed = readable('work')) {
   return {store, work, reply, switching, events};
 }
 
-test('edits during a pending switch survive its reply', async () => {
+test('a tile moved during a switch never leaves the new profile with the old layout', async () => {
   const {store, work, reply, switching, events} = await pendingSwitch();
   work.current = {...work.current, snapshot: {dirty: true}};
   reply.resolve(readable('other'));
-  await assert.rejects(switching, /changed while switching/);
+  await switching;
   assert.equal(store.getState().snapshot?.activeSlug, 'other');
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, ['apply other']);
 });
 
 test('switch replies must match their destination and cannot overwrite a newer profile refresh', async () => {
